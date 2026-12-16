@@ -1,0 +1,55 @@
+# Secrets, local MCP clients and OAuth credentials
+.env
+.env.*
+!.env.example
+.mcp.json
+.mcp.*.json
+!.mcp.example.json
+.claude/settings.local.json
+.codex/
+credentials.json
+auth.json
+tzzb.json
+tzzb.lock
+*cookie*.json
+*chrome_profile*/
+*.key
+*.pem
+
+# Private workspaces, ledger files, logs and exports
+.data/
+/data/
+/memory/
+market_cache/
+search_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.log
+*.local.md
+*.bak
+
+# Python, uv, tests and build outputs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp

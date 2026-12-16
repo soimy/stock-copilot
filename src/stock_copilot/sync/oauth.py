@@ -1,0 +1,213 @@
+"""TZZB public client. Only the user's CLI opens a browser, even for remote workspaces."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sys
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx2
+from filelock import FileLock
+from mcp.client.auth.oauth2 import PKCEParameters
+from mcp.shared.auth import OAuthToken
+from pydantic import BaseModel, Field
+
+from ..auth import save_private_json, workspace
+from ..config import private_dir
+
+ORIGIN = "https://tzzb.10jqka.com.cn"
+MCP_URL = ORIGIN + "/mcp"
+SCOPE = "tools.read"
+
+
+class BrokerError(Exception):
+    """An error safe to show the user, without remote response bodies or credentials."""
+
+    def __init__(self, message: str, report: dict | None = None):
+        super().__init__(message)
+        self.report = report or {"status": "failed"}
+
+    def as_result(self) -> dict:
+        return {**self.report, "error": str(self)}
+
+
+class Grant(BaseModel, extra="forbid"):
+    client_id: str = Field(min_length=1, max_length=512)
+    port: int = Field(ge=1, le=65535)
+    code: str = Field(min_length=1, max_length=4096, repr=False)
+    verifier: str = Field(min_length=43, max_length=128, repr=False)
+
+
+def callback_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}/callback"
+
+
+def authorize() -> Grant:
+    state = secrets.token_urlsafe(32)
+    pkce = PKCEParameters.generate()
+    result = {}
+
+    class Callback(BaseHTTPRequestHandler):
+        timeout = 5
+
+        def log_message(self, *_):
+            pass  # OAuth callback URLs contain secrets.
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            query = parse_qs(parsed.query)
+            if (
+                parsed.path != "/callback"
+                or self.headers.get("Host") != f"127.0.0.1:{server.server_port}"
+                or query.get("state") != [state]
+                or query.get("iss", [ORIGIN + "/"]) != [ORIGIN + "/"]
+            ):
+                self.send_error(400)
+                return
+            codes = query.get("code", [])
+            result["code"] = codes[0] if len(codes) == 1 and "error" not in query else None
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(
+                "已收到回调。请关闭此页，返回 Stock-Copilot 终端查看授权结果。".encode()
+            )
+
+    with HTTPServer(("127.0.0.1", 0), Callback) as server:
+        redirect = callback_url(server.server_port)
+        try:
+            with httpx2.Client(timeout=15, trust_env=False) as client:
+                meta = (
+                    client.get(ORIGIN + "/.well-known/oauth-authorization-server")
+                    .raise_for_status()
+                    .json()
+                )
+                if meta.get("issuer") != ORIGIN + "/" or "S256" not in meta.get(
+                    "code_challenge_methods_supported", []
+                ):
+                    raise BrokerError("同花顺授权元数据不匹配")
+                # TZZB rejects 'scope' during dynamic registration. Request it at consent only.
+                info = (
+                    client.post(
+                        ORIGIN + "/oauth2/register",
+                        json={
+                            "client_name": "Stock-Copilot",
+                            "redirect_uris": [redirect],
+                            "grant_types": ["authorization_code", "refresh_token"],
+                            "response_types": ["code"],
+                            "token_endpoint_auth_method": "none",
+                        },
+                    )
+                    .raise_for_status()
+                    .json()
+                )
+                cid = info["client_id"]
+        except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            raise BrokerError("同花顺 OAuth 客户端注册失败，请检查网络并重试") from None
+        url = (
+            ORIGIN
+            + "/oauth2/authorize?"
+            + urlencode(
+                {
+                    "client_id": cid,
+                    "response_type": "code",
+                    "redirect_uri": redirect,
+                    "scope": SCOPE,
+                    "resource": MCP_URL,
+                    "state": state,
+                    "code_challenge": pkce.code_challenge,
+                    "code_challenge_method": "S256",
+                }
+            )
+        )
+        if not webbrowser.open(url):
+            print("请在本机浏览器中打开以下一次性授权链接，切勿转发。", url, file=sys.stderr)
+        server.timeout = 1
+        deadline = time.monotonic() + 300
+        while not result and time.monotonic() < deadline:
+            server.handle_request()
+        if not result.get("code"):
+            raise BrokerError("授权被拒绝或超时，请重新执行 broker connect")
+        try:
+            return Grant(
+                client_id=cid,
+                port=server.server_port,
+                code=result["code"],
+                verifier=pkce.code_verifier,
+            )
+        except ValueError:
+            raise BrokerError("同花顺授权回调无效") from None
+
+
+def token_path() -> Path:
+    return workspace().root / "tzzb.json"
+
+
+def broker_lock() -> FileLock:
+    return FileLock(private_dir(workspace().root) / "tzzb.lock", timeout=120)
+
+
+def _exchange(client_id: str, **params: str) -> dict:
+    try:
+        with httpx2.Client(timeout=20, trust_env=False) as client:
+            response = client.post(
+                ORIGIN + "/oauth2/token",
+                data={
+                    "client_id": client_id,
+                    "resource": MCP_URL,
+                    **params,
+                },
+            )
+            token = OAuthToken.model_validate(response.raise_for_status().json())
+        if not token.access_token or (token.scope and token.scope != SCOPE):
+            raise BrokerError("投资账本返回的授权范围异常")
+        return {
+            "client_id": client_id,
+            "access_token": token.access_token,
+            "refresh_token": token.refresh_token or params.get("refresh_token"),
+            "expires_at": time.time() + token.expires_in if token.expires_in is not None else None,
+        }
+    except (httpx2.HTTPError, ValueError):
+        raise BrokerError("投资账本令牌获取失败，请检查网络或重新执行 broker connect") from None
+
+
+def manage_broker(grant: Grant | None) -> dict:
+    with broker_lock():
+        if grant is None:
+            token_path().unlink(missing_ok=True)
+            return {"broker_credentials_saved": False}
+        record = _exchange(
+            grant.client_id,
+            grant_type="authorization_code",
+            code=grant.code,
+            code_verifier=grant.verifier,
+            redirect_uri=callback_url(grant.port),
+        )
+        save_private_json(token_path(), record)
+        return {"broker_credentials_saved": True}
+
+
+def access_token(*, refresh: bool = False) -> str:
+    """Caller holds the workspace lock until the complete snapshot has been saved."""
+    try:
+        record = json.loads(token_path().read_text(encoding="utf-8"))
+        expires = record["expires_at"]
+        if refresh or (expires is not None and expires <= time.time() + 30):
+            if not record.get("refresh_token"):
+                raise BrokerError("投资账本授权已过期，请重新执行 broker connect")
+            record = _exchange(
+                record["client_id"],
+                grant_type="refresh_token",
+                refresh_token=record["refresh_token"],
+            )
+            save_private_json(token_path(), record)
+        return record["access_token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise BrokerError("没有可用的投资账本授权，请执行 stock-copilot broker connect") from None

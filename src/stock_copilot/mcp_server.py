@@ -1,0 +1,328 @@
+"""MCP (Model Context Protocol) stdio and HTTP server for Stock-Copilot.
+
+Allows any MCP-compatible Agent Harness (Claude Code, Claude Desktop, Cursor,
+Antigravity, Codex, OpenCode, Windsurf) to:
+1. Sync & query real-time/post-market multi-account holdings and stock transactions;
+2. Pull 4-dimensional market intelligence (trend/technicals, 5-level orderbook & capital flow,
+   official announcements & news, stock fundamentals / ETF top holdings & IOPV);
+3. Read and write back structured persistent memory (`investor_profile`, `stock_thesis_cards`,
+   and `decision_journal`) independent of the harness's own ephemeral session memory.
+"""
+
+from __future__ import annotations
+
+from inspect import signature
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from .auth import AuthError, KeyStore, bind_workspace, credentials, workspace
+from .config import iso_date
+from .context_builder import CopilotContextService
+from .ledger_db import LedgerDatabase
+from .sync.oauth import BrokerError, token_path
+
+
+class PortfolioMCPServer(MCPServer):
+    """Validate raw tool arguments before the SDK can silently drop extra keys."""
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.name in _PORTFOLIO_PARAMS:
+                tool.input_schema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(self, name, arguments, context=None):
+        if name in _PORTFOLIO_PARAMS:
+            if arguments.keys() - _PORTFOLIO_PARAMS[name]:
+                raise ToolError("工具参数未声明，实时同步不接受日期参数")
+            if "snapshot_date" in arguments and arguments.get("sync_first"):
+                raise ToolError("实时同步不能指定日期")
+            if arguments.get("snapshot_date") is not None:
+                try:
+                    iso_date(arguments["snapshot_date"])
+                except (ValueError, TypeError):
+                    raise ToolError("日期必须为有效的 YYYY-MM-DD") from None
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = PortfolioMCPServer(
+    name="stock-copilot",
+    title="Stock-Copilot Multi-Account Data & Persistent Memory Engine",
+    description=(
+        "当前工作区的投资账本盘后持仓同步、四维行情/盘口/公告/基本面拉取、"
+        "以及跨Agent Harness持久化的投资逻辑与决策记忆引擎。"
+    ),
+    version="0.2.0",
+)
+
+
+def _service() -> CopilotContextService:
+    workspace()
+    return CopilotContextService()
+
+
+@mcp.tool(name="copilot_status", description="返回当前认证工作区及账本状态，不含凭证或服务器路径。")
+def copilot_status() -> dict[str, Any]:
+    ws = workspace()
+    return {
+        "user_id": ws.user_id,
+        "broker_credentials_saved": token_path().is_file(),
+        **LedgerDatabase().sync_status(),
+    }
+
+
+@mcp.tool(
+    name="copilot_sync_portfolio",
+    description="只读同步当前持仓。若报告账户减少或替换，仅在用户确认所列变动后，将 confirmation_token 作为 confirm_accounts 传入重试。",
+)
+def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any]:
+    try:
+        return _service().get_portfolio_context(sync_first=True, confirm_accounts=confirm_accounts)
+    except BrokerError as exc:
+        return exc.as_result()
+
+
+@mcp.tool(
+    name="copilot_get_daily_brief",
+    description=(
+        "【每次会话必调入口】获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
+        "当日买卖流水、持久化的投资人画像、个股逻辑卡与最近沟通决策历史。"
+    ),
+)
+def copilot_get_daily_brief(
+    sync_first: bool = False,
+    snapshot_date: str | None = None,
+    recent_journal_limit: int = 8,
+) -> dict[str, Any]:
+    try:
+        return _service().get_portfolio_context(
+            snapshot_date=snapshot_date,
+            sync_first=sync_first,
+            recent_journal_limit=recent_journal_limit,
+        )
+    except BrokerError as exc:
+        return exc.as_result()
+
+
+@mcp.tool(
+    name="copilot_get_stock_dossiers",
+    description=(
+        "拉取指定标的（传 'ALL' 则自动拉取当前多账户全部在持股票与ETF，也可传逗号分隔如 '600001.SH,510001.SH'）"
+        "的四维深度数据包：1.走势与均线/MACD/RSI/ATR技术指标；2.收盘五档买卖盘口、内外盘、尾盘30分钟异动与主力资金流；"
+        "3.官方公告与财经新闻；4.个股财务估值或ETF规模/折溢价/前十大重仓股，并附带该股持仓成本与历史讨论记忆。"
+    ),
+)
+def copilot_get_stock_dossiers(
+    symbols: str = "ALL",
+    snapshot_date: str | None = None,
+    force_refresh_market: bool = False,
+    include_web_search: bool = False,
+) -> dict[str, Any]:
+    sym_list = (
+        ["ALL"]
+        if symbols.strip().upper() in ("", "ALL")
+        else [s.strip() for s in symbols.split(",") if s.strip()]
+    )
+    return _service().get_stock_dossiers(
+        symbols=sym_list,
+        snapshot_date=snapshot_date,
+        force_refresh_market=force_refresh_market,
+        include_web_search=include_web_search,
+    )
+
+
+_PORTFOLIO_PARAMS = {
+    fn.__name__: signature(fn).parameters.keys()
+    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers)
+}
+
+
+@mcp.tool(
+    name="copilot_web_search",
+    description=(
+        "进阶财经联网搜索（支持博查 Bocha 时效搜索 + DeepSeek Search API 高权威重排双引擎，内置6小时本地缓存节省额度）。"
+        "适合按赛道/主题聚合搜索（如一次搜 '科创芯片 半导体 最新政策催化' 覆盖整个板块，避免逐只重复消耗额度）。"
+        "provider 可选: 'auto' | 'bocha' | 'deepseek'；days 控制时间窗口（1=一天内，7=一周内，30=一月内）。"
+    ),
+)
+def copilot_web_search(
+    query: str,
+    provider: str = "auto",
+    days: int = 7,
+    max_results: int = 6,
+    need_content: bool = False,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    prov = provider if provider in ("auto", "bocha", "deepseek") else "auto"
+    return _service().market.web_search.search(
+        query=query,
+        provider=prov,  # type: ignore[arg-type]
+        days=days,
+        max_results=max_results,
+        need_content=need_content,
+        force_refresh=force_refresh,
+    )
+
+
+@mcp.tool(
+    name="copilot_fetch_url",
+    description=(
+        "进阶网页/研报全文精读工具：优先调用 DeepSeek Fetch API (`/v1/tools/fetch`) 将目标新闻或机构研报 URL "
+        "转化为干净 Markdown 正文，带6小时缓存。"
+    ),
+)
+def copilot_fetch_url(url: str, max_chars: int = 8000) -> dict[str, Any]:
+    return _service().market.web_search.fetch_url_markdown(url=url, max_chars=max_chars)
+
+
+@mcp.tool(
+    name="memory_query",
+    description=(
+        "查询独立沉淀在仓库中的持久化投资记忆：包含投资人画像、所有或指定个股的逻辑卡片(StockThesisCard)，"
+        "以及支持按股票代码或关键词(FTS5全文检索)查询过往跨会话讨论与决策日志。"
+    ),
+)
+def memory_query(
+    symbol: str = "",
+    keyword: str = "",
+    limit: int = 10,
+) -> dict[str, Any]:
+    memory = _service().memory
+    profile = memory.get_profile()
+    theses = [memory.get_thesis(symbol)] if symbol.strip() else memory.list_theses()
+    journal = memory.query_journal(
+        symbol=symbol or None,
+        keyword=keyword or None,
+        limit=limit,
+    )
+    return {
+        "investor_profile": profile.model_dump(),
+        "thesis_cards": [t.model_dump() for t in theses if t is not None],
+        "decision_journal": [j.model_dump() for j in journal],
+    }
+
+
+@mcp.tool(
+    name="memory_update_profile",
+    description=(
+        "更新并持久化投资人长期画像与多账户策略定位（如风险容忍度、交易风格、账户定位、交易铁律）。"
+    ),
+)
+def memory_update_profile(
+    risk_tolerance: str | None = None,
+    trading_style: str | None = None,
+    account_strategies: dict[str, str] | None = None,
+    standing_rules: list[str] | None = None,
+    notes: str | None = None,
+    harness: str = "mcp-agent",
+) -> dict[str, Any]:
+    updated = _service().memory.update_profile(
+        {
+            "risk_tolerance": risk_tolerance,
+            "trading_style": trading_style,
+            "account_strategies": account_strategies,
+            "standing_rules": standing_rules,
+            "notes": notes,
+        },
+        harness=harness,
+    )
+    return {"status": "saved", "investor_profile": updated.model_dump()}
+
+
+@mcp.tool(
+    name="memory_upsert_thesis",
+    description=(
+        "创建或更新单只股票/ETF的持久化投资逻辑与操作计划卡（StockThesisCard），同步写入SQLite与Markdown镜像。"
+        "thesis_health 可选: STRENGTHENED / INTACT / WEAKENED / INVALIDATED / UNASSESSED；"
+        "status 可选: HOLDING / WATCHING / CLEARED。"
+    ),
+)
+def memory_upsert_thesis(
+    symbol: str,
+    name: str | None = None,
+    status: str | None = None,
+    core_thesis: str | None = None,
+    thesis_health: str | None = None,
+    bull_factors: list[str] | None = None,
+    bear_risks: list[str] | None = None,
+    target_price: float | None = None,
+    stop_loss_price: float | None = None,
+    add_condition: str | None = None,
+    trim_condition: str | None = None,
+    next_action_plan: str | None = None,
+    harness: str = "mcp-agent",
+) -> dict[str, Any]:
+    card = _service().memory.upsert_thesis(
+        {
+            "symbol": symbol,
+            "name": name,
+            "status": status,
+            "core_thesis": core_thesis,
+            "thesis_health": thesis_health,
+            "bull_factors": bull_factors,
+            "bear_risks": bear_risks,
+            "target_price": target_price,
+            "stop_loss_price": stop_loss_price,
+            "add_condition": add_condition,
+            "trim_condition": trim_condition,
+            "next_action_plan": next_action_plan,
+        },
+        harness=harness,
+    )
+    return {"status": "saved", "thesis_card": card.model_dump()}
+
+
+@mcp.tool(
+    name="memory_record_turn",
+    description=(
+        "【强制写回工具】在每轮盘后复盘或与用户的投顾对话给出结论时调用，将本轮用户诉求、核心数据锚点、"
+        "多维推演逻辑、结构化操作建议(decisions)与待跟踪观察项独立沉淀至仓库 SQLite FTS5 与 Markdown 日志中。"
+        "decisions 每项格式: {symbol, name, verdict(HOLD/BUY_ADD/TRIM_PROFIT/REDUCE_RISK/STOP_LOSS/CLEARED_REVIEW/WATCH), trigger_condition, rationale}。"
+    ),
+)
+def memory_record_turn(
+    user_input_summary: str,
+    discussion_and_rationale: str,
+    turn_type: str = "PORTFOLIO_QA",
+    related_symbols: list[str] | None = None,
+    key_data_anchors: dict[str, Any] | None = None,
+    decisions: list[dict[str, Any]] | None = None,
+    follow_up_watch_items: list[str] | None = None,
+    harness: str = "mcp-agent",
+) -> dict[str, Any]:
+    rec = _service().memory.record_turn(
+        {
+            "harness": harness,
+            "turn_type": turn_type,
+            "related_symbols": related_symbols or [],
+            "user_input_summary": user_input_summary,
+            "key_data_anchors": key_data_anchors or {},
+            "discussion_and_rationale": discussion_and_rationale,
+            "decisions": decisions or [],
+            "follow_up_watch_items": follow_up_watch_items or [],
+        }
+    )
+    return {
+        "status": "recorded",
+        "turn_id": rec.turn_id,
+        "journal_markdown": f"journal/{rec.session_date}.md",
+        "record": rec.model_dump(),
+    }
+
+
+def run_mcp_stdio() -> None:
+    """Run Stock-Copilot MCP server over stdio transport."""
+    store = KeyStore()
+    cred = credentials()
+    if cred.server:
+        raise AuthError("远程凭证请直接用于 HTTP MCP，不能启动本地 stdio 服务")
+    store.authenticate(cred.key)
+    with bind_workspace(lambda: store.authenticate(cred.key)):
+        mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    run_mcp_stdio()
