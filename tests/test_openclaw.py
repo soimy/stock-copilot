@@ -366,3 +366,153 @@ def test_missing_account_vs_zero_holdings(client, monkeypatch):
     summary = preview(client)
     assert "0 项持仓" in summary and "滞后" in summary
     assert "已核验" in bot(client, "alice", "确认账本 " + action(summary, "确认账本"))
+
+
+def test_user_interview_restart_edit_and_thesis(client, settings):
+    enroll(client)
+    _, auth = login(client)
+    token = auth["access_token"]
+    assert "先连接" in bot(client, "alice", "画像")
+    status(client, token)
+    ref = action(preview(client), "确认账本")
+    bot(client, "alice", "确认账本 " + ref)
+    assert "用途" in bot(client, "alice", "画像")
+    bot(client, "alice", "回答 三年")
+    bot(client, "alice", "稍后继续")
+    with TestClient(create_lab_app(settings), base_url=ORIGIN) as restarted:
+        assert "风险承受" in bot(restarted, "alice", "继续初始化")
+    for reply in ("跳过", "回答 先复核", "回答 乙用途", "回答 甲用途"):
+        page = bot(client, "alice", reply)
+    old = action(page, "确认保存")
+    new = action(bot(client, "alice", "修改 1 五年"), "确认保存")
+    assert "失效" in bot(client, "alice", "确认保存 " + old)
+    def memory():
+        return rpc(client, "alice", token, "memory_query").json()["result"]["structuredContent"]
+    assert not memory()["investor_profile"]["notes"]
+    assert "已保存" in bot(client, "alice", "确认保存 " + new)
+    assert "已保存" not in bot(client, "alice", "确认保存 " + new)
+    data = memory()["investor_profile"]
+    assert data["notes"] == "五年" and data["standing_rules"] == ["先复核"]
+    assert "未设定" in data["risk_tolerance"]
+    assert data["account_strategies"] == {"模拟账户甲": "甲用途", "模拟账户乙": "乙用途"}
+    assert "510001.SH" in bot(client, "alice", "继续建卡")
+    assert "请从" in bot(client, "alice", "建卡 600001.SH")
+    assert "最初" in bot(client, "alice", "建卡 510001.SH")
+    for reply in ("回答 分散配置", "回答 指数规则变化", "回答 乙长期", "跳过"):
+        page = bot(client, "alice", reply)
+    assert not memory()["thesis_cards"]
+    assert "已保存" in bot(client, "alice", "确认保存 " + action(page, "确认保存"))
+    assert "暂无" in bot(client, "alice", "建卡 510001.SH")
+    data = memory()
+    card, = data["thesis_cards"]
+    assert card["thesis_health"] == "UNASSESSED" and card["asset_type"] == "ETF"
+    assert "模拟账户乙 · 乙长期" in card["core_thesis"] and card["bear_risks"] == ["指数规则变化"]
+    assert not card["target_price"] and not card["stop_loss_price"] and not card["next_action_plan"]
+    assert len(data["decision_journal"]) == 2
+    assert all(not r["decisions"] for r in data["decision_journal"])
+
+
+def test_interview_mirror_recovery(client, settings, monkeypatch):
+    from pathlib import Path
+    enroll(client)
+    _, grant = login(client)
+    token = grant["access_token"]
+    status(client, token)
+    for command in ("画像", "回答 五年", "跳过", "跳过"):
+        page = bot(client, "alice", command)
+    confirm = "确认保存 " + action(page, "确认保存")
+    original = Path.open
+    def fail_markdown(path, *args, **kwargs):
+        if path.parent.name == "journal" and path.suffix == ".md":
+            raise OSError("synthetic mirror fault")
+        return original(path, *args, **kwargs)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "open", fail_markdown)
+        assert "尚未全部" in bot(client, "alice", confirm)
+    assert "已保存" in bot(client, "alice", confirm)
+    root = Admission(settings).root
+    journal, = root.glob("users/*/memory/journal/*.jsonl")
+    assert len(journal.read_text().splitlines()) == 1
+    assert journal.with_suffix(".md").read_text().count("记录ID") == 1
+
+
+def test_interview_rebind_and_concurrent_profile_change(client, settings):
+    from stock_copilot.auth import bind_workspace
+    from stock_copilot.memory.store import MemoryStore
+    from stock_copilot.openclaw.provider import Provider
+
+    enroll(client)
+    _, first = login(client)
+    status(client, first["access_token"])
+    for cmd in ("画像", "回答 一年", "跳过", "跳过"):
+        summary = bot(client, "alice", cmd)
+    old = action(summary, "确认保存")
+    _, second = login(client)
+    token = second["access_token"]
+    assert "先连接" in bot(client, "alice", "确认保存 " + old)
+    status(client, token)
+    restored = bot(client, "alice", "确认保存 " + old)
+    new = action(restored, "确认保存")
+    assert old != new
+    assert "失效" in bot(client, "alice", "确认保存 " + old)
+    ws = Provider(settings, ORIGIN).resolve("alice", token)
+    with bind_workspace(lambda: ws):
+        MemoryStore().update_profile({"notes": "保留这条记录"})
+    assert "未覆盖" in bot(client, "alice", "确认保存 " + new)
+    assert "已清除" in bot(client, "alice", "放弃草稿")
+    result = rpc(client, "alice", token, "memory_query").json()["result"]["structuredContent"]
+    assert result["investor_profile"]["notes"] == "保留这条记录"
+    assert not result["decision_journal"]
+
+
+def test_failed_card_write_rechecks_holdings_and_can_discard(client, monkeypatch):
+    from stock_copilot.memory.store import MemoryStore
+    enroll(client)
+    _, grant = login(client)
+    token = grant["access_token"]
+    status(client, token)
+    bot(client, "alice", "确认账本 " + action(preview(client), "确认账本"))
+    for cmd in ("建卡 510001.SH", "回答 分散", "跳过", "跳过", "跳过"):
+        page = bot(client, "alice", cmd)
+    confirm = "确认保存 " + action(page, "确认保存")
+    with monkeypatch.context() as scoped:
+        def fail(*args, **kwargs):
+            raise OSError("synthetic pre-write failure")
+        scoped.setattr(MemoryStore, "upsert_thesis", fail)
+        assert "尚未全部" in bot(client, "alice", confirm)
+    disconnect = action(bot(client, "alice", "断开账本"), "确认断开")
+    bot(client, "alice", "确认断开 " + disconnect)
+    assert "未覆盖" in bot(client, "alice", confirm)
+    assert "已清除" in bot(client, "alice", "放弃草稿")
+    assert not rpc(client, "alice", token, "memory_query").json()["result"]["structuredContent"]["thesis_cards"]
+
+
+def test_partial_jsonl_and_committed_profile_retry(client, settings, monkeypatch):
+    import json
+    from stock_copilot.memory.store import MemoryStore
+    enroll(client)
+    _, grant = login(client)
+    status(client, grant["access_token"])
+    for cmd in ("画像", "回答 期限五年", "跳过", "跳过"):
+        page = bot(client, "alice", cmd)
+    confirm = "确认保存 " + action(page, "确认保存")
+
+    def partial(memory, record, **kw):
+        path = memory.journal_dir / f"{record.session_date}.jsonl"
+        content = record.model_dump_json().encode()
+        path.write_bytes(content[:content.index("本人".encode()) + 1])
+        md = (f"# {record.session_date} 投顾沟通与决策日志\n\n" +
+              memory._render_turn_md(record)).encode()
+        path.with_suffix(".md").write_bytes(md[:md.index("本人".encode()) + 1])
+        raise OSError("synthetic partial write")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(MemoryStore, "_write_turn_mirrors", partial)
+        assert "尚未全部" in bot(client, "alice", confirm)
+    monkeypatch.setattr(MemoryStore, "update_profile", lambda *a, **kw: pytest.fail("replayed write"))
+    assert "已保存" in bot(client, "alice", confirm)
+    journal, = Admission(settings).root.glob("users/*/memory/journal/*.jsonl")
+    assert json.loads(journal.read_text())["user_input_summary"] == "本人确认投资画像"
+    assert journal.read_bytes().endswith(b"\n")
+    md = journal.with_suffix(".md").read_text()
+    assert md.count("记录ID") == 1 and md.count("本人确认投资画像") == 1

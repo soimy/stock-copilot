@@ -17,6 +17,7 @@ from starlette.responses import HTMLResponse, PlainTextResponse, RedirectRespons
 
 from ..auth import Workspace, bind_workspace
 from .ledger import ledger_command
+from .interview import VERBS, interview
 from .admission import Admission, Peer, digest
 
 SCOPES = ["portfolio.read", "memory.read"]
@@ -96,13 +97,17 @@ class Provider(Admission):
             return "unlink_prompt", ticket, f"将撤销当前连接，保留数据。确认请发 /stock 确认解绑 {action}"
         grant = db.execute("SELECT family FROM grants JOIN verified USING(actor,family) "
                            "WHERE actor=? AND deadline>?", (name, now)).fetchone()
-        if verb in {"授权账本", "同意只读", "取消账本", "确认账本", "账户不符", "账本", "断开账本", "确认断开"}:
+        if verb in VERBS or verb in {"授权账本", "同意只读", "取消账本", "确认账本", "账户不符", "账本", "断开账本", "确认断开"}:
             ws = self.workspace_for(row["uid"])
             if not grant or not ws:
                 return "denied", ticket, "请先连接并通过助理查询连接状态。"
             with bind_workspace(lambda: ws):
+                if verb in VERBS:
+                    return "interview", ticket, interview(grant["family"], verb, ref, now)
                 reply = ledger_command(grant["family"], verb, ref, now)
             return "ledger", ticket, reply
+        if grant:
+            return "progress", ticket, "申请已通过，连接已验证。可发 /stock 账本、/stock 画像、/stock 继续初始化 或 /stock 建卡。"
         connected = db.execute("SELECT 1 FROM grants WHERE actor=? AND deadline>?", (name, now)).fetchone()
         if connected:
             return "progress", ticket, "申请已通过，已授权。请在助理中查询连接状态。"
