@@ -11,14 +11,10 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from mcp.server.transport_security import RequestBodyLimitMiddleware
 from pydantic import BaseModel, Field, model_validator
-from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Route
 
 from ..auth import AuthError
 from ..config import data_root, private_dir
@@ -33,6 +29,12 @@ class Peer(BaseModel, extra="forbid", frozen=True):
     name: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     role: Literal["admin", "user"]
     bot_sha256: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+    transport_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", repr=False)
+    gateway_port: int | None = Field(default=None, ge=1024, le=65535)
+
+    @property
+    def callback(self):
+        return f"http://127.0.0.1:{self.gateway_port}/oauth/mcp/callback"
 
 
 class Settings(BaseModel, extra="forbid"):
@@ -44,6 +46,18 @@ class Settings(BaseModel, extra="forbid"):
                 or len({p.bot_sha256 for p in self.peers}) != len(self.peers)
                 or {p.role for p in self.peers} != {"admin", "user"}):
             raise ValueError("需要独立的用户与管理员身份")
+        hashes = [p.bot_sha256 for p in self.peers]
+        ports = []
+        for peer in self.peers:
+            if bool(peer.transport_sha256) != bool(peer.gateway_port):
+                raise ValueError("必须同时配置 Gateway 和 MCP 传输凭证")
+            if peer.transport_sha256:
+                if peer.role == "admin":
+                    raise ValueError("审批身份不能连接 MCP")
+                hashes.append(peer.transport_sha256)
+                ports.append(peer.gateway_port)
+        if len(set(hashes)) != len(hashes) or len(set(ports)) != len(ports):
+            raise ValueError("不得共用 Gateway 或凭证")
         return self
 
     @classmethod
@@ -175,11 +189,3 @@ class Admission:
             return JSONResponse({}, 400)
         text = await run_in_threadpool(self.command, peer, cmd)
         return JSONResponse({"text": text}, headers={"Cache-Control": "no-store"})
-
-
-def create_lab_app(settings: Settings):
-    service = Admission(settings)
-    app = Starlette(routes=[Route("/bot", service.endpoint, methods=["POST"])])
-    return TrustedHostMiddleware(
-        RequestBodyLimitMiddleware(app, max_body_size=4096), allowed_hosts=["127.0.0.1"]
-    )

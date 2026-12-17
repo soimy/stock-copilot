@@ -20,3 +20,35 @@
 4. 用户发 `/stock 开通`、`/stock 确认申请`。管理员发 `/stock 待处理`、`/stock 通过 申请号`。用户发 `/stock 进度`。也可退回、拒绝、停用或由本人撤回。待审有效期 24 小时，退回重提换新申请号以拒绝旧审批。事件 ID 只去重同一 HTTP 事件，重复的 TUI 消息由申请状态约束。
 
 已在两套本地 Gateway 和真实 TUI 验证申请、查待办、批准与进度查询，模型用量为零。回归命令为 `uv run --locked pytest -q` 和 `node --test integrations/openclaw/command.test.mjs`。尚未验证真实渠道投递或手机回调。
+
+## 2026-12-18 P1b　逐用户 MCP OAuth
+
+只在用户的试点配置项中增加 `gateway_port` 和 `transport_sha256`，分别是该 Gateway 的回环端口和独立传输秘密的 SHA-256 摘要。管理身份不允许配置。每个测试身份独占 Gateway、传输秘密和 Bot 秘密。服务仅运行单实例。禁止将配置和状态目录置于仓库，切勿复用代号。传输证明仅用于本地测试，生产环境仍需可信路由和独立的双向 TLS 身份。
+
+Gateway 的 `gateway.publicOrigin` 使用该 Gateway 的 `http://127.0.0.1:端口`。在 `mcp.servers` 中配置如下服务，替换占位符。仅使用隔离的本地模拟模型，禁用文件、Shell 和外发工具。
+
+```json
+{
+  "stock-copilot": {
+    "url": "http://127.0.0.1:31940/mcp",
+    "transport": "streamable-http",
+    "auth": "oauth",
+    "oauth": {"identity":"per-requester","scope":"portfolio.read memory.read"},
+    "headers": {"X-Stock-Transport":"<independent-random-transport-secret>"}
+  }
+}
+```
+
+完成审批后，先发 `/stock 连接`，5 分钟内通过原生个人登录动作打开授权页。在发起连接的原会话回复页面显示的 `/stock 确认连接 匹配短语`，再回原页面点击同意。可发 `/stock 取消连接` 或 `/stock 解绑`。解绑需要再次确认。仅支持整个只读权限集合，工具仅允许 `copilot_status` 和 `memory_query`。资源服务逐次比对令牌与传输身份，完全独立于常规 Key 入口。
+
+已用 OpenClaw 2026.12.14 发行包的原生请求人凭证存储及授权函数完成两名合成用户的注册、授权码与 PKCE、状态查询、互换凭证拒绝。测试脚本模拟浏览器确认与回调传递。单独使用 token 登录的 TUI 未向测试模型提供个人连接工具，禁止改用共享登录。
+
+### 已验证的 TUI 登录路径
+
+本机另起独立测试反向代理，在 WSS 升级前校验客户端专用秘密，清除外部身份头并只向专属 Gateway 传递核实的单一测试身份。TUI 通过 [gateway.remote.edgeAuth](https://docs.openclaw.ai/gateway/remote) 访问这一代理。测试 CA 仅交给该 TUI 进程。Gateway 使用 [trusted-proxy](https://docs.openclaw.ai/gateway/trusted-proxy-auth) 和已配对的测试设备。插件要求代理地址仅有 `127.0.0.1`、显式 `allowLoopback`、唯一的 `allowUsers` 身份，并且插件配置的 `profileId` 与宿主解析的发送者完全一致。该值来自已核验的 Gateway 用户档案，不能从聊天输入。回环代理模式下，同机其他进程也可能提交身份头。仅用于隔离的测试机，禁止照搬到多人主机。不要将试验的代理、模型或网关视为生产依赖。
+
+使用 OpenClaw 2026.12.14 真实 TUI、Gateway、本地模拟模型、合成身份和脚本模拟的浏览器完成以下步骤。未改动 OpenClaw 发行代码。
+
+1. 在已批准用户的 TUI 发 `/stock 连接`，再发“连接股票助理”。模拟模型调用 `stock-copilot__connect`。原生 TUI 显示登录链接。
+2. 脚本打开登录页。在同一 TUI 回复匹配短语，脚本提交同意。Gateway 实际接收 `/oauth/mcp/callback` 并返回 200。
+3. 下一轮 TUI 查询连接状态，模型收到 `copilot_status` 的结构化响应，`mode=server`、`environment=lab`、`connected=true`。两位用户分别有独立的 OAuth 凭证，自动测试另外交错执行 16 次记忆读取。

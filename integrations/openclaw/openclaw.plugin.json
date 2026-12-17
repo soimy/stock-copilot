@@ -7,6 +7,9 @@
     "type": "object",
     "additionalProperties": false,
     "required": ["port"],
-    "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}}
+    "properties": {
+      "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+      "profileId": {"type": "string", "minLength": 1, "maxLength": 128}
+    }
   }
 }

@@ -13,10 +13,18 @@ export default {
       async handler(ctx) {
         const key = process.env.STOCK_COPILOT_LAB_BOT;
         const { gateway } = ctx.config;
+        const auth = gateway?.auth;
+        // A named proxy identity enables per-requester OAuth in Gateway TUI.
+        const singleProxy = auth?.mode === "trusted-proxy" &&
+          auth.trustedProxy?.allowLoopback === true &&
+          auth.trustedProxy.allowUsers?.length === 1 &&
+          Boolean(auth.trustedProxy.allowUsers[0]?.trim()) &&
+          Boolean(ctx.senderId) && ctx.senderId === api.pluginConfig.profileId &&
+          gateway.trustedProxies?.length === 1 && gateway.trustedProxies[0] === "127.0.0.1";
         if (!key || !ctx.isAuthorizedSender || ctx.channel !== "webchat" ||
             ctx.channelId !== "webchat" || ctx.sessionKey !== "agent:main:main" ||
-            ctx.senderId || ctx.accountId || ctx.messageThreadId != null ||
-            gateway?.bind !== "loopback" || gateway.auth?.mode !== "token") {
+            ctx.accountId || ctx.messageThreadId != null || gateway?.bind !== "loopback" ||
+            (!singleProxy && (auth?.mode !== "token" || ctx.senderId || api.pluginConfig.profileId))) {
           return { text: "仅限隔离的本地测试网关主会话。" };
         }
         try {

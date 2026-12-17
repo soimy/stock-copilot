@@ -407,9 +407,10 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             raise AuthError("OpenClaw 试点仅限独立的 127.0.0.1 HTTP 服务")
         import uvicorn
 
-        from .openclaw.admission import Settings, create_lab_app
+        from .openclaw.admission import Settings
+        from .openclaw.server import create_lab_app
 
-        uvicorn.run(create_lab_app(Settings.load(args.openclaw_lab)), host=args.host,
+        uvicorn.run(create_lab_app(Settings.load(args.openclaw_lab), args.port), host=args.host,
                     port=args.port, access_log=False, proxy_headers=False)
         return 0
     if args.transport == "http":

@@ -9,7 +9,8 @@ from starlette.testclient import TestClient
 
 from stock_copilot.auth import AuthError, KeyStore
 from stock_copilot.cli import build_parser, dispatch
-from stock_copilot.openclaw.admission import Admission, Settings, create_lab_app, digest
+from stock_copilot.openclaw.admission import Admission, Settings, digest
+from stock_copilot.openclaw.server import create_lab_app
 
 
 def key(name):
@@ -20,13 +21,17 @@ def key(name):
 def settings():
     return Settings(peers=[
         dict(name=name, role="admin" if name.startswith("mod") else "user",
-             bot_sha256=digest(key(name))) for name in ("alice", "bob", "mod", "mod2")
+             bot_sha256=digest(key(name)),
+             **({} if name.startswith("mod") else {
+                 "gateway_port": 31941 if name == "alice" else 31961,
+                 "transport_sha256": digest(key(name + "-transport")),
+             })) for name in ("alice", "bob", "mod", "mod2")
     ])
 
 
 @pytest.fixture
 def client(settings):
-    with TestClient(create_lab_app(settings), base_url="http://127.0.0.1") as client:
+    with TestClient(create_lab_app(settings), base_url="http://127.0.0.1:31940") as client:
         yield client
 
 
@@ -57,7 +62,7 @@ def test_lab_admission_and_persistence(client, settings):
     assert "已撤回" in bot(client, "alice", "撤回 " + ref)
     assert "已通过" not in bot(client, "mod", "通过 " + ref)
     ref = enroll(client)
-    with TestClient(create_lab_app(settings), base_url="http://127.0.0.1") as fresh:
+    with TestClient(create_lab_app(settings), base_url="http://127.0.0.1:31940") as fresh:
         assert "已通过" in bot(fresh, "alice", "进度")
         assert "已停用" in bot(fresh, "mod", "停用 " + ref)
         assert "停用" in bot(fresh, "alice", "确认申请")
@@ -116,3 +121,147 @@ def test_command_boundary(client, settings):
         dispatch(build_parser().parse_args([
             "mcp", "--transport", "http", "--openclaw-lab", "no", "--host", "0.0.0.0"
         ]))
+
+
+ORIGIN = "http://127.0.0.1:31940"
+RESOURCE = ORIGIN + "/mcp"
+
+
+def proof(name):
+    return {"X-Stock-Transport": key(name + "-transport")}
+
+
+def rpc(client, name, token, tool="copilot_status"):
+    return client.post("/mcp", headers={
+        **proof(name), "Authorization": "Bearer " + token,
+        "Accept": "application/json, text/event-stream",
+    }, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": tool, "arguments": {}}})
+
+
+def login(client, name="alice"):
+    import re
+    from urllib.parse import parse_qs, urlsplit
+    from mcp.client.auth.oauth2 import PKCEParameters
+
+    redirect = "http://127.0.0.1:%s/oauth/mcp/callback" % (31941 if name == "alice" else 31961)
+    registration = {"redirect_uris": [redirect], "token_endpoint_auth_method": "none",
+                    "grant_types": ["authorization_code", "refresh_token"]}
+    assert client.post("/register", json=registration).status_code == 401
+    assert client.post("/register", json={**registration, "redirect_uris": ["https://example.org"]},
+                       headers=proof(name)).status_code == 400
+    cid = client.post("/register", json=registration, headers=proof(name)).json()["client_id"]
+    pkce = PKCEParameters.generate()
+    params = dict(response_type="code", state="test", client_id=cid, resource=RESOURCE,
+                  redirect_uri=redirect, code_challenge_method="S256",
+                  code_challenge=pkce.code_challenge, scope="portfolio.read memory.read")
+    assert "error=access_denied" in client.get(
+        "/authorize", params=params, follow_redirects=False
+    ).headers["location"]
+    bot(client, name, "连接")
+    for invalid in ({"resource": "https://other.example.org/"}, {"code_challenge": "invalid"},
+                    {"scope": "admin"}, {"redirect_uri": "https://other.example.org"}):
+        bad = client.get("/authorize", params={**params, **invalid}, follow_redirects=False)
+        assert bad.status_code == 400 or "error=" in bad.headers["location"]
+    page = client.get("/authorize", params=params)
+    assert page.url.path == "/consent"
+    assert page.headers["cache-control"] == "no-store"
+    phrase = re.search(r"确认连接 ([a-f0-9]+)", page.text)[1]
+    assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
+    other = "alice" if name == "bob" else "bob"
+    assert "同意连接" not in bot(client, other, "确认连接 " + phrase)
+    assert "同意连接" in bot(client, name, "确认连接 " + phrase)
+    assert client.post(page.url, headers={"Origin": "https://other.example.org"}).status_code == 403
+    saved = client.cookies.get("stock_consent")
+    client.cookies.clear()
+    assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
+    client.cookies.set("stock_consent", saved)
+    response = client.post(page.url, headers={"Origin": ORIGIN}, follow_redirects=False)
+    client.cookies.clear()
+    assert response.status_code == 303
+    ret = response.headers["location"]
+    assert ret.startswith(redirect + "?")
+    values = parse_qs(urlsplit(ret).query)
+    assert values["state"] == ["test"] and values["iss"] == [ORIGIN]
+    assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 400
+    payload = dict(grant_type="authorization_code", code=values["code"][0], client_id=cid,
+                   code_verifier=pkce.code_verifier, redirect_uri=redirect, resource=RESOURCE)
+    for bad in ({"code_verifier": "x"*60}, {"resource": "https://other.example.org"}):
+        assert client.post("/token", data={**payload, **bad}, headers=proof(name)).status_code == 400
+    assert client.post("/token", data=payload, headers=proof(other)).status_code in (400, 401)
+    response = client.post("/token", data=payload, headers=proof(name))
+    assert response.status_code == 200
+    assert client.post("/token", data=payload, headers=proof(name)).status_code == 400
+    return cid, response.json()
+
+
+def test_oauth_isolation(client, settings):
+    assert client.get("/.well-known/oauth-protected-resource/mcp").json()["resource"] == RESOURCE
+    assert client.get("/.well-known/oauth-authorization-server").json()["issuer"] == ORIGIN
+    assert "resource_metadata" in client.get("/mcp").headers["www-authenticate"]
+    ref = enroll(client)
+    enroll(client, "bob")
+    _, a = login(client)
+    _, b = login(client, "bob")
+    for who, mine, other in (("alice", a, b), ("bob", b, a)):
+        token = mine["access_token"]
+        assert rpc(client, who, other["access_token"]).status_code == 401
+        assert rpc(client, who, KeyStore().issue()["api_key"]).status_code == 401
+        assert rpc(client, who, token).json()["result"]["structuredContent"]["connected"]
+        assert rpc(client, who, token, "memory_update_profile").json()["result"]["isError"]
+        assert client.post("/mcp/broker", headers=proof(who)).status_code == 404
+        assert token.encode() not in Admission(settings).path.read_bytes()
+    bot(client, "mod", "停用 " + ref)
+    assert rpc(client, "alice", a["access_token"]).status_code == 401
+    assert rpc(client, "bob", b["access_token"], "memory_query").status_code == 200
+
+
+def test_refresh_reuse_and_disconnect(client):
+    ref = enroll(client)
+    cid, first = login(client)
+    payload = dict(grant_type="refresh_token", client_id=cid, resource=RESOURCE,
+                   refresh_token=first["refresh_token"])
+    r = client.post("/token", data=payload, headers=proof("alice"))
+    second = r.json()
+    assert first["refresh_token"] != second["refresh_token"]
+    assert rpc(client, "alice", first["access_token"]).status_code == 401
+    assert rpc(client, "alice", second["access_token"]).status_code == 200
+    assert client.post("/token", data=payload, headers=proof("alice")).status_code == 400
+    assert rpc(client, "alice", second["access_token"]).status_code == 401
+    _, new = login(client)
+    assert "已撤销" not in bot(client, "alice", "确认解绑 " + ref)
+    action = bot(client, "alice", "解绑").split()[-1]
+    assert "已撤销" in bot(client, "alice", "确认解绑 " + action)
+    assert rpc(client, "alice", new["access_token"]).status_code == 401
+
+
+def test_rotating_transport_invalidates_grant(client, settings):
+    enroll(client)
+    _, grant = login(client)
+    settings.peers[0] = settings.peers[0].model_copy(update={"transport_sha256": digest(key("changed"))})
+    with TestClient(create_lab_app(settings), base_url=ORIGIN) as restarted:
+        headers = {"Authorization": "Bearer " + grant["access_token"], "X-Stock-Transport": key("changed")}
+        assert restarted.get("/mcp", headers=headers).status_code == 401
+
+
+def test_concurrent_oauth_workspace_reads(client, settings):
+    from stock_copilot.auth import bind_workspace
+    from stock_copilot.memory.store import MemoryStore
+    from stock_copilot.openclaw.provider import Provider
+
+    provider = Provider(settings, ORIGIN)
+    tokens = {}
+    for name in ["alice", "bob"]:
+        enroll(client, name)
+        _, grant = login(client, name)
+        tokens[name] = grant["access_token"]
+        ws = provider.resolve(name, tokens[name])
+        with bind_workspace(lambda: ws):
+            MemoryStore().update_profile({"notes": name})
+
+    def read(name):
+        result = rpc(client, name, tokens[name], "memory_query").json()["result"]
+        assert result["structuredContent"]["investor_profile"]["notes"] == name
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(read, ["alice", "bob"] * 8))
