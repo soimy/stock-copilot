@@ -34,6 +34,31 @@ class SyncRejected(ValueError):
         self.report = report
 
 
+def position_freshness(report: dict, snapshot_date: str | None = None) -> dict:
+    """Local sync success and broker data age are independent."""
+    now = datetime.now(timezone(timedelta(hours=8)))
+    age = {}
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    for key, stamp in report["last_broker_sync_at"].items():
+        seconds = None
+        try:
+            when = datetime.fromisoformat(stamp)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=now.tzinfo)
+            if len(stamp) > 10 and when <= now:
+                seconds = int((now - when).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            pass
+        age[key] = seconds
+    recent = (
+        report["status"] == "complete" and not report["stale"] and bool(age)
+        and (snapshot_date or report["latest_snapshot_date"]) == now.date().isoformat()
+        and all(n is not None and n <= 300 and n <= (now - midnight).total_seconds()
+                for n in age.values())
+    )
+    return {"broker_age_seconds": age, "positions_recent": recent, "sellable_verified": False}
+
+
 def _now() -> str:
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
 
@@ -162,7 +187,8 @@ class LedgerDatabase:
         if conn is None:
             with self._connect() as db:
                 db.execute("BEGIN")
-                return self.sync_status(db)
+                report = self.sync_status(db)
+                return {**report, **position_freshness(report)}
         row = conn.execute("SELECT report_json FROM sync_state WHERE id=1").fetchone()
         if row:
             return json.loads(row[0])
@@ -298,7 +324,7 @@ class LedgerDatabase:
             self._record(conn, report)
         if report["status"] != "complete":
             raise SyncRejected(report)
-        return report
+        return {**report, **position_freshness(report)}
 
     def _upsert_account_snapshot(
         self, conn: sqlite3.Connection, snap: AccountSnapshot, source: str

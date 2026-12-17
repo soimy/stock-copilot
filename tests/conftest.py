@@ -7,6 +7,7 @@ import pytest
 def isolated_storage(tmp_path, monkeypatch):
     monkeypatch.setenv("STOCK_COPILOT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("STOCK_COPILOT_AUTH_FILE", str(tmp_path / "client" / "credentials.json"))
+    monkeypatch.setattr("stock_copilot.config.ENV_FILE", tmp_path / ".env")
     for key in (
         "STOCK_COPILOT_API_KEY",
         "STOCK_COPILOT_SERVER",

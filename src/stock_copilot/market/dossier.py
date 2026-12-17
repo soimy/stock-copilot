@@ -17,10 +17,11 @@ Dimensions covered (100% free public feeds, zero API key required):
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import warnings
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +31,14 @@ import numpy as np
 import pandas as pd
 import requests
 
-from ..auth import workspace
+from ..auth import save_private_json, workspace
 from ..config import private_dir
+from .session import CN_TZ, session_at
 from .web_search import FinancialWebSearchService
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*inplace.*")
 
-CN_TZ = timezone(timedelta(hours=8))
 
 
 def normalize_code6(symbol_or_code: str) -> str:
@@ -88,7 +89,7 @@ def classify_asset_type(symbol_or_code: str) -> str:
 
 
 def _safe_float(val: Any) -> float | None:
-    if val is None or val == "" or val == "-" or val == "--":
+    if val is None:
         return None
     try:
         f = float(str(val).replace(",", "").strip())
@@ -97,6 +98,77 @@ def _safe_float(val: Any) -> float | None:
         return round(f, 4)
     except (ValueError, TypeError):
         return None
+
+
+def clean_numbers(value):
+    if isinstance(value, dict):
+        return {k: clean_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clean_numbers(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def daily_flow(bill: pd.DataFrame) -> dict:
+    last = bill.iloc[-1]
+    date = str(last["日期"])[:10]
+    datetime.strptime(date, "%Y-%m-%d")
+    main = _safe_float(last.get("主力净流入"))
+    recent = [_safe_float(n) for n in bill["主力净流入"].tail(5)] if "主力净流入" in bill else []
+
+    def wan(key):
+        amount = _safe_float(last.get(key))
+        return round(amount / 10000, 2) if amount is not None else None
+
+    return {
+        "date": date, "as_of_date": date, "is_intraday_realtime": False,
+        "today_main_net_inflow_wan": wan("主力净流入"),
+        "today_main_net_ratio_pct": _safe_float(last.get("主力净流入占比")),
+        "today_super_large_net_wan": wan("超大单净流入"),
+        "today_large_net_wan": wan("大单净流入"),
+        "today_retail_small_net_wan": wan("小单净流入"),
+        "5d_cumulative_main_net_wan": (
+            round(sum(recent) / 10000, 2) if len(recent) == 5 and None not in recent else None
+        ),
+        "flow_verdict": (
+            None if main is None else "主力明显净流入" if main > 5e6
+            else "主力明显净流出" if main < -5e6 else "主力资金基本均衡"
+        ),
+    }
+
+
+def late_session(code: str, now: datetime) -> dict:
+    phase = session_at(now)
+    day = now.date().isoformat()
+    if phase in ("LATE_SESSION", "CLOSE_AUCTION"):
+        return {"date": day, "status": "in_progress"}
+    if phase != "CLOSED":
+        return {"date": day, "status": "not_in_late_session"}
+    incomplete = {"date": day, "status": "incomplete"}
+    try:
+        frame = ef.stock.get_quote_history(code, klt=15, beg=day.replace("-", ""), fqt=0)
+        bars = frame.set_index(frame["日期"].astype(str).str.slice(0, 16))
+        expected = [f"{day} {minute // 60:02}:{minute % 60:02}"
+                    for start in (570, 780) for minute in range(start + 15, start + 121, 15)]
+        bars = bars.loc[expected]
+        amounts = [_safe_float(v) for v in bars["成交额"]]
+        start = _safe_float(bars["开盘"].iloc[-2])
+        end = _safe_float(bars["收盘"].iloc[-1])
+        if (len(bars) != 16 or not start or not end or min(start, end) <= 0
+                or None in amounts or min(amounts) < 0 or sum(amounts) <= 0):
+            return incomplete
+        change = round((end / start - 1) * 100, 2)
+        share = round(sum(amounts[-2:]) / sum(amounts) * 100, 2)
+    except Exception:
+        return incomplete
+    tag = "尾盘平稳"
+    if abs(change) >= 0.6 and share >= 15:
+        tag = "尾盘放量抢筹拉升" if change > 0 else "尾盘放量跳水出货"
+    return {
+        "date": day, "status": "complete", "change_1430_to_1500_pct": change,
+        "amount_share_of_day_pct": share, "volume_share_of_day_pct": share, "behavior_tag": tag,
+    }
 
 
 class MarketDossierService:
@@ -110,7 +182,8 @@ class MarketDossierService:
         self.web_search = FinancialWebSearchService()
 
     def _cache_path(self, symbol: str, include_web_search: bool = False) -> Path:
-        date_tag = datetime.now(tz=CN_TZ).strftime("%Y%m%d")
+        now = datetime.now(CN_TZ)
+        date_tag = f"{now:%Y%m%d}_{session_at(now)}"
         suffix = "_ws" if include_web_search else ""
         return self.cache_dir / f"{symbol}_{date_tag}{suffix}.json"
 
@@ -128,20 +201,23 @@ class MarketDossierService:
         cache_file = self._cache_path(symbol, include_web_search=include_web_search)
         if not force_refresh and cache_file.exists():
             age = time.time() - cache_file.stat().st_mtime
-            if age <= self.cache_ttl_seconds:
+            if 0 <= age <= self.cache_ttl_seconds:
                 try:
-                    return json.loads(cache_file.read_text(encoding="utf-8"))
+                    return clean_numbers(json.loads(cache_file.read_text(encoding="utf-8")))
                 except Exception:
                     pass
 
-        quote_orderbook = self._fetch_tencent_orderbook_and_quote(symbol, asset_type)
+        try:
+            quote_orderbook = self._fetch_tencent_orderbook_and_quote(symbol, asset_type)
+        except (ValueError, OverflowError):
+            quote_orderbook = {"error": "盘口格式异常"}
         technicals = self._fetch_technicals(code)
         sec_name = quote_orderbook.get("name") or technicals.get("name") or code
         capital_flow = self._fetch_capital_flow_and_late_session(code)
         news_catalysts = self._fetch_news_and_announcements(
             code, asset_type, sec_name=sec_name, include_web_search=include_web_search
         )
-        fundamentals = self._fetch_fundamentals_or_etf_profile(code, asset_type, quote_orderbook)
+        fundamentals = self._fetch_fundamentals_or_etf_profile(symbol, asset_type, quote_orderbook)
 
         dossier: dict[str, Any] = {
             "symbol": symbol,
@@ -149,7 +225,9 @@ class MarketDossierService:
             "name": quote_orderbook.get("name") or technicals.get("name") or code,
             "asset_type": asset_type,
             "generated_at": datetime.now(tz=CN_TZ).isoformat(timespec="seconds"),
+            "session": session_at(datetime.now(CN_TZ)),
             "1_price_and_technicals": technicals,
+            "quote": {k: quote_orderbook.get(k) for k in ("price", "prev_close", "as_of", "error")},
             "2_orderbook_and_capital_flow": {
                 "orderbook_snapshot": quote_orderbook.get("orderbook", {}),
                 "intraday_microstructure": {
@@ -166,8 +244,11 @@ class MarketDossierService:
             "4_fundamentals_or_etf_profile": fundamentals,
         }
 
+        dossier = clean_numbers(dossier)
+        if capital_flow["late_session_30m"]["status"] == "incomplete":
+            return dossier
         try:
-            cache_file.write_text(json.dumps(dossier, ensure_ascii=False, indent=2), encoding="utf-8")
+            save_private_json(cache_file, dossier)
         except OSError:
             pass
         return dossier
@@ -395,6 +476,7 @@ class MarketDossierService:
 
         return {
             "name": f[1],
+            "as_of": f[30] or None,
             "price": price,
             "prev_close": _safe_float(f[4]),
             "outer_vol_lots": outer_vol,
@@ -420,69 +502,11 @@ class MarketDossierService:
         }
 
     def _fetch_capital_flow_and_late_session(self, code: str) -> dict[str, Any]:
-        out: dict[str, Any] = {"capital_flow": {}, "late_session_30m": {}}
-
-        # 1. Main capital flow (`ef.stock.get_history_bill`)
         try:
-            bill = ef.stock.get_history_bill(code)
-            if bill is not None and not bill.empty:
-                last = bill.iloc[-1]
-                tail5 = bill.tail(5)
-                main_1d = float(pd.to_numeric(last.get("主力净流入", 0), errors="coerce") or 0)
-                main_5d = float(
-                    pd.to_numeric(tail5["主力净流入"], errors="coerce").fillna(0).sum()
-                )
-                super_1d = float(pd.to_numeric(last.get("超大单净流入", 0), errors="coerce") or 0)
-                large_1d = float(pd.to_numeric(last.get("大单净流入", 0), errors="coerce") or 0)
-                small_1d = float(pd.to_numeric(last.get("小单净流入", 0), errors="coerce") or 0)
-                out["capital_flow"] = {
-                    "date": str(last.get("日期", "")),
-                    "today_main_net_inflow_wan": round(main_1d / 1e4, 2),
-                    "today_main_net_ratio_pct": _safe_float(last.get("主力净流入占比")),
-                    "today_super_large_net_wan": round(super_1d / 1e4, 2),
-                    "today_large_net_wan": round(large_1d / 1e4, 2),
-                    "today_retail_small_net_wan": round(small_1d / 1e4, 2),
-                    "5d_cumulative_main_net_wan": round(main_5d / 1e4, 2),
-                    "flow_verdict": (
-                        "主力明显净流入"
-                        if main_1d > 5e6
-                        else ("主力明显净流出" if main_1d < -5e6 else "主力资金基本均衡")
-                    ),
-                }
-        except Exception as exc:
-            out["capital_flow"] = {"error": f"资金流拉取失败: {exc}"}
-
-        # 2. Late-session 14:30-15:00 microstructure (`klt=15` 15-minute bars)
-        try:
-            m15 = ef.stock.get_quote_history(code, klt=15)
-            if m15 is not None and len(m15) >= 16:
-                latest_day = str(m15["日期"].iloc[-1])[:10]
-                day_bars = m15[m15["日期"].astype(str).str.startswith(latest_day)].reset_index(
-                    drop=True
-                )
-                if len(day_bars) >= 4:
-                    tail2 = day_bars.tail(2)  # 14:45 and 15:00 bars (14:30 -> 15:00)
-                    p_1430 = float(pd.to_numeric(tail2["开盘"].iloc[0], errors="coerce"))
-                    p_1500 = float(pd.to_numeric(tail2["收盘"].iloc[-1], errors="coerce"))
-                    day_amt = float(pd.to_numeric(day_bars["成交额"], errors="coerce").sum())
-                    tail_amt = float(pd.to_numeric(tail2["成交额"], errors="coerce").sum())
-                    tail_chg = round(((p_1500 - p_1430) / p_1430) * 100, 2) if p_1430 > 0 else 0.0
-                    tail_vol_share = round((tail_amt / day_amt) * 100, 2) if day_amt > 0 else 0.0
-                    action_tag = "尾盘平稳"
-                    if tail_chg >= 0.6 and tail_vol_share >= 15:
-                        action_tag = "尾盘放量抢筹拉升"
-                    elif tail_chg <= -0.6 and tail_vol_share >= 15:
-                        action_tag = "尾盘放量跳水出货"
-                    out["late_session_30m"] = {
-                        "date": latest_day,
-                        "change_1430_to_1500_pct": tail_chg,
-                        "volume_share_of_day_pct": tail_vol_share,
-                        "behavior_tag": action_tag,
-                    }
+            flow = daily_flow(ef.stock.get_history_bill(code))
         except Exception:
-            pass
-
-        return out
+            flow = {"error": "日度资金流缺失", "is_intraday_realtime": False}
+        return {"capital_flow": flow, "late_session_30m": late_session(code, datetime.now(CN_TZ))}
 
     def _fetch_news_and_announcements(
         self,
@@ -543,6 +567,10 @@ class MarketDossierService:
                 else f"{sec_name} {code} 最新公告 研报 业绩 催化"
             )
             web_search_intel = self.web_search.search(q, days=7, max_results=5)
+            if asset_type == "STOCK" and web_search_intel.get("provider") == "bocha":
+                hits = [r for r in web_search_intel["results"]
+                        if any(term and term in (r["title"] + r["summary"]) for term in (sec_name, code))]
+                web_search_intel.update(results=hits, count=len(hits))
 
         return {
             "official_announcements": announcements,
@@ -555,15 +583,18 @@ class MarketDossierService:
         }
 
     def _fetch_fundamentals_or_etf_profile(
-        self, code: str, asset_type: str, quote_info: dict[str, Any]
+        self, symbol: str, asset_type: str, quote_info: dict[str, Any]
     ) -> dict[str, Any]:
-        base_dict: dict[str, Any] = {}
-        try:
-            s = ef.stock.get_base_info(code)
-            if s is not None:
-                base_dict = dict(s)
-        except Exception:
-            pass
+        code = normalize_code6(symbol)
+        base_dict = {}
+        for _ in range(1 if asset_type == "ETF" else 2):
+            try:
+                row = dict(ef.stock.get_base_info(code))
+                base_dict.update({k: v for k, v in row.items() if pd.notna(v) and str(v) not in ("", "-", "--")})
+                if asset_type == "ETF" or _safe_float(base_dict.get("ROE")) is not None:
+                    break
+            except Exception:
+                continue
 
         if asset_type == "ETF":
             top_holdings: list[dict[str, Any]] = []
@@ -605,10 +636,10 @@ class MarketDossierService:
         net_profit = _safe_float(base_dict.get("净利润"))
         net_profit_yi = round(net_profit / 1e8, 3) if net_profit is not None else None
 
-        return {
+        profile = {
             "profile_type": "STOCK",
-            "industry": str(base_dict.get("所处行业") or "-"),
-            "board_code": str(base_dict.get("板块编号") or "-"),
+            "industry": str(base_dict.get("所处行业", "-")),
+            "board_code": str(base_dict.get("板块编号", "-")),
             "total_market_cap_yi": mcap_yi,
             "float_market_cap_yi": quote_info.get("float_mkt_cap_yi"),
             "pe_ttm": quote_info.get("pe_ttm"),
@@ -619,3 +650,24 @@ class MarketDossierService:
             "net_margin_pct": _safe_float(base_dict.get("净利率")),
             "latest_net_profit_yi": net_profit_yi,
         }
+        cache = self.cache_dir / f"base_{canonical_symbol(symbol)}.json"
+        try:
+            saved = json.loads(cache.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        now = datetime.now(CN_TZ).isoformat(timespec="seconds")
+        degraded = {}
+        for field in ("industry", "board_code", "roe_pct", "gross_margin_pct",
+                      "net_margin_pct", "latest_net_profit_yi"):
+            value = profile[field]
+            if value is None or str(value) in ("", "-", "--", "None", "nan", "<NA>"):
+                previous = saved.get(field, {})
+                profile[field] = previous.get("value")
+                degraded[field] = previous.get("fetched_at")
+            else:
+                saved[field] = {"value": value, "fetched_at": now}
+        try:
+            save_private_json(cache, saved)
+        except OSError:
+            pass
+        return {**profile, "degraded_fields": degraded}

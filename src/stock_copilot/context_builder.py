@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 from .config import iso_date
-from .ledger_db import LedgerDatabase
+from .ledger_db import LedgerDatabase, position_freshness
 from .market.dossier import MarketDossierService, canonical_symbol, classify_asset_type
 from .memory.store import MemoryStore
 from .sync.tzzb_adapter import sync_portfolio
@@ -315,6 +315,7 @@ class CopilotContextService:
 
         return {
             **report,
+            **position_freshness(report, target_date),
             "snapshot_date": target_date,
             "source": "tzzb_mcp",
             "queried_at": acc_rows[0]["queried_at"],
@@ -410,6 +411,9 @@ class CopilotContextService:
                     "added_accounts",
                     "confirmation_token",
                     "queried_at",
+                    "positions_recent",
+                    "broker_age_seconds",
+                    "sellable_verified",
                 )
                 if key in portfolio_ctx
             },

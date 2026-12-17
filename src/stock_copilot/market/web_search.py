@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 import requests
 
 from ..auth import workspace
-from ..config import private_dir
+from ..config import load_dotenv_file, private_dir
 
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -76,11 +76,15 @@ class FinancialWebSearchService:
 
     @staticmethod
     def _bocha_key() -> str:
+        if not (os.getenv("BOCHA_API_KEY") or os.getenv("BOCHA_API_KEYS")):
+            load_dotenv_file(only={"BOCHA_API_KEY", "BOCHA_API_KEYS"})
         raw = os.environ.get("BOCHA_API_KEY") or os.environ.get("BOCHA_API_KEYS") or ""
         return raw.split(",")[0].strip()
 
     @staticmethod
     def _deepseek_key() -> str:
+        if not os.getenv("DEEPSEEK_API_KEY"):
+            load_dotenv_file(only={"DEEPSEEK_API_KEY"})
         return (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
 
     def configured_providers(self) -> dict[str, bool]:
@@ -139,7 +143,8 @@ class FinancialWebSearchService:
             order = ["deepseek"]
         else:
             default_pref = os.environ.get("SEARCH_DEFAULT_PROVIDER", "auto").strip().lower()
-            if default_pref == "deepseek" or (need_content and ds_key):
+            research = default_pref == "auto" and any(word in clean_q for word in ("研报", "财报", "业绩"))
+            if default_pref == "deepseek" or (ds_key and (need_content or research)):
                 order = [p for p in ("deepseek", "bocha") if (p == "deepseek" and ds_key) or (p == "bocha" and bocha_key)]
             else:
                 order = [p for p in ("bocha", "deepseek") if (p == "bocha" and bocha_key) or (p == "deepseek" and ds_key)]
