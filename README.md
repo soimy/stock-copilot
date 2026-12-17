@@ -118,7 +118,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 
 ## 开发与限制
 
-运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。设计设想见[系统设计](docs/design.md)，当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
+运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。[系统设计](docs/dev/2026-12-16-design.md)、开发计划和验证记录按日期归档在 [docs/dev/](docs/dev/)，当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
 
 `positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。可卖数量仍未经券商确认，不能只凭持仓总数推断。
 
