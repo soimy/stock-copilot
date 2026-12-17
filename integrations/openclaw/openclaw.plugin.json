@@ -1,0 +1,12 @@
+{
+  "id": "stock-admission",
+  "name": "Stock-Copilot admission (local pilot)",
+  "activation": {"onStartup": true, "onCommands": ["stock"]},
+  "commandAliases": [{"name": "stock", "kind": "runtime-slash"}],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["port"],
+    "properties": {"port": {"type": "integer", "minimum": 1, "maximum": 65535}}
+  }
+}

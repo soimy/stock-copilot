@@ -402,6 +402,16 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if args.openclaw_lab is not None:
+        if args.personal or args.transport != "http" or args.host != "127.0.0.1" or args.allowed_host:
+            raise AuthError("OpenClaw 试点仅限独立的 127.0.0.1 HTTP 服务")
+        import uvicorn
+
+        from .openclaw.admission import Settings, create_lab_app
+
+        uvicorn.run(create_lab_app(Settings.load(args.openclaw_lab)), host=args.host,
+                    port=args.port, access_log=False, proxy_headers=False)
+        return 0
     if args.transport == "http":
         if args.personal:
             raise AuthError("个人 MCP 仅支持 stdio，HTTP 服务必须使用 API Key")
@@ -534,6 +544,7 @@ def build_parser() -> argparse.ArgumentParser:
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
     server.add_argument("--allowed-host", action="append", help="允许反向代理转发的 Host，可重复")
+    server.add_argument("--openclaw-lab", metavar="CONFIG", help="使用独立配置启动本地 OpenClaw 试点")
 
     auth = sub.add_parser("auth", help="密钥签发及本机 CLI 认证")
     actions = auth.add_subparsers(dest="auth_action", required=True)
