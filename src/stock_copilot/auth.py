@@ -1,4 +1,4 @@
-"""Local key administration and request-scoped data roots.
+"""Local personal workspace, server key administration and request-scoped data roots.
 
 Only a trusted operator with filesystem access may administer keys. Neither a
 client-supplied user ID nor an MCP tool argument chooses a workspace.
@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
@@ -30,6 +31,11 @@ class AuthError(Exception):
 class Workspace:
     root: Path
     user_id: str
+
+    @property
+    def mode(self) -> str:
+        # Server IDs are always 32 hex characters, never this reserved local name.
+        return "personal" if self.user_id == "personal" else "server"
 
     @property
     def db_path(self) -> Path:
@@ -119,8 +125,8 @@ class KeyStore:
         return Workspace(directory, uid)
 
 
-# The SDK copies ContextVars into synchronous tool workers. A stdio process
-# pins the original credential but revalidates it on every tool invocation.
+# The SDK copies ContextVars into synchronous tool workers. Never default an
+# unbound worker or HTTP request to the host's personal workspace.
 _bound: ContextVar[Callable[[], Workspace] | None] = ContextVar("stock_workspace", default=None)
 
 
@@ -136,7 +142,7 @@ def bind_workspace(resolve: Callable[[], Workspace]) -> Iterator[None]:
 def workspace() -> Workspace:
     resolve = _bound.get()
     if resolve is None:
-        raise AuthError("未建立认证上下文，请先执行 auth login")
+        raise AuthError("未绑定工作区，请通过 CLI 或 MCP 访问")
     return resolve()
 
 
@@ -144,6 +150,27 @@ def workspace() -> Workspace:
 class Credentials:
     key: str | None = field(default=None, repr=False)
     server: str | None = None
+
+
+@contextmanager
+def local_workspace(cred: Credentials) -> Iterator[Workspace]:
+    """Pin the CLI/stdio selection. HTTP always binds its own authenticated user."""
+    if cred.server is not None:
+        raise AuthError("远程凭证请直接用于 HTTP MCP，个人 stdio 请使用 --personal mcp")
+    store = KeyStore()
+    if cred.key is None:
+        store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def resolve() -> Workspace:
+        if cred.key is not None:
+            return store.authenticate(cred.key)
+        directory = store.root / "personal"
+        if directory.is_symlink():
+            raise AuthError("个人工作区路径异常")
+        return Workspace(directory, "personal")
+
+    with bind_workspace(resolve):
+        yield workspace()
 
 
 def credential_file() -> Path:
@@ -171,27 +198,37 @@ def save_private_json(target: Path, payload: dict) -> None:
 
 
 def has_env_credentials() -> bool:
-    return "STOCK_COPILOT_API_KEY" in os.environ or bool(os.getenv("STOCK_COPILOT_SERVER"))
+    return "STOCK_COPILOT_API_KEY" in os.environ or "STOCK_COPILOT_SERVER" in os.environ
 
 
-def credentials() -> Credentials:
+def credentials(*, personal: bool = False) -> Credentials:
+    if personal:
+        return Credentials()
     # Never send a cached local key to a server chosen by an environment override.
     if has_env_credentials():
-        return Credentials(
-            os.environ.get("STOCK_COPILOT_API_KEY", ""), os.getenv("STOCK_COPILOT_SERVER") or None
-        )
+        key = os.getenv("STOCK_COPILOT_API_KEY")
+        server = os.getenv("STOCK_COPILOT_SERVER")
+        if not key or server == "":
+            raise AuthError("环境变量中的 API Key 或服务器地址为空，请补全或移除配置")
+        return Credentials(key, server)
     path = credential_file()
-    if not path.exists():
-        return Credentials()
+    # Only a genuinely missing login selects the personal default. Do not treat
+    # a dangling link or an unreadable credentials directory as "logged out".
     try:
-        if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
-            raise AuthError("CLI 凭证文件权限异常，请重新执行 auth login")
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return Credentials()
+    except OSError:
+        raise AuthError("无法检查 CLI 凭证，请核对文件权限") from None
+    if not stat.S_ISREG(mode) or (os.name == "posix" and mode & 0o077):
+        raise AuthError("CLI 凭证文件或权限异常，请重新执行 auth login")
+    try:
         record = json.loads(path.read_text(encoding="utf-8"))
         key, server = record["key"], record["server"]
         if (
             not isinstance(key, str)
             or not key
-            or (server is not None and not isinstance(server, str))
+            or (server is not None and (not isinstance(server, str) or not server))
         ):
             raise ValueError
         return Credentials(key, server)

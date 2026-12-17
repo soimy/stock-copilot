@@ -18,10 +18,10 @@ from .auth import (
     AuthError,
     Credentials,
     KeyStore,
-    bind_workspace,
     credential_file,
     credentials,
     has_env_credentials,
+    local_workspace,
     save_credentials,
     workspace,
 )
@@ -347,6 +347,8 @@ def cmd_status(_args: argparse.Namespace) -> int:
 def cmd_auth(args: argparse.Namespace) -> int:
     store = KeyStore()
     action = args.auth_action
+    if args.personal and action != "whoami":
+        raise AuthError("个人模式无需管理 API Key，请移除 --personal 后执行服务器认证命令")
     if action == "create-key":
         result = store.issue()
     elif action == "rotate":
@@ -371,22 +373,31 @@ def cmd_auth(args: argparse.Namespace) -> int:
             key = sys.stdin.readline().strip() if args.stdin else getpass("API Key: ").strip()
             cred = Credentials(key, args.server)
         else:
-            cred = credentials()
-        if cred.server:
+            cred = credentials(personal=args.personal)
+        if cred.server is not None:
             from .remote import call
 
             uid = call(cred, "copilot_status")["user_id"]
+            mode = "server"
         else:
-            uid = store.authenticate(cred.key).user_id
+            with local_workspace(cred) as ws:
+                uid, mode = ws.user_id, ws.mode
         if action == "login":
             save_credentials(cred)
-        result = {"user_id": uid, "server": cred.server, "authenticated": True}
+        result = {
+            "mode": mode,
+            "user_id": uid,
+            "server": cred.server,
+            "authenticated": cred.key is not None,
+        }
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
     if args.transport == "http":
+        if args.personal:
+            raise AuthError("个人 MCP 仅支持 stdio，HTTP 服务必须使用 API Key")
         import uvicorn
 
         from .http_server import create_http_app
@@ -398,7 +409,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
     from .mcp_server import run_mcp_stdio
 
-    run_mcp_stdio()
+    run_mcp_stdio(personal=args.personal)
     return 0
 
 
@@ -406,6 +417,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stock-copilot",
         description="多账户投资账本持仓同步、四维行情拉取、跨Harness持久化记忆与MCP服务引擎",
+    )
+    parser.add_argument(
+        "--personal",
+        action="store_true",
+        help="本次使用独立的本机个人工作区，忽略已登录的服务器和环境密钥。未配置密钥时默认启用",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -490,7 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     # 7. mcp
-    server = sub.add_parser("mcp", help="启动 stdio 或 Streamable HTTP MCP 服务")
+    server = sub.add_parser("mcp", help="启动本机 stdio 或需要 API Key 的 HTTP MCP 服务")
     server.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
@@ -507,7 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--stdin", action="store_true", help="从标准输入读取一行密钥")
     login.add_argument("--server", help="远程 MCP 地址，例如 https://example.org/mcp")
     actions.add_parser("logout", help="删除本机 CLI 登录凭证")
-    actions.add_parser("whoami", help="重新验证密钥并显示工作区编号")
+    actions.add_parser("whoami", help="显示当前模式和工作区，使用 API Key 时重新验证")
 
     # 8. status
     sub.add_parser("status", help="查看当前登录凭证、本地台账与持久化记忆仓库状态")
@@ -523,7 +539,7 @@ def dispatch(args: argparse.Namespace) -> int:
         if args.command == "brief" and args.sync:
             raise ValueError("实时同步不能指定日期，请单独读取历史快照")
         iso_date(args.date)
-    cred = credentials()
+    cred = credentials(personal=args.personal)
     if cred.server:
         from .remote import run_remote
 
@@ -534,9 +550,7 @@ def dispatch(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if "error" in result or result.get("ok") is False else 0
 
-    store = KeyStore()
-    store.authenticate(cred.key)
-    with bind_workspace(lambda: store.authenticate(cred.key)):
+    with local_workspace(cred):
         if args.command == "broker":
             grant = authorize() if args.action == "connect" else None
             print(json.dumps(manage_broker(grant), ensure_ascii=False))

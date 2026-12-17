@@ -2,7 +2,7 @@
 
 Persists every discussion turn, stock thesis evolution, and investor profile in BOTH:
 1. SQLite (`portfolio_ledger.db`) with FTS5 full-text search for fast structured queries.
-2. Portable JSON/JSONL + human-readable Markdown mirrors under `.data/users/<user_id>/memory/`
+2. Portable JSON/JSONL + human-readable Markdown mirrors under the workspace's `memory/`
    so switching between any Agent Harness (Claude Code, Antigravity, Cursor, Codex,
    OpenCode, etc.) preserves 100% of investment context and decision history.
 """

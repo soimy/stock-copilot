@@ -17,7 +17,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from .auth import AuthError, KeyStore, bind_workspace, credentials, workspace
+from .auth import credentials, local_workspace, workspace
 from .config import iso_date
 from .context_builder import CopilotContextService
 from .ledger_db import LedgerDatabase
@@ -64,10 +64,14 @@ def _service() -> CopilotContextService:
     return CopilotContextService()
 
 
-@mcp.tool(name="copilot_status", description="返回当前认证工作区及账本状态，不含凭证或服务器路径。")
+@mcp.tool(
+    name="copilot_status",
+    description="返回个人或服务器模式、当前工作区及账本状态，不含凭证或服务器路径。",
+)
 def copilot_status() -> dict[str, Any]:
     ws = workspace()
     return {
+        "mode": ws.mode,
         "user_id": ws.user_id,
         "broker_credentials_saved": token_path().is_file(),
         **LedgerDatabase().sync_status(),
@@ -313,14 +317,9 @@ def memory_record_turn(
     }
 
 
-def run_mcp_stdio() -> None:
-    """Run Stock-Copilot MCP server over stdio transport."""
-    store = KeyStore()
-    cred = credentials()
-    if cred.server:
-        raise AuthError("远程凭证请直接用于 HTTP MCP，不能启动本地 stdio 服务")
-    store.authenticate(cred.key)
-    with bind_workspace(lambda: store.authenticate(cred.key)):
+def run_mcp_stdio(*, personal: bool = False) -> None:
+    """Keep the personal workspace or locally validated key fixed for this process."""
+    with local_workspace(credentials(personal=personal)):
         mcp.run(transport="stdio")
 
 

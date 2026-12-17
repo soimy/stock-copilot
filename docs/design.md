@@ -1,6 +1,6 @@
 # Stock-Copilot：多券商盘后持仓诊断与持续投顾 Agent 系统设计方案
 
-> 本文包括后续研发设想。当前实现使用同花顺官方 MCP、按 API Key 划分的工作区、SQLite 和 Markdown 记忆。多智能体编排、消息推送和向量库属于规划。运行步骤见 [README](../README.md) 和[多用户部署说明](multi-user.md)。
+> 本文包括后续研发设想。当前实现支持本机个人工作区和服务器 API Key 工作区，共用同花顺官方 MCP、SQLite 和 Markdown 记忆的实现。多智能体编排、消息推送和向量库属于规划。运行步骤见 [README](../README.md) 和[多用户部署说明](multi-user.md)。
 
 ---
 
@@ -28,10 +28,12 @@
 
 ```mermaid
 flowchart TB
-    subgraph Brokers["1. 多用户投资账本"]
-        Client["CLI 或 MCP 客户端"] --> Auth["API Key 校验"]
-        Auth --> User["独立工作区"]
-        User --> AdapterA["同花顺 MCP 只读适配器"]
+    subgraph Brokers["1. 投资账本与工作区"]
+        Local["个人 CLI 或 stdio MCP"] --> Personal["本机 personal 目录"]
+        Client["服务器 CLI 或 HTTP MCP"] --> Auth["API Key 校验"]
+        Auth --> User["users 下的独立工作区"]
+        Personal --> AdapterA["同花顺 MCP 只读适配器"]
+        User --> AdapterA
         AdapterA <-->|"工作区 OAuth"| TZZB["同花顺投资账本"]
     end
 

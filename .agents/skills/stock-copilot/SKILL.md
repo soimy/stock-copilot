@@ -12,7 +12,9 @@ description: >-
 
 ---
 
-先用 `copilot_status` 或 `.venv/bin/stock-copilot status` 核对工作区。缺少身份时请用户执行 `auth login`，缺少账本授权时执行 `broker connect`，在系统浏览器完成同花顺授权。不得向用户索要密钥、令牌或回调链接，禁止跨工作区读取或写入。Codex 直连 TZZB 的授权独立，不能替代当前工作区身份。
+先用 `copilot_status` 或 `.venv/bin/stock-copilot status` 核对 `mode` 和 `user_id`。个人版无需项目 API Key。若个人版与已登录的服务器并用，个人版 CLI 的每条命令都要在子命令前加 `--personal`。服务器版通过 `auth login --server <地址>` 登录。切换工具前再次核对身份，验证失败时停止，不得自动改用其他工作区。
+
+缺少账本授权时，在对应工作区执行 `broker connect` 并通过系统浏览器完成同花顺授权。不得向用户索要密钥、令牌或回调链接，禁止跨工作区读取或写入。Codex 直连 TZZB 的授权独立，不能替代当前工作区身份。
 
 ## 一、 工具调用方式（MCP 与 CLI 1:1 等价）
 
@@ -62,7 +64,7 @@ description: >-
 > **核心红线**：你的会话上下文会随窗口关闭或切换 Harness 而丢失，只有写入本仓库记忆库的数据才能永久留存。**在每一轮盘后复盘、个股诊断或与用户达成新的买卖/止盈止损意向后，结束回复前必须执行写回操作！**
 
 1. **每轮必调 `memory_record_turn`（或 `stock-copilot memory record-turn --stdin`）**：
-   将本轮对话浓缩为结构化 JSON 落库（自动同步至 SQLite FTS5 全文检索表与 `.data/users/<user_id>/memory/journal/YYYY-MM-DD.md`）：
+   将本轮对话浓缩为结构化 JSON 落库，自动同步至当前工作区的 SQLite FTS5 全文检索表与 `memory/journal/YYYY-MM-DD.md`。
    ```bash
    .venv/bin/stock-copilot memory record-turn --stdin --harness "your-harness-name" <<'EOF'
    {

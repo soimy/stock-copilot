@@ -3,12 +3,24 @@
 Stock-Copilot 通过同花顺投资账本官方 MCP 只读同步股票和场内 ETF，合并多个账户的持仓与当日买卖流水。你可以在终端查看盘后简报，也可以让支持 MCP 的客户端接着上次的投资讨论继续复盘。
 
 - **多账户复盘**。汇总跨账户持仓、成本和仓位，保留每日快照。账户缺失或市值异常时保留上次完整数据。
-- **工作区隔离**。每位用户有独立的 API Key、同花顺 OAuth 授权、SQLite 台账和投资记忆。适合本机使用或小规模单机部署。
+- **工作区隔离**。个人版使用本机独立目录。服务器版按用户隔离同花顺 OAuth 授权、SQLite 台账、投资记忆和缓存。
 - **客户端接入**。支持 CLI、stdio MCP 和 Streamable HTTP MCP。基础功能无需大模型 API Key，第三方搜索可选。
 
 项目处于早期开发阶段，仅提供查询和记录功能，不提供交易委托。部署前请阅读[数据存储与访问边界](docs/multi-user.md#存储与边界)。
 
-## 本机首次使用
+## 选择部署方式
+
+| | 本机个人版 | 服务器多用户版 |
+|---|---|---|
+| 适用场景 | 个人电脑，可信的本机系统账号 | 一台服务器服务多位用户 |
+| MCP | 客户端启动 stdio 进程，不监听网络端口 | Streamable HTTP，逐请求验证 API Key |
+| Stock-Copilot 身份 | 无需注册、签发 Key 或登录 | 管理员为每位用户签发独立 Key |
+| 数据目录 | `<data-root>/personal/` | `<data-root>/users/<user_id>/` |
+| 投资账本 | 个人工作区授权一次 | 各工作区分别授权 |
+
+两种方式共用同一套工具。源码运行时 `<data-root>` 默认为仓库中的 `.data/`。个人版依赖本机系统账号的访问权限，同一账号下能启动该程序的应用也能使用个人数据。多人共用机器时请使用独立系统账号或服务器版。
+
+## 安装
 
 需要 Git、Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)。在 macOS 或 Linux 终端执行以下命令。
 
@@ -17,21 +29,38 @@ git clone https://github.com/soimy/stock-copilot.git
 cd stock-copilot
 uv sync --locked
 export PATH="$PWD/.venv/bin:$PATH"
-stock-copilot auth create-key
 ```
 
-妥善保存只显示一次的 API Key。执行 `auth login` 时在隐藏输入提示中粘贴它。每次 `create-key` 都会创建新工作区，后续使用无需重复签发。
+## 本机个人版
+
+新安装默认进入个人工作区。执行 `broker connect` 后，在系统浏览器中完成同花顺的只读授权。只使用本地记忆时可跳过账本授权。
 
 ```bash
-stock-copilot auth login
+stock-copilot status
 stock-copilot broker connect
-stock-copilot sync
-stock-copilot brief
+stock-copilot brief --sync
 ```
 
-`auth login` 选择 Stock-Copilot 工作区。`broker connect` 在本机默认浏览器打开同花顺授权页，请确认当前登录的是自己的账户。每个新工作区需单独授权。OAuth 自动刷新失败时可再次执行 `broker connect`。
+**接入 MCP 客户端**。复制 [stdio 配置模板](.mcp.example.json)，把 `command` 改成仓库中 `.venv/bin/stock-copilot` 的绝对路径。客户端会自动启动进程。配置中的 `--personal` 固定选择个人工作区，连接后调用 `copilot_status` 应返回 `mode: personal`。
 
-已有服务器的用户请直接执行 `stock-copilot auth login --server https://stocks.example.com/mcp`，再执行 `broker connect`。服务端签发 Key、代理配置及凭证存储见[多用户部署与认证](docs/multi-user.md)。
+**已登录过服务器或使用过本机 Key** 的用户，原登录和数据继续保留。使用 `stock-copilot --personal broker connect` 和 `stock-copilot --personal brief --sync` 即可单独启用个人版。已有 Key 工作区的账本、记忆和同花顺凭证不会自动复制。配置过 `STOCK_COPILOT_DATA_DIR` 时请确保 CLI 和 MCP 客户端使用同一目录。
+
+## 服务器多用户版
+
+管理员按照[多用户部署与认证](docs/multi-user.md)为每位用户签发独立 Key，使用 `stock-copilot mcp --transport http` 启动服务并配置 HTTPS 反向代理。用户在自己的电脑上执行以下命令，在隐藏输入提示中粘贴 Key。
+
+```bash
+stock-copilot auth login --server https://stocks.example.com/mcp
+stock-copilot status
+stock-copilot broker connect
+stock-copilot brief --sync
+```
+
+远程 MCP 客户端直接连接服务器的 `/mcp`，每个请求带 `Authorization: Bearer <API_KEY>` 或 `X-API-Key: <API_KEY>`，调用 `copilot_status` 核对 `mode: server` 和工作区编号。
+
+### 同一台电脑切换工作区
+
+CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。三者都没有时进入个人工作区。凭证配置异常、Key 失效或服务器不可用时直接报错。`auth logout` 只清除保存的登录，环境变量仍然有效。用 `stock-copilot auth whoami` 查看当前选择。切换 stdio 身份需要重启客户端中的 MCP 进程。
 
 ## 常用命令
 
@@ -65,8 +94,6 @@ stock-copilot brief
 同步失败时 CLI 返回非零退出码。此时仍可用 `brief` 读取上次成功的快照，`stale: true` 表示沿用旧数据。核对 `snapshot_date`、`last_success_at`、各账户的 `last_broker_sync_at` 和 `issues`。账本显示名可能不含券商名称，流水可能缺少逐笔时间。若实际有操作但账本未更新，请在同花顺投资账本同步券商数据后再执行 `sync`。
 
 ## 接入 Agent
-
-本机 stdio 使用 [配置模板](.mcp.example.json)，替换绝对路径后存为 `.mcp.json`，进程读取本机 CLI 登录凭证。远程连接请配置 Stock-Copilot 的 `/mcp`，每个请求带 `Authorization: Bearer <API_KEY>` 或 `X-API-Key: <API_KEY>`。
 
 同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区通过 `broker connect` 取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
 

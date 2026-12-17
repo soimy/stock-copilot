@@ -1,6 +1,8 @@
 # 多用户部署与认证
 
-适用于一台服务器和少量独立工作区。每个工作区只有一个有效 API Key。持有者可查询自己的账本、修改自己的投资记忆、绑定或断开自己的同花顺授权。没有注册、密码、角色或用户管理页面。
+适用于一台服务器和少量独立工作区。仅在自己的电脑使用时可直接按照[本机个人版](../README.md#本机个人版)设置，无需部署 HTTP 服务。
+
+每个服务器工作区只有一个有效 API Key。持有者可查询自己的账本、修改自己的投资记忆、绑定或断开自己的同花顺授权。没有注册、密码、角色或用户管理页面。
 
 ## 服务主机
 
@@ -18,7 +20,7 @@ stock-copilot mcp --transport http --host 127.0.0.1 --port 8000 \
 
 - 每执行一次 `auth create-key` 就创建一个新的空白工作区。请通过安全渠道分发输出中的 `api_key`。只在签发时显示完整密钥。`auth list` 仅展示编号、时间和状态。
 - `auth rotate <user_id>` 更换密钥并保留同一工作区和账本授权。`auth revoke <user_id>` 禁止后续访问。已开始的操作可能执行完毕。撤销后仍保留数据，管理员可通过轮换恢复访问。这些管理命令仅限可信的主机账号。
-- 本地 CLI、stdio 和 HTTP 均要求有效 Key。旧单用户数据不参与读取或迁移。服务器没有可用 Key 时拒绝启动 HTTP 服务。
+- HTTP 服务在启动时检查可用 Key。所有请求都要通过认证，包括本机回环地址上的请求、MCP 初始化和授权回调提交。HTTP 无法选择个人目录。`--personal` 与 `mcp --transport http` 不能一起使用。
 - 通过反向代理提供 HTTPS，转发 **`/mcp` 和 `/mcp/broker`**，保留原 Host、认证头和 MCP 协议头。为代理配置超时、限流和网络访问范围，禁用缓存，禁止记录请求头、请求体和响应正文。外部 Host 含端口时应加入相应的 `--allowed-host`。参考 [MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。
 
 ## 用户电脑
@@ -44,9 +46,13 @@ stock-copilot brief
 
 HTTP MCP 使用无状态 Streamable HTTP。每个请求只提供 `Authorization: Bearer <API_KEY>` 或 `X-API-Key: <API_KEY>` 中的一项。缺失、重复、冲突、无效或已撤销的密钥返回 401。连接后调用 `copilot_status` 核对工作区。不要把密钥放在 URL、提示词或工具参数中。
 
-stdio 读取本机 CLI 凭证，在每次工具调用时重新验证启动时的 Key，切换用户需重启。远程 MCP 客户端直接使用服务器 HTTPS 地址。
+远程 MCP 客户端直接连接服务器 HTTPS 地址。若要同时使用本机个人版，可在客户端另加一个使用 [stdio 模板](../.mcp.example.json)的连接。两者的 `copilot_status` 分别报告 `server` 和 `personal`。同一客户端使用两个连接时请给它们不同名称。
+
+本机 CLI 和 stdio 默认沿用已配置的 Key。省略远程地址时，Key 由本机密钥库验证，stdio 在每次调用时重新验证启动时的 Key。已有远程登录时，启动本地 stdio 需要显式选择 `--personal mcp`，或先退出登录并清除环境凭证。切换 stdio 身份需重启进程。
 
 自动化可注入 `STOCK_COPILOT_API_KEY`，远程访问同时注入 `STOCK_COPILOT_SERVER`。环境变量优先，程序不会把缓存的本机密钥发往环境变量指定的服务器。执行交互式登录前请移除这两个变量。共享服务器的 `.env` 不要写入用户密钥。
+
+显式传入 `--personal` 会忽略环境凭证和保存的登录，仅对本次本地命令生效。未配置任何凭证时也默认进入个人工作区。服务器自动化应核对 `auth whoami` 返回的 `mode` 与 `user_id`。已配置的凭证无效时命令直接失败。
 
 ## 同步检查与恢复
 
@@ -62,6 +68,7 @@ stdio 读取本机 CLI 凭证，在每次工具调用时重新验证启动时的
 
 ```text
 <data-root>/
+  personal/                     # 仅本机个人版使用，内部文件布局与单个工作区相同
   auth.sqlite3                  # 随机工作区 ID 和 API Key 的 SHA-256 摘要
   users/<user_id>/
     tzzb.json                   # 该工作区 OAuth 凭证
@@ -72,6 +79,8 @@ stdio 读取本机 CLI 凭证，在每次工具调用时重新验证启动时的
     search_cache/
 ```
 
-数据根和工作区权限为 0700。OAuth 凭证和本机 CLI 登录文件以 0600 权限原子写入，文件内容为明文。默认 CLI 文件为 `$XDG_CONFIG_HOME/stock-copilot/<数据根目录摘要>.json`，未设置 XDG 时使用 `~/.config`。可指定仓库外的 `STOCK_COPILOT_AUTH_FILE`。请保护主机、磁盘和备份，普通用户只应访问 HTTP 服务，不共享服务进程的系统账号。备份请停服或使用 SQLite 一致性备份。
+只使用个人版不会创建密钥库和服务器用户目录。两种模式不会自动迁移或共享授权、记忆和快照。服务器模式下管理员的本机系统账号可以管理所有 Key，切勿向普通用户开放该系统账号。
+
+请将数据根和工作区权限设置为 0700。OAuth 凭证和本机 CLI 登录文件以 0600 权限原子写入，文件内容为明文。默认 CLI 文件为 `$XDG_CONFIG_HOME/stock-copilot/<数据根目录摘要>.json`，未设置 XDG 时使用 `~/.config`。可指定仓库外的 `STOCK_COPILOT_AUTH_FILE`。请保护主机、磁盘和备份。备份请停服或使用 SQLite 一致性备份。
 
 每个用户的行情缓存、搜索缓存和用量独立，付费搜索凭证和额度由部署方共享。服务主机不直接抓取用户指定的任意 URL。

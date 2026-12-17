@@ -33,18 +33,14 @@ def invoke(*args: str):
     return dispatch(build_parser().parse_args(args))
 
 
-def test_no_anonymous_or_legacy_access():
+def test_no_implicit_workspace_in_library_or_http():
     store = KeyStore()
     with pytest.raises(AuthError):
         create_http_app()
     with pytest.raises(AuthError):
-        invoke("status")
-    with pytest.raises(AuthError):
         MemoryStore()
     key = store.issue()
     assert key["api_key"].encode() not in store.path.read_bytes()
-    with pytest.raises(AuthError):
-        invoke("memory", "show")
     with bind_workspace(lambda: store.authenticate(key["api_key"])):
         assert not memory_query()["investor_profile"]["notes"]
         store.revoke(key["user_id"])
@@ -86,8 +82,11 @@ def test_cli_login_switch_logout_and_rotate(capsys, monkeypatch):
     assert "first" in capsys.readouterr().out
     invoke("auth", "logout")
     assert not credential_file().exists()
-    with pytest.raises(AuthError):
-        invoke("brief")
+    capsys.readouterr()
+    invoke("status")
+    assert json.loads(capsys.readouterr().out)["mode"] == "personal"
+    invoke("memory", "show")
+    assert "first" not in capsys.readouterr().out
 
 
 def test_all_storage_and_worker_caches_are_private(monkeypatch, tmp_path):
@@ -198,7 +197,11 @@ def rpc(client, headers, name="copilot_status", **params):
     )
 
 
-def test_http_auth_is_per_request_and_not_overridable(monkeypatch):
+def test_http_auth_is_per_request_and_not_overridable(monkeypatch, capsys):
+    invoke("memory", "set-profile", "--data", '{"notes":"personal-only"}')
+    capsys.readouterr()
+    with pytest.raises(AuthError):
+        create_http_app()
     store = KeyStore()
     a, b = store.issue(), store.issue()
     monkeypatch.setenv("STOCK_COPILOT_API_KEY", a["api_key"])
@@ -209,9 +212,11 @@ def test_http_auth_is_per_request_and_not_overridable(monkeypatch):
             assert rpc(client, bad).status_code == 401
         assert client.get("/mcp").status_code == 401
         assert client.delete("/mcp").status_code == 401
+        assert client.post("/mcp/broker", json={"action": "disconnect"}).status_code == 401
         assert rpc(client, {**bh, "Origin": "https://example.org"}).status_code == 403
         assert rpc(client, {**bh, "Host": "untrusted.test"}).status_code == 421
-        assert rpc(client, ah).json()["result"]["structuredContent"]["user_id"] == a["user_id"]
+        status = rpc(client, ah).json()["result"]["structuredContent"]
+        assert status["user_id"] == a["user_id"] and status["mode"] == "server"
         assert rpc(client, bh).json()["result"]["structuredContent"]["user_id"] == b["user_id"]
 
         def each(headers, marker):
@@ -226,6 +231,7 @@ def test_http_auth_is_per_request_and_not_overridable(monkeypatch):
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(each, [ah, bh], ["one", "two"]))
         rpc(client, bh, "memory_update_profile", user_id=a["user_id"], notes="attempt")
+        rpc(client, bh, "memory_update_profile", user_id="personal", mode="personal", notes="bad")
         assert (
             rpc(client, ah, "memory_query").json()["result"]["structuredContent"][
                 "investor_profile"
@@ -235,6 +241,8 @@ def test_http_auth_is_per_request_and_not_overridable(monkeypatch):
         store.revoke(a["user_id"])
         assert rpc(client, ah).status_code == 401
         assert rpc(client, bh).status_code == 200
+    invoke("--personal", "memory", "show")
+    assert json.loads(capsys.readouterr().out)["investor_profile"]["notes"] == "personal-only"
 
 
 def test_remote_cli_via_sdk_and_stateless_http(monkeypatch, capsys, sdk_remote):
@@ -248,9 +256,15 @@ def test_remote_cli_via_sdk_and_stateless_http(monkeypatch, capsys, sdk_remote):
     capsys.readouterr()
     invoke("memory", "show")
     assert json.loads(capsys.readouterr().out)["investor_profile"]["notes"] == "remote"
+    invoke("--personal", "memory", "set-profile", "--data", '{"notes":"local"}')
+    capsys.readouterr()
+    invoke("memory", "show")
+    assert json.loads(capsys.readouterr().out)["investor_profile"]["notes"] == "remote"
     store.revoke(user["user_id"])
     with pytest.raises(AuthError):
         invoke("status")
+    invoke("--personal", "memory", "show")
+    assert json.loads(capsys.readouterr().out)["investor_profile"]["notes"] == "local"
 
 
 def test_concurrent_updates_within_same_workspace():

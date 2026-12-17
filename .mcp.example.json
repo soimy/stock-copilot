@@ -2,7 +2,7 @@
   "mcpServers": {
     "stock-copilot": {
       "command": "/absolute/path/to/stock-copilot/.venv/bin/stock-copilot",
-      "args": ["mcp"]
+      "args": ["--personal", "mcp"]
     }
   }
 }
