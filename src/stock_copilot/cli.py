@@ -232,6 +232,12 @@ def cmd_brief(args: argparse.Namespace) -> int:
     return 0 if "error" not in ctx else 1
 
 
+def cmd_pulse(args: argparse.Namespace) -> int:
+    data = CopilotContextService().get_intraday_pulse(args.symbols, not args.no_breadth)
+    print(json.dumps(data, ensure_ascii=False, allow_nan=False))
+    return 1 if "error" in data else 0
+
+
 def cmd_dossier(args: argparse.Namespace) -> int:
     svc = CopilotContextService()
     sym_list = (
@@ -441,6 +447,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--date", type=str, default=None, help="指定快照日期 YYYY-MM-DD")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
+    pulse = sub.add_parser("pulse", help="盘口、分时与指数快照，不触发账本同步")
+    pulse.add_argument("symbols", nargs="?", default="ALL")
+    pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额同比")
+
     # 5. dossier (4D Market Intelligence + Position + Symbol Memory JSON)
     p_dossier = sub.add_parser(
         "dossier",
@@ -559,6 +569,7 @@ def dispatch(args: argparse.Namespace) -> int:
             "sync": cmd_sync,
             "brief": cmd_brief,
             "dossier": cmd_dossier,
+            "pulse": cmd_pulse,
             "search": cmd_search,
             "fetch-url": cmd_fetch_url,
             "memory": cmd_memory,

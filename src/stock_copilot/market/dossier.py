@@ -209,7 +209,7 @@ class MarketDossierService:
 
         try:
             quote_orderbook = self._fetch_tencent_orderbook_and_quote(symbol, asset_type)
-        except (ValueError, OverflowError):
+        except (ValueError, OverflowError, requests.RequestException):
             quote_orderbook = {"error": "盘口格式异常"}
         technicals = self._fetch_technicals(code)
         sec_name = quote_orderbook.get("name") or technicals.get("name") or code
@@ -421,24 +421,29 @@ class MarketDossierService:
         }
 
     def _fetch_tencent_orderbook_and_quote(self, symbol: str, asset_type: str) -> dict[str, Any]:
-        tx_code = to_tencent_prefix_code(symbol)
-        try:
-            resp = requests.get(
-                f"https://qt.gtimg.cn/q={tx_code}",
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=6,
-            )
-            text = resp.text.strip()
-        except Exception as exc:
-            return {"error": f"盘口快照获取失败: {exc}"}
+        return self.batch_quotes([symbol]).get(symbol, {"error": "盘口快照缺失"})
 
-        if "~" not in text:
-            return {"error": "盘口快照为空"}
+    @staticmethod
+    def batch_quotes(symbols: list[str]) -> dict:
+        codes = {to_tencent_prefix_code(s): s for s in symbols if s.endswith((".SH", ".SZ", ".BJ"))}
+        if not codes:
+            return {}
+        resp = requests.get("https://qt.gtimg.cn/q=" + ",".join(codes), timeout=1.8)
+        resp.raise_for_status()
+        result = {}
+        for tx, text in re.findall(r'v_([a-z]+[0-9]+)="([^"]*)"', resp.content.decode("gb18030", errors="replace")):
+            fields = text.split("~")
+            if tx not in codes or len(fields) < 50 or fields[2] != tx[2:]:
+                continue
+            symbol = codes[tx]
+            try:
+                result[symbol] = MarketDossierService._parse_quote(fields, classify_asset_type(symbol))
+            except (ValueError, OverflowError):
+                continue
+        return result
 
-        f = text.split("~")
-        if len(f) < 50:
-            return {"error": "盘口字段不完整"}
-
+    @staticmethod
+    def _parse_quote(f: list[str], asset_type: str) -> dict:
         bids = []
         asks = []
         total_bid_lots = 0
@@ -455,7 +460,7 @@ class MarketDossierService:
 
         denom_ob = total_bid_lots + total_ask_lots
         imbalance_pct = (
-            round(((total_bid_lots - total_ask_lots) / denom_ob) * 100, 2) if denom_ob > 0 else 0.0
+            round(((total_bid_lots - total_ask_lots) / denom_ob) * 100, 2) if denom_ob > 0 else None
         )
 
         outer_vol = int(float(f[7] or 0))
@@ -476,7 +481,11 @@ class MarketDossierService:
 
         return {
             "name": f[1],
-            "as_of": f[30] or None,
+            "as_of": datetime.strptime(f[30], "%Y%m%d%H%M%S").replace(tzinfo=CN_TZ).isoformat(),
+            "change_pct": _safe_float(f[32]),
+            "volume_lots": _safe_float(f[6]),
+            "high": _safe_float(f[33]),
+            "low": _safe_float(f[34]),
             "price": price,
             "prev_close": _safe_float(f[4]),
             "outer_vol_lots": outer_vol,

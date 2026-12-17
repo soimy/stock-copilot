@@ -10,6 +10,7 @@ from typing import Any
 from .config import iso_date
 from .ledger_db import LedgerDatabase, position_freshness
 from .market.dossier import MarketDossierService, canonical_symbol, classify_asset_type
+from .market.pulse import intraday_pulse
 from .memory.store import MemoryStore
 from .sync.tzzb_adapter import sync_portfolio
 
@@ -347,6 +348,27 @@ class CopilotContextService:
                 "若涉及个股逻辑/目标止损位更新，同步调用 `memory_upsert_thesis`。"
             ),
         }
+
+    def get_intraday_pulse(self, symbols: str = "ALL", include_market_breadth: bool = True) -> dict:
+        source = {}
+        if symbols.strip().upper() == "ALL":
+            with self.db._connect() as conn:
+                conn.execute("BEGIN")
+                report = self.db.sync_status(conn)
+                day = report["latest_snapshot_date"]
+                if not day:
+                    return {**report, "error": "暂无持仓快照，请先同步"}
+                targets = [r[0] for r in conn.execute(
+                    "SELECT DISTINCT symbol FROM daily_position_snapshots "
+                    "WHERE snapshot_date=? AND CAST(shares AS REAL)>0 ORDER BY symbol", (day,)
+                )]
+                source = {**report, **position_freshness(report), "snapshot_date": day}
+        else:
+            targets = symbols.split(",")
+        targets = list(dict.fromkeys(canonical_symbol(s) for s in targets))
+        if len(targets) > 100:
+            raise ValueError("一次最多查询 100 个标的，请分批查询")
+        return {**source, **intraday_pulse(self.market.cache_dir, targets, include_market_breadth)}
 
     def get_stock_dossiers(
         self,

@@ -138,9 +138,16 @@ def copilot_get_stock_dossiers(
     )
 
 
+@mcp.tool(description="批量盘口、指数、分钟线、资金流和板块。ALL 使用当前工作区已保存的持仓，不同步账本。仅 fresh 为真的报价用于盘中触发。")
+def copilot_get_intraday_pulse(
+    symbols: str = "ALL", include_market_breadth: bool = True,
+) -> dict[str, Any]:
+    return _service().get_intraday_pulse(symbols, include_market_breadth)
+
+
 _PORTFOLIO_PARAMS = {
     fn.__name__: signature(fn).parameters.keys()
-    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers)
+    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers, copilot_get_intraday_pulse)
 }
 
 

@@ -69,6 +69,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `status` | `copilot_status` | 查看工作区、授权文件状态、最近同步结果和时间 |
 | `sync` | `copilot_sync_portfolio` | 同步全部股票账户，按北京时间记录当前快照 |
 | `brief` | `copilot_get_daily_brief` | 读取最新快照、跨账户敞口、买卖流水及记忆。可加 `--sync` |
+| `pulse ALL` | `copilot_get_intraday_pulse` | 读取持仓标的或指定代码的盘口、分时、资金流和指数 |
 | `dossier ALL` | `copilot_get_stock_dossiers` | 获取持仓的行情和历史讨论，支持指定代码 |
 | `memory show` | `memory_query` | 检索画像、计划和讨论记录 |
 | `memory set-profile --stdin` | `memory_update_profile` | 更新投资偏好 |
@@ -77,6 +78,12 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `search` / `fetch-url` | `copilot_web_search` / `copilot_fetch_url` | 可选的第三方搜索与正文抓取，见 [.env.example](.env.example) |
 
 读取历史快照用 `brief --date YYYY-MM-DD` 或 `dossier ALL --date YYYY-MM-DD`。日期只选择本地持仓快照，行情仍按查询时点获取。实时同步不接受日期，`brief --sync` 也不能加 `--date`。
+
+## 盘中快照
+
+`stock-copilot pulse 600001.SH,510300.SH` 可独立查询行情，`pulse ALL` 使用最近已保存的持仓，不调用同步、搜索或记忆写回。一次最多 100 个标的。指数请传完整市场后缀，裸代码 000001 按深圳股票处理。用 `--no-breadth` 或 `include_market_breadth=false` 跳过广度和两市成交额对比。
+
+腾讯批量报价缓存 12 秒。新浪分钟线返回最近一分钟、滚动五分钟、分时均价和短时变化，乐咕广度和腾讯两市同期成交额与分钟线缓存 60 秒。东财分时资金流和所属板块缓存 90 秒，板块排名限该标的所属板块。各来源独立降级，超过 2.6 秒的任务不纳入本轮结果。仅连续交易时段 20 秒内有成交量的有效报价标为 `fresh`。分钟线缺口、过期或关闭交易时段不计算实时均价偏离。各来源日期以自身时间戳为准，缓存时间不代表交易时间。
 
 ## 同步结果与账户变更
 
