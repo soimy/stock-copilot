@@ -92,6 +92,14 @@ def run_remote(cred: Credentials, args: Namespace, payload: dict | None = None) 
         )
     if command == "sync":
         return call(cred, "copilot_sync_portfolio", confirm_accounts=args.confirm_accounts)
+    if command == "memo":
+        return call(cred, "copilot_execution_memo", memo=payload)
+    if command == "trades":
+        return call(cred, "copilot_get_trades", start=args.start, end=args.end, local=args.local)
+    if command == "flash":
+        return call(cred, "copilot_get_flash", keywords=args.keywords)
+    if command == "watch":
+        return call(cred, "copilot_get_alerts")
     if command == "pulse":
         return call(cred, "copilot_get_intraday_pulse", symbols=args.symbols,
                     include_market_breadth=not args.no_breadth)

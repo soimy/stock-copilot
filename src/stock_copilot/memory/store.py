@@ -10,6 +10,7 @@ Persists every discussion turn, stock thesis evolution, and investor profile in 
 from __future__ import annotations
 
 import secrets
+import math
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -303,6 +304,11 @@ class MemoryStore:
             if k in StockThesisCard.model_fields and v is not None:
                 base[k] = v
 
+        for field in ("target_price", "stop_loss_price"):
+            if payload.get("clear_" + field) is True:
+                if payload.get(field) is not None:
+                    raise ValueError("不能同时设置和清除同一价格")
+                base[field] = None
         base["symbol"] = sym
         if not base.get("asset_type"):
             base["asset_type"] = classify_asset_type(sym)
@@ -310,6 +316,9 @@ class MemoryStore:
         base["last_updated_by_harness"] = harness
 
         card = StockThesisCard.model_validate(base)
+        if any(v is not None and (not math.isfinite(v) or v <= 0)
+               for v in (card.target_price, card.stop_loss_price)):
+            raise ValueError("价格必须为有限正数，清除请使用 clear_target_price 或 clear_stop_loss_price")
         raw_json = card.model_dump_json(indent=2)
         with self._connect() as conn:
             conn.execute(

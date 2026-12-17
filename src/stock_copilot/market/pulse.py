@@ -149,12 +149,31 @@ def eastmoney(symbol, kind):
     return {"top_by_change": boards[:5], "top_by_flow": ranked[:3]} if boards else MISSING
 
 
+def prior_levels(symbol, day):
+    tx = to_tencent_prefix_code(symbol)
+    response = requests.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                            params={"param": f"{tx},day,,,25,qfq"}, timeout=1.5)
+    data = response.json()["data"][tx]
+    bars = [r for r in (data.get("qfqday") or data["day"]) if r[0] < day][-20:]
+    days = [d for d in trading_days() if d < day.replace("-", "")][-20:]
+    if len(bars) != 20 or [r[0].replace("-", "") for r in bars] != days:
+        return {}
+    highs = [_safe_float(r[3]) for r in bars]
+    lows = [_safe_float(r[4]) for r in bars]
+    if any(not h or not l or not 0 < l <= h for h, l in zip(highs, lows)):
+        return {}
+    return {"high": max(highs), "low": min(lows)}
+
+
 def cached(path: Path, ttl: int, phase, day, load, *args):
     try:
-        if 0 <= time.time() - path.stat().st_mtime < ttl:
+        age = time.time() - path.stat().st_mtime
+        if 0 <= age < ttl:
             record = json.loads(path.read_text())
-            if record["session"] == phase and record["day"] == day:
-                return record["data"]
+            data = record["data"]
+            if record["session"] == phase and record["day"] == day and isinstance(data, dict):
+                if age < 60 or (data and "error" not in data):
+                    return data
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
@@ -169,7 +188,7 @@ def cached(path: Path, ttl: int, phase, day, load, *args):
     return data
 
 
-def intraday_pulse(cache_dir, symbols, include_market_breadth):
+def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False):
     now = datetime.now(CN_TZ)
     phase = session_at(now)
     day = now.date().isoformat()
@@ -188,12 +207,17 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth):
     if include_market_breadth:
         submit("breadth", 60, breadth)
         submit("turnover", 60, turnover, now)
-    for kind in ("minute", "flow", "boards"):
+    for kind in (("minute", "levels") if watch else ("minute", "flow", "boards")):
         for symbol in symbols:
             if symbol in INDICES or not symbol.endswith((".SH", ".SZ", ".BJ")):
                 continue
             if kind == "minute":
                 submit(kind + symbol, 60, lambda s: minute_metrics(minute_bars(s), day), symbol)
+            elif kind == "levels":
+                tasks[kind + symbol] = pool.submit(
+                    cached, cache_dir / f"levels_{symbol}.json", 86400, "prior", day,
+                    prior_levels, symbol, day,
+                )
             elif kind == "flow" or classify_asset_type(symbol) == "STOCK":
                 submit(kind + symbol, 90, eastmoney, symbol, kind)
     done, _ = wait(tasks.values(), timeout=2.6)
@@ -224,6 +248,7 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth):
         fresh = current(minute, 150) and minute.get("complete", False)
         instruments.append({
             "symbol": symbol, "quote": q,
+            **({"levels": results.get("levels" + symbol, MISSING)} if watch else {}),
             "minute": {**minute, "fresh": fresh, "vwap_deviation_pct": (
                 round((q["price"] / vwap - 1) * 100, 3) if q["fresh"] and fresh and vwap else None
             )},

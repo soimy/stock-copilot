@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from decimal import Decimal
 from getpass import getpass
 from typing import Any
@@ -447,6 +448,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--date", type=str, default=None, help="指定快照日期 YYYY-MM-DD")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
+    memo = sub.add_parser("memo", help="登记本地挂单或成交备忘，不向券商下单")
+    memo.add_argument("--stdin", required=True, action="store_true")
+    trades = sub.add_parser("trades", help="只读查询区间买卖流水")
+    trades.add_argument("--start", required=True)
+    trades.add_argument("--end", required=True)
+    trades.add_argument("--local", action="store_true", help="只查已落库日期")
+    flash = sub.add_parser("flash", help="查询财联社最近电报")
+    flash.add_argument("keywords", nargs="?", default="", help="逗号分隔，匹配任一关键词")
+    watch = sub.add_parser("watch", help="只读扫描持仓条件，按行输出触发事件")
+    watch.add_argument("--once", action="store_true")
+    watch.add_argument("--interval", type=int, default=60, help="轮询秒数，至少 12 秒")
+
     pulse = sub.add_parser("pulse", help="盘口、分时与指数快照，不触发账本同步")
     pulse.add_argument("symbols", nargs="?", default="ALL")
     pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额同比")
@@ -540,6 +553,40 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_monitor_command(cred, args):
+    from .market.alerts import new_events
+    from .mcp_server import copilot_execution_memo, copilot_get_alerts, copilot_get_flash, copilot_get_trades
+    from .remote import run_remote
+
+    payload = _read_json_payload(None, True) if args.command == "memo" else None
+    watch = args.command == "watch"
+    if watch and args.interval < 12:
+        raise ValueError("轮询间隔至少 12 秒")
+    previous = set()
+    while True:
+        if cred.server:
+            result = run_remote(cred, args, payload)
+        else:
+            with local_workspace(cred):
+                if watch:
+                    result = copilot_get_alerts()
+                elif args.command == "memo":
+                    result = copilot_execution_memo(payload)
+                elif args.command == "flash":
+                    result = copilot_get_flash(args.keywords)
+                else:
+                    result = copilot_get_trades(args.start, args.end, args.local)
+        if watch and not args.once:
+            result = new_events(result, previous)
+        if not watch or args.once or result["events"] or "error" in result:
+            print(json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
+        if "error" in result:
+            return 1
+        if not watch or args.once:
+            return 0
+        time.sleep(args.interval)
+
+
 def dispatch(args: argparse.Namespace) -> int:
     if args.command == "auth":
         return cmd_auth(args)
@@ -550,6 +597,8 @@ def dispatch(args: argparse.Namespace) -> int:
             raise ValueError("实时同步不能指定日期，请单独读取历史快照")
         iso_date(args.date)
     cred = credentials(personal=args.personal)
+    if args.command in ("watch", "flash", "trades", "memo"):
+        return run_monitor_command(cred, args)
     if cred.server:
         from .remote import run_remote
 
@@ -586,6 +635,8 @@ def main() -> None:
     args = build_parser().parse_args()
     try:
         sys.exit(dispatch(args))
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (AuthError, BrokerError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)

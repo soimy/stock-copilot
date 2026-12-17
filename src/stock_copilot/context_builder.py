@@ -64,6 +64,7 @@ class CopilotContextService:
             conn.execute("BEGIN")
             report = self.db.sync_status(conn)
             target_date = snapshot_date or report["latest_snapshot_date"]
+            freshness = position_freshness(report, target_date, conn=conn)
             if not target_date:
                 return {
                     **report,
@@ -316,7 +317,7 @@ class CopilotContextService:
 
         return {
             **report,
-            **position_freshness(report, target_date),
+            **freshness,
             "snapshot_date": target_date,
             "source": "tzzb_mcp",
             "queried_at": acc_rows[0]["queried_at"],
@@ -349,7 +350,7 @@ class CopilotContextService:
             ),
         }
 
-    def get_intraday_pulse(self, symbols: str = "ALL", include_market_breadth: bool = True) -> dict:
+    def get_intraday_pulse(self, symbols: str = "ALL", include_market_breadth: bool = True, *, watch=False) -> dict:
         source = {}
         if symbols.strip().upper() == "ALL":
             with self.db._connect() as conn:
@@ -362,13 +363,13 @@ class CopilotContextService:
                     "SELECT DISTINCT symbol FROM daily_position_snapshots "
                     "WHERE snapshot_date=? AND CAST(shares AS REAL)>0 ORDER BY symbol", (day,)
                 )]
-                source = {**report, **position_freshness(report), "snapshot_date": day}
+                source = {**report, **position_freshness(report, conn=conn), "snapshot_date": day}
         else:
             targets = symbols.split(",")
         targets = list(dict.fromkeys(canonical_symbol(s) for s in targets))
         if len(targets) > 100:
             raise ValueError("一次最多查询 100 个标的，请分批查询")
-        return {**source, **intraday_pulse(self.market.cache_dir, targets, include_market_breadth)}
+        return {**source, **intraday_pulse(self.market.cache_dir, targets, include_market_breadth, watch)}
 
     def get_stock_dossiers(
         self,
@@ -436,6 +437,7 @@ class CopilotContextService:
                     "positions_recent",
                     "broker_age_seconds",
                     "sellable_verified",
+                    "unmatched_memos",
                 )
                 if key in portfolio_ctx
             },

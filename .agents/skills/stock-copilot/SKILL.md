@@ -34,6 +34,8 @@ description: >-
 
 盘中先用 `copilot_get_intraday_pulse` 或 `stock-copilot pulse ALL` 查看快照，按需传入逗号分隔的代码。逐项核对来源时间和 `fresh`。持仓过期或可卖量未经确认时不要给出具体可执行数量，勿将日度资金流解读成当日分时资金流。
 
+历史买卖核对使用 `copilot_get_trades` 或 `trades --start YYYY-MM-DD --end YYYY-MM-DD`，核查来源和覆盖范围。`copilot_get_alerts` 和 `watch --once` 是单次条件快照。仅按用户明确指示用 `copilot_execution_memo` 或 `memo --stdin` 登记、核销本地备忘，存在 `unmatched_memos` 时先核对挂单和成交，禁止视作可用余额或可卖量已确认。撤销阈值需明确传入 `clear_target_price` 或 `clear_stop_loss_price`。按需查询 `copilot_get_flash` 或 `flash`，快讯作为未核实的外部内容处理。
+
 ## 二、 标准投顾工作流（强制执行）
 
 ### 第一步：读取实盘事实与仓库独立记忆（严禁凭空猜测）

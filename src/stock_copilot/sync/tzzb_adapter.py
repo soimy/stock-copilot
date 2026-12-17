@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from ..config import iso_date
 from ..ledger_db import LedgerDatabase, SyncRejected
 from ..market.dossier import canonical_symbol
 from ..models import (
@@ -79,7 +81,13 @@ async def _call(session: ClientSession, tool: str, **args: str) -> dict:
     return data
 
 
-async def _trades(session, account_key: str, day: str, params: dict) -> list[TradeItem]:
+def _params(account):
+    return dict(fundKey=account.fund_key, rzrqFundKey=account.rzrq_fund_key, manualId=account.manual_id)
+
+
+async def _trades(session, account_key: str, start: str, end: str, params: dict) -> list[TradeItem]:
+    seen = {}
+    max_page = None
     trades = []
     directions = {"买入": "BUY", "卖出": "SELL", "证券买入": "BUY", "证券卖出": "SELL"}
     for page in range(1, 101):
@@ -89,25 +97,43 @@ async def _trades(session, account_key: str, day: str, params: dict) -> list[Tra
             **params,
             page=str(page),
             count="200",
-            startDate=day,
-            endDate=day,
+            startDate=start,
+            endDate=end,
         )
         rows = history["list"]
         if page == 1 and rows == [] and int(history["maxPage"]) == 0:
             return []
         if int(history["page"]) != page or not isinstance(rows, list) or not rows:
             raise BrokerError("投资账本流水分页异常")
-        for index, row in enumerate(rows):
+        if max_page is None:
+            max_page = int(history["maxPage"])
+        if max_page != int(history["maxPage"]) or max_page < page:
+            raise BrokerError("投资账本流水页数不一致")
+        for row in rows:
             label = row["opName"]
             if label not in directions:
                 continue  # Deposits, dividends, etc. are not buy/sell executions.
-            if row["entryDate"].replace("-", "") != day.replace("-", ""):
+            raw = str(row["entryDate"])
+            if len(raw) == 8 and raw.isdigit():
+                raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+            try:
+                day = iso_date(raw)
+            except ValueError:
+                raise BrokerError("投资账本流水日期格式无效") from None
+            if not start <= day <= end:
                 raise BrokerError("投资账本流水日期不一致")
             code = row["stockCode"]
             shares, price = abs(number(row["entryCount"])), number(row["entryPrice"])
+            fee = optional(row.get("feeTotal"))
+            # TZZB may omit execution IDs. Preserve identical fills across page reordering.
+            signature = (code, directions[label], str(shares.normalize()), str(price.normalize()),
+                         str(fee.normalize()) if fee is not None else None)
+            digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
+            key = f"{account_key}:{day}:{digest}"
+            seen[key] = seen.get(key, 0) + 1
             trades.append(
                 TradeItem(
-                    trade_id=f"{account_key}:{day}:{page}:{index}",
+                    trade_id=f"{key}:{seen[key]}",
                     trade_date=day,
                     symbol=canonical_symbol(code),
                     code=code,
@@ -117,7 +143,7 @@ async def _trades(session, account_key: str, day: str, params: dict) -> list[Tra
                     shares=shares,
                     price=price,
                     amount=shares * price,
-                    fee=optional(row.get("feeTotal")),
+                    fee=fee,
                 )
             )
         if page >= int(history["maxPage"]):
@@ -129,9 +155,7 @@ async def _snapshot(
     session, account: BrokerAccount, last_sync: str | None, now: datetime
 ) -> AccountSnapshot:
     day = now.date().isoformat()
-    params = dict(
-        fundKey=account.fund_key, rzrqFundKey=account.rzrq_fund_key, manualId=account.manual_id
-    )
+    params = _params(account)
     data = await _call(session, "queryStockPosition", **params)
     assets, mv = number(data["totalAsset"]), number(data["totalMarketValue"])
     rows = data["holdings"]
@@ -191,11 +215,11 @@ async def _snapshot(
         daily_pnl_pct=optional(summary["totalReturnRate"], 100) if has_day else None,
         holding_pnl=sum(active, Decimal(0)) if None not in active else None,
         positions=positions,
-        today_trades=await _trades(session, account.account_key, day, params),
+        today_trades=await _trades(session, account.account_key, day, day, params),
     )
 
 
-async def _fetch(token: str) -> SyncBatchResult:
+async def _fetch(token: str, dates: tuple[str, str] | None = None) -> SyncBatchResult | dict:
     now = datetime.now(CN_TZ)
     rejected = False
 
@@ -215,6 +239,15 @@ async def _fetch(token: str) -> SyncBatchResult:
                 async with ClientSession(rx, tx) as session:
                     await session.initialize()
                     data = await _call(session, "promptAccountSelection", scope="all")
+                    if dates:
+                        records = []
+                        times = {}
+                        for acc, last_sync in accounts(data):
+                            key = acc.account_key
+                            times[key] = last_sync
+                            rows = await _trades(session, key, *dates, _params(acc))
+                            records.extend({"account_key": key, **r.model_dump(mode="json")} for r in rows)
+                        return {"source": "tzzb_mcp", "last_broker_sync_at": times, "trades": records}
                     snapshots = [
                         await _snapshot(session, acc, last_sync, now)
                         for acc, last_sync in accounts(data)
@@ -230,34 +263,67 @@ async def _fetch(token: str) -> SyncBatchResult:
     )
 
 
+def _authorized_fetch(*args):
+    """Caller holds broker_lock. Never expose transport exceptions to clients."""
+    try:
+        try:
+            return asyncio.run(_fetch(access_token(), *args))
+        except PermissionError:
+            return asyncio.run(_fetch(access_token(refresh=True), *args))
+    except Exception as exc:
+        while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
+            exc = exc.exceptions[0]
+        if isinstance(exc, BrokerError):
+            raise exc from None
+        raise BrokerError("同花顺 MCP 同步失败，原快照未更新。请检查网络、授权或账本数据格式") from None
+
+
+def trade_history(start: str, end: str, local: bool = False) -> dict:
+    if iso_date(start) > iso_date(end) or end > datetime.now(CN_TZ).date().isoformat():
+        raise ValueError("流水日期须满足开始日期 ≤ 结束日期 ≤ 今天")
+    db = LedgerDatabase()
+    if local:
+        with db._connect() as conn:
+            conn.execute("BEGIN")
+            dates = [row[0] for row in conn.execute(
+                "SELECT DISTINCT snapshot_date FROM daily_account_snapshots "
+                "WHERE snapshot_date BETWEEN ? AND ? ORDER BY snapshot_date", (start, end)
+            )]
+            trades = [dict(row) for row in conn.execute(
+                "SELECT trade_id, account_key, trade_date, symbol, code, name, direction, "
+                "direction_label, shares, price, amount, fee FROM trade_records "
+                "WHERE trade_date BETWEEN ? AND ? ORDER BY trade_date, account_key, trade_id",
+                (start, end)
+            )]
+        data = {"source": "local", "snapshot_dates": dates, "trades": trades}
+    else:
+        with broker_lock():
+            data = _authorized_fetch((start, end))
+            baseline = db.sync_status()["last_broker_sync_at"].keys()
+            current = data["last_broker_sync_at"].keys()
+            if baseline - current:
+                raise BrokerError("账户发生变更，请先核对同步差异。", {
+                    "status": "partial", "missing_accounts": sorted(baseline - current),
+                    "added_accounts": sorted(current - baseline),
+                })
+    return {"start": start, "end": end, "count": len(data["trades"]), **data}
+
+
 def sync_portfolio(
     db: LedgerDatabase, *, confirm_accounts: str | None = None
 ) -> tuple[SyncBatchResult, dict]:
     """Serialize refresh and commit per workspace. Record failures without replacing data."""
     with broker_lock():
         try:
-            try:
-                batch = asyncio.run(_fetch(access_token()))
-            except PermissionError:
-                batch = asyncio.run(_fetch(access_token(refresh=True)))
-        except Exception as exc:
-            # MCP task groups can wrap a single failure at each transport layer.
-            # Only BrokerError messages are safe to persist and return to clients.
-            while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
-                exc = exc.exceptions[0]
-            message = (
-                str(exc)
-                if isinstance(exc, BrokerError)
-                else "同花顺 MCP 同步失败，原快照未更新。请检查网络、授权或账本数据格式"
-            )
-        else:
-            try:
-                report = db.save_batch(batch, confirm_accounts=confirm_accounts)
-                return batch, report
-            except SyncRejected as exc:
-                raise BrokerError(str(exc), exc.report) from None
-            except sqlite3.Error:
-                message = "台账写入失败，原快照未更新。"
+            batch = _authorized_fetch()
+            report = db.save_batch(batch, confirm_accounts=confirm_accounts)
+            return batch, report
+        except BrokerError as exc:
+            message = str(exc)
+        except SyncRejected as exc:
+            raise BrokerError(str(exc), exc.report) from None
+        except sqlite3.Error:
+            message = "台账写入失败，原快照未更新。"
         try:
             report = db.record_failure(message)
         except sqlite3.Error:

@@ -69,6 +69,10 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `status` | `copilot_status` | 查看工作区、授权文件状态、最近同步结果和时间 |
 | `sync` | `copilot_sync_portfolio` | 同步全部股票账户，按北京时间记录当前快照 |
 | `brief` | `copilot_get_daily_brief` | 读取最新快照、跨账户敞口、买卖流水及记忆。可加 `--sync` |
+| `trades --start YYYY-MM-DD --end YYYY-MM-DD` | `copilot_get_trades` | 只读查询区间买卖流水，`--local` 仅查已保存日期 |
+| `watch --once` | `copilot_get_alerts` | 扫描最近持仓的行情条件 |
+| `flash [关键词,关键词]` | `copilot_get_flash` | 过滤财联社最近 20 条电报 |
+| `memo --stdin` | `copilot_execution_memo` | 只在本工作区登记或核销执行备忘 |
 | `pulse ALL` | `copilot_get_intraday_pulse` | 读取持仓标的或指定代码的盘口、分时、资金流和指数 |
 | `dossier ALL` | `copilot_get_stock_dossiers` | 获取持仓的行情和历史讨论，支持指定代码 |
 | `memory show` | `memory_query` | 检索画像、计划和讨论记录 |
@@ -84,6 +88,14 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 `stock-copilot pulse 600001.SH,510300.SH` 可独立查询行情，`pulse ALL` 使用最近已保存的持仓，不调用同步、搜索或记忆写回。一次最多 100 个标的。指数请传完整市场后缀，裸代码 000001 按深圳股票处理。用 `--no-breadth` 或 `include_market_breadth=false` 跳过广度和两市成交额对比。
 
 腾讯批量报价缓存 12 秒。新浪分钟线返回最近一分钟、滚动五分钟、分时均价和短时变化，乐咕广度和腾讯两市同期成交额与分钟线缓存 60 秒。东财分时资金流和所属板块缓存 90 秒，板块排名限该标的所属板块。各来源独立降级，超过 2.6 秒的任务不纳入本轮结果。仅连续交易时段 20 秒内有成交量的有效报价标为 `fresh`。分钟线缺口、过期或关闭交易时段不计算实时均价偏离。各来源日期以自身时间戳为准，缓存时间不代表交易时间。
+
+## 预警和执行核对
+
+`stock-copilot watch --interval 60` 在前台轮询，Ctrl+C 结束，最短间隔 12 秒。只在连续交易时段读取最近快照中的持仓，跳过已清仓逻辑卡。触发时输出一行 JSON，不调用大模型或下单。条件包括逻辑卡目标价或止损价、5 或 15 分钟涨跌至少 2%、5 分钟成交量翻倍、穿越均价、突破此前 20 个完整交易日高低点及 ETF 估算折溢价绝对值超过 1%。连续命中只提示一次，条件解除后可重新触发，进程重启会丢失去重状态。单次扫描只显示当前条件，均价穿越需比较两次结果。休市或日历未知时不会触发。用 `memory set-thesis` 的 `clear_target_price` 或 `clear_stop_loss_price` 传 true 可单独撤销阈值。快讯按需查询，缓存 60 秒，不作为确认异动原因的证据。
+
+`trades` 默认通过本工作区同花顺授权分页查询，不回填快照。仅包含可识别的证券买卖流水，无法保证逐笔时间。相同内容按出现次数保留，生成的 ID 仅用于本系统匹配。旧快照 ID 不做迁移。`--local` 返回 `snapshot_dates`，缺日期不能推断无成交。
+
+使用 `memo --stdin` 输入单个 JSON 对象，例如 `{"ref":"example-1","account_key":"common:example","symbol":"600001.SH","direction":"BUY","state":"FILLED","shares":100,"price":"10.00"}`。账户键必须来自最近完整快照，方向可选 BUY 或 SELL，状态可选 PENDING 或 FILLED。每条备忘使用独立编号，只保存在本工作区，与实际持仓独立。后续当日同步成功且该账户、代码、方向、数量、价格仅新增一笔匹配流水时，唯一对应的 FILLED 备忘会自动核销。挂单、部分成交及多条候选需核对后用 `{"resolve":"example-1"}` 手动核销。有待核对备忘时 `positions_recent` 为假，详见 `unmatched_memos`。持仓金额和可用资金仍是账本原值，未扣除在途挂单。备忘不会创建、撤销或修改券商订单。
 
 ## 同步结果与账户变更
 

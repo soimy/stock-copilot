@@ -12,6 +12,7 @@ from typing import Any
 
 from .auth import workspace
 from .config import iso_date, private_dir
+from .executions import outstanding, reconcile
 from .models import AccountSnapshot, SyncBatchResult
 from .validator import finalize_batch_verification
 
@@ -34,7 +35,7 @@ class SyncRejected(ValueError):
         self.report = report
 
 
-def position_freshness(report: dict, snapshot_date: str | None = None) -> dict:
+def position_freshness(report: dict, snapshot_date: str | None = None, *, conn=None) -> dict:
     """Local sync success and broker data age are independent."""
     now = datetime.now(timezone(timedelta(hours=8)))
     age = {}
@@ -56,7 +57,9 @@ def position_freshness(report: dict, snapshot_date: str | None = None) -> dict:
         and all(n is not None and n <= 300 and n <= (now - midnight).total_seconds()
                 for n in age.values())
     )
-    return {"broker_age_seconds": age, "positions_recent": recent, "sellable_verified": False}
+    memos = outstanding(conn) if conn is not None else []
+    return {"broker_age_seconds": age, "positions_recent": recent and not memos,
+            "sellable_verified": False, "unmatched_memos": memos}
 
 
 def _now() -> str:
@@ -188,7 +191,7 @@ class LedgerDatabase:
             with self._connect() as db:
                 db.execute("BEGIN")
                 report = self.sync_status(db)
-                return {**report, **position_freshness(report)}
+                return {**report, **position_freshness(report, conn=db)}
         row = conn.execute("SELECT report_json FROM sync_state WHERE id=1").fetchone()
         if row:
             return json.loads(row[0])
@@ -321,10 +324,12 @@ class LedgerDatabase:
                 conn.execute("DELETE FROM trade_records WHERE trade_date=?", (batch.snapshot_date,))
                 for snap in batch.accounts:
                     self._upsert_account_snapshot(conn, snap, batch.source)
+                reconcile(conn, batch.snapshot_date)
+                freshness = position_freshness(report, conn=conn)
             self._record(conn, report)
         if report["status"] != "complete":
             raise SyncRejected(report)
-        return {**report, **position_freshness(report)}
+        return {**report, **freshness}
 
     def _upsert_account_snapshot(
         self, conn: sqlite3.Connection, snap: AccountSnapshot, source: str

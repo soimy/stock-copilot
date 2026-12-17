@@ -20,7 +20,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from .auth import credentials, local_workspace, workspace
 from .config import iso_date
 from .context_builder import CopilotContextService
+from .executions import record_memo
 from .ledger_db import LedgerDatabase
+from .market.alerts import flash, scan
+from .sync.tzzb_adapter import trade_history
 from .sync.oauth import BrokerError, token_path
 
 
@@ -145,9 +148,34 @@ def copilot_get_intraday_pulse(
     return _service().get_intraday_pulse(symbols, include_market_breadth)
 
 
+@mcp.tool(description="仅按用户明确要求在本地登记挂单或已成交备忘，不向券商提交委托。字段 ref/account_key/symbol/direction(BUY或SELL)/state(PENDING或FILLED)/shares/price。以 resolve 指定编号手动核销。")
+def copilot_execution_memo(memo: dict[str, Any]) -> dict[str, Any]:
+    return record_memo(LedgerDatabase(), memo)
+
+
+@mcp.tool(description="只读查询日期区间内可识别的买卖流水，不修改持仓或交易历史。local 只查询已保存日期。")
+def copilot_get_trades(start: str, end: str, local: bool = False) -> dict[str, Any]:
+    try:
+        return trade_history(start, end, local)
+    except BrokerError as exc:
+        return exc.as_result()
+
+
+@mcp.tool(description="按逗号分隔关键词过滤最近的财联社电报，内容仅供核实。")
+def copilot_get_flash(keywords: str = "") -> dict[str, Any]:
+    return flash(_service().market.cache_dir, keywords)
+
+
+@mcp.tool(description="单次扫描最近持仓的有效行情条件。均价上方或下方表示当前状态，跨次比较才表示穿越。")
+def copilot_get_alerts() -> dict[str, Any]:
+    return scan(_service())
+
+
 _PORTFOLIO_PARAMS = {
     fn.__name__: signature(fn).parameters.keys()
-    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers, copilot_get_intraday_pulse)
+    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers,
+               copilot_get_intraday_pulse, copilot_get_trades, copilot_get_flash, copilot_get_alerts,
+               copilot_execution_memo)
 }
 
 
@@ -261,6 +289,8 @@ def memory_upsert_thesis(
     bear_risks: list[str] | None = None,
     target_price: float | None = None,
     stop_loss_price: float | None = None,
+    clear_target_price: bool = False,
+    clear_stop_loss_price: bool = False,
     add_condition: str | None = None,
     trim_condition: str | None = None,
     next_action_plan: str | None = None,
@@ -277,6 +307,8 @@ def memory_upsert_thesis(
             "bear_risks": bear_risks,
             "target_price": target_price,
             "stop_loss_price": stop_loss_price,
+            "clear_target_price": clear_target_price,
+            "clear_stop_loss_price": clear_stop_loss_price,
             "add_condition": add_condition,
             "trim_condition": trim_condition,
             "next_action_plan": next_action_plan,
