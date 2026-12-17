@@ -35,6 +35,7 @@ def test_late_session_requires_full_current_day(monkeypatch, market):
                  for t in pd.date_range(at(start), periods=8, freq="15min")],
         "开盘": 10, "收盘": 11, "成交额": 100,
     })
+    monkeypatch.setattr(d, "minute_bars", Mock(return_value=[]))
     fetch = Mock(return_value=bars.iloc[:-1])
     monkeypatch.setattr(d.ef.stock, "get_quote_history", fetch)
     assert d.late_session("600001", at("15:01"))["status"] == "incomplete"
@@ -101,3 +102,18 @@ def test_old_broker_timestamp_does_not_qualify_for_intraday():
     for stamp in (None, "invalid", (now - timedelta(days=2)).isoformat()):
         report["last_broker_sync_at"]["two"] = stamp
         assert not position_freshness(report)["positions_recent"]
+
+
+def test_close_fallback_keeps_auction_and_excludes_after_hours(monkeypatch):
+    monkeypatch.setattr(d.ef.stock, "get_quote_history", Mock(side_effect=ConnectionError))
+    bars = [{"day": t.strftime("%Y-%m-%d %H:%M:%S"), "open": 10, "close": 11,
+             "high": 11, "low": 10, "volume": 10, "amount": 100}
+            for start in ("09:31", "13:01") for t in pd.date_range(at(start), periods=120, freq="min")
+            if t.strftime("%H:%M") not in ("14:58", "14:59")]
+    bars.append(dict(bars[-1], day="2026-12-17 15:05:00", amount=1e9))
+    monkeypatch.setattr(d, "minute_bars", Mock(return_value=bars))
+    result = d.late_session("600001.SH", at("16:01"))
+    assert result["source"] == "sina_1m" and result["change_1430_to_1500_pct"] == 10
+    assert result["amount_share_of_day_pct"] == round(28 / 238 * 100, 2)
+    del bars[5]
+    assert d.late_session("600001.SH", at("16:01"))["status"] == "incomplete"

@@ -122,7 +122,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 
 `positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。可卖数量仍未经券商确认，不能只凭持仓总数推断。
 
-`dossier` 使用 AKShare 本地交易日历，超出范围返回 `CALENDAR_UNKNOWN`。尾盘指标仅在收盘后分时数据完整时产生，成交额占比以 `amount_share_of_day_pct` 为准。历史资金流按 `as_of_date` 解释，旧的 `today_*` 字段保留兼容。基本面 `degraded_fields` 标出缺失字段及回退数据抓取时间，无记录时为 null。双引擎自动搜索优先用 DeepSeek 检索研报、财报和业绩，缺少搜索密钥时仅尝试补读对应的 .env 项。
+`dossier` 使用 AKShare 本地交易日历，超出范围返回 `CALENDAR_UNKNOWN`。尾盘指标仅在收盘后分时数据完整时产生。东财 15 分钟线不可用时改用新浪当日完整分钟线，`source` 标明来源。成交额占比以 `amount_share_of_day_pct` 为准。历史资金流按 `as_of_date` 解释，旧的 `today_*` 字段保留兼容。基本面 `degraded_fields` 标出缺失字段及回退数据抓取时间，无记录时为 null。双引擎自动搜索优先用 DeepSeek 检索研报、财报和业绩，缺少搜索密钥时仅尝试补读对应的 .env 项。
 
 当前版本仍有几项已知限制。重复写入同一决策可能在 JSONL 镜像中产生重复行，同时按代码和关键词检索时请复核结果。
 

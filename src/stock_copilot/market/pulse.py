@@ -1,7 +1,6 @@
 """Independent quote and minute snapshots. No broker or search calls."""
 
 import json
-import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -15,7 +14,10 @@ import requests
 from akshare.utils.cons import headers
 
 from ..auth import save_private_json
-from .dossier import MarketDossierService, _safe_float, classify_asset_type, to_tencent_prefix_code
+from .dossier import (
+    MarketDossierService, _safe_float, classify_asset_type, minute_bars,
+    to_tencent_prefix_code, validated_minutes,
+)
 from .session import CN_TZ, session_at, trading_days
 
 INDICES = ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH", "000300.SH")
@@ -23,31 +25,8 @@ LIVE = {"MORNING", "AFTERNOON", "LATE_SESSION"}
 MISSING = {"error": "数据源不可用或超时"}
 
 
-def minute_bars(symbol):
-    response = requests.get(
-        "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
-        params={"symbol": to_tencent_prefix_code(symbol), "scale": 1, "ma": "no", "datalen": 500},
-        timeout=1.5,
-    )
-    response.raise_for_status()
-    return response.json()
-
-
 def minute_metrics(rows, day):
-    bars = []
-    for row in rows:
-        stamp = row["day"]
-        if stamp[:10] != day or not ("09:30" < stamp[11:16] <= "11:30" or "13:00" < stamp[11:16] <= "15:00"):
-            continue
-        parsed = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
-        if parsed.strftime("%Y-%m-%d %H:%M:00") != stamp or (bars and stamp <= bars[-1]["day"]):
-            raise ValueError("分钟线非整分、重复或乱序")
-        bar = {field: float(row[field]) for field in ("open", "high", "low", "close", "volume", "amount")}
-        if not all(math.isfinite(v) and v >= 0 for v in bar.values()) or not (
-            0 < bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]
-        ):
-            raise ValueError("分钟线数据异常")
-        bars.append({"day": stamp, **bar})
+    bars, complete = validated_minutes(rows, day)
     if not bars:
         return {"error": "当日暂无分钟线"}
     last = bars[-1]
@@ -55,12 +34,6 @@ def minute_metrics(rows, day):
     high, low = max(b["high"] for b in bars), min(b["low"] for b in bars)
     vwap = sum(b["amount"] for b in bars) / volume if volume else None
     stamp = datetime.fromisoformat(last["day"]).replace(tzinfo=CN_TZ)
-    minutes = stamp.hour * 60 + stamp.minute
-    expected = minutes - 570 if minutes <= 690 else minutes - 660
-    # Some providers combine the entire closing auction into the 15:00 bar.
-    complete = len(bars) == expected or (
-        minutes == 900 and len(bars) == 238 and bars[-2]["day"][11:16] == "14:57"
-    )
     if not complete or not vwap or not low <= vwap <= high:
         vwap = None
     result = {

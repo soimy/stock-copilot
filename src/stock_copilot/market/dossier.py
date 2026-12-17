@@ -138,7 +138,45 @@ def daily_flow(bill: pd.DataFrame) -> dict:
     }
 
 
-def late_session(code: str, now: datetime) -> dict:
+def minute_bars(symbol):
+    response = requests.get(
+        "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData",
+        params={"symbol": to_tencent_prefix_code(symbol), "scale": 1, "ma": "no", "datalen": 500},
+        timeout=1.5,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def validated_minutes(rows, day):
+    bars = []
+    for row in rows:
+        stamp = row["day"]
+        if stamp[:10] != day or not ("09:30" < stamp[11:16] <= "11:30" or "13:00" < stamp[11:16] <= "15:00"):
+            continue
+        parsed = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+        if parsed.strftime("%Y-%m-%d %H:%M:00") != stamp or (bars and stamp <= bars[-1]["day"]):
+            raise ValueError("分钟线非整分、重复或乱序")
+        bar = {field: float(row[field]) for field in ("open", "high", "low", "close", "volume", "amount")}
+        if not all(math.isfinite(v) and v >= 0 for v in bar.values()) or not (
+            0 < bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]
+        ):
+            raise ValueError("分钟线数据异常")
+        bars.append({"day": stamp, **bar})
+    if not bars:
+        return bars, False
+    last = bars[-1]
+    stamp = datetime.fromisoformat(last["day"])
+    minutes = stamp.hour * 60 + stamp.minute
+    expected = minutes - 570 if minutes <= 690 else minutes - 660
+    # Some providers combine the entire closing auction into the 15:00 bar.
+    complete = len(bars) == expected or (
+        minutes == 900 and len(bars) == 238 and bars[-2]["day"][11:16] == "14:57"
+    )
+    return bars, complete
+
+
+def late_session(symbol: str, now: datetime) -> dict:
     phase = session_at(now)
     day = now.date().isoformat()
     if phase in ("LATE_SESSION", "CLOSE_AUCTION"):
@@ -147,7 +185,8 @@ def late_session(code: str, now: datetime) -> dict:
         return {"date": day, "status": "not_in_late_session"}
     incomplete = {"date": day, "status": "incomplete"}
     try:
-        frame = ef.stock.get_quote_history(code, klt=15, beg=day.replace("-", ""), fqt=0)
+        source = "eastmoney_15m"
+        frame = ef.stock.get_quote_history(normalize_code6(symbol), klt=15, beg=day.replace("-", ""), fqt=0)
         bars = frame.set_index(frame["日期"].astype(str).str.slice(0, 16))
         expected = [f"{day} {minute // 60:02}:{minute % 60:02}"
                     for start in (570, 780) for minute in range(start + 15, start + 121, 15)]
@@ -157,16 +196,31 @@ def late_session(code: str, now: datetime) -> dict:
         end = _safe_float(bars["收盘"].iloc[-1])
         if (len(bars) != 16 or not start or not end or min(start, end) <= 0
                 or None in amounts or min(amounts) < 0 or sum(amounts) <= 0):
-            return incomplete
-        change = round((end / start - 1) * 100, 2)
-        share = round(sum(amounts[-2:]) / sum(amounts) * 100, 2)
+            raise ValueError("15 分钟线不完整")
+        tail_amount = sum(amounts[-2:])
     except Exception:
+        source = "sina_1m"
+        if not canonical_symbol(symbol).endswith((".SH", ".SZ", ".BJ")):
+            return incomplete
+        try:
+            minutes, complete = validated_minutes(minute_bars(symbol), day)
+            if not complete or minutes[-1]["day"][11:16] != "15:00":
+                return incomplete
+            tail = [bar for bar in minutes if bar["day"][11:16] > "14:30"]
+            start, end = tail[0]["open"], tail[-1]["close"]
+            amounts = [bar["amount"] for bar in minutes]
+            tail_amount = sum(bar["amount"] for bar in tail)
+        except Exception:
+            return incomplete
+    if sum(amounts) <= 0 or tail_amount <= 0:
         return incomplete
+    change = round((end / start - 1) * 100, 2)
+    share = round(tail_amount / sum(amounts) * 100, 2)
     tag = "尾盘平稳"
     if abs(change) >= 0.6 and share >= 15:
         tag = "尾盘放量抢筹拉升" if change > 0 else "尾盘放量跳水出货"
     return {
-        "date": day, "status": "complete", "change_1430_to_1500_pct": change,
+        "date": day, "status": "complete", "source": source, "change_1430_to_1500_pct": change,
         "amount_share_of_day_pct": share, "volume_share_of_day_pct": share, "behavior_tag": tag,
     }
 
@@ -213,7 +267,7 @@ class MarketDossierService:
             quote_orderbook = {"error": "盘口格式异常"}
         technicals = self._fetch_technicals(code)
         sec_name = quote_orderbook.get("name") or technicals.get("name") or code
-        capital_flow = self._fetch_capital_flow_and_late_session(code)
+        capital_flow = self._fetch_capital_flow_and_late_session(symbol)
         news_catalysts = self._fetch_news_and_announcements(
             code, asset_type, sec_name=sec_name, include_web_search=include_web_search
         )
@@ -510,12 +564,12 @@ class MarketDossierService:
             },
         }
 
-    def _fetch_capital_flow_and_late_session(self, code: str) -> dict[str, Any]:
+    def _fetch_capital_flow_and_late_session(self, symbol: str) -> dict[str, Any]:
         try:
-            flow = daily_flow(ef.stock.get_history_bill(code))
+            flow = daily_flow(ef.stock.get_history_bill(normalize_code6(symbol)))
         except Exception:
             flow = {"error": "日度资金流缺失", "is_intraday_realtime": False}
-        return {"capital_flow": flow, "late_session_30m": late_session(code, datetime.now(CN_TZ))}
+        return {"capital_flow": flow, "late_session_30m": late_session(symbol, datetime.now(CN_TZ))}
 
     def _fetch_news_and_announcements(
         self,
