@@ -16,9 +16,10 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ..auth import bind_workspace
-from ..mcp_server import memory_query
+from ..mcp_server import memory_query, copilot_get_daily_brief as brief
+from .ledger import ledger_status
 from .admission import Settings, digest
-from .provider import SCOPES, Provider, transport
+from .provider import SCOPES, Provider, access_proof, transport
 
 
 def create_lab_app(settings: Settings, port: int = 31940):
@@ -40,7 +41,20 @@ def create_lab_app(settings: Settings, port: int = 31940):
 
     @server.tool(description="核验当前连接，不返回任何令牌或账户标识。")
     def copilot_status() -> dict[str, object]:
-        return {"mode": "server", "connected": True, "environment": "lab"}
+        service.check_connection()
+        return {"mode": "server", "connected": True, "environment": "lab", **ledger_status()}
+
+    @server.tool(description="只读已核对的合成账本与记忆。断开后的快照仅供历史查询。")
+    def copilot_get_daily_brief() -> dict[str, object]:
+        status = ledger_status()
+        data = None
+        if status["snapshot_date"]:
+            data = brief(snapshot_date=status["snapshot_date"])
+            data.pop("harness_writeback_reminder", None)
+            data["source"] = "lab"
+            if status["historical_only"]:
+                data.update(stale=True, positions_recent=False)
+        return {**status, "environment": "lab", "brief": data}
 
     app = server.streamable_http_app(stateless_http=True, json_response=True)
     app.routes.extend([
@@ -97,8 +111,14 @@ def create_lab_app(settings: Settings, port: int = 31940):
                 return unauthorized
             request.scope["headers"] = [(k, v) for k, v in request.scope["headers"]
                                         if k.lower() not in {b"authorization", b"x-stock-transport"}]
-            with bind_workspace(lambda: ws):
-                return await call_next(request)
+            peer_token = transport.set(peer)
+            proof_token = access_proof.set(digest(auth[0][7:]))
+            try:
+                with bind_workspace(lambda: ws):
+                    return await call_next(request)
+            finally:
+                access_proof.reset(proof_token)
+                transport.reset(peer_token)
         reset = transport.set(peer)
         try:
             return await call_next(request)

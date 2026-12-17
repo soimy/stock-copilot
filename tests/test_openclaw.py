@@ -2,6 +2,7 @@
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -265,3 +266,103 @@ def test_concurrent_oauth_workspace_reads(client, settings):
 
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(read, ["alice", "bob"] * 8))
+
+
+def action(text, verb):
+    return text.split("/stock " + verb + " ")[1].split()[0]
+
+
+def preview(client):
+    request = bot(client, "alice", "授权账本")
+    approval = action(request, "同意只读")
+    return bot(client, "alice", "同意只读 " + approval)
+
+
+def status(client, token):
+    return rpc(client, "alice", token).json()["result"]["structuredContent"]
+
+
+def test_ledger_preview_is_private_and_requires_verified_connection(client):
+    enroll(client)
+    enroll(client, "bob")
+    _, auth = login(client)
+    _, bob = login(client, "bob")
+    token = auth["access_token"]
+    assert "先连接" in bot(client, "alice", "授权账本")
+    assert not status(client, token)["lab_ledger_connected"]
+    rpc(client, "bob", bob["access_token"])
+    page = preview(client)
+    ref = action(page, "确认账本")
+    assert "2 个账户" in page and "券商更新" in page
+    assert not status(client, token)["snapshot_date"]
+    assert "无效" in bot(client, "bob", "确认账本 " + ref)
+    assert "已取消" in bot(client, "alice", "账户不符 " + ref)
+    assert "无效" in bot(client, "alice", "确认账本 " + ref)
+    ref = action(preview(client), "确认账本")
+    assert "已核验" in bot(client, "alice", "确认账本 " + ref)
+    assert "无效" in bot(client, "alice", "确认账本 " + ref)
+    assert status(client, token)["lab_ledger_connected"]
+    brief = rpc(client, "alice", token, "copilot_get_daily_brief").json()["result"]
+    data = brief["structuredContent"]["brief"]
+    assert data["snapshot_date"] and data["source"] == "lab"
+    assert "harness_writeback_reminder" not in data
+    assert data["combined_portfolio_overview"]["active_unique_symbols_count"] == 1
+    assert not rpc(client, "bob", bob["access_token"]).json()["result"]["structuredContent"]["snapshot_date"]
+    disconnect = action(bot(client, "alice", "断开账本"), "确认断开")
+    bot(client, "alice", "确认断开 " + disconnect)
+    assert status(client, token)["historical_only"]
+    historic = rpc(client, "alice", token, "copilot_get_daily_brief").json()["result"]
+    data = historic["structuredContent"]["brief"]
+    assert data["source"] == "lab" and data["stale"] and not data["positions_recent"]
+
+
+def test_account_loss_changed_data_and_crash_rollback(client, monkeypatch):
+    from stock_copilot.openclaw import ledger
+
+    enroll(client)
+    _, auth = login(client)
+    token = auth["access_token"]
+    status(client, token)
+    ref = action(preview(client), "确认账本")
+    bot(client, "alice", "确认账本 " + ref)
+    partial = ledger.sample_batch()
+    partial.accounts.pop()
+    monkeypatch.setattr(ledger, "sample_batch", lambda: partial.model_copy(deep=True))
+    page = preview(client)
+    assert "缺少 lab:乙" in page
+    ref = action(page, "确认账本")
+    partial.accounts[0].positions[0].cost_price = Decimal(3)
+    changed = bot(client, "alice", "确认账本 " + ref)
+    assert "差异已改变" in changed
+    new_ref = action(changed, "确认账本")
+    with monkeypatch.context() as scoped:
+        def crash(*args):
+            raise RuntimeError("synthetic failure")
+        scoped.setattr(ledger.LedgerDatabase, "_record", crash)
+        with pytest.raises(RuntimeError, match="synthetic failure"):
+            bot(client, "alice", "确认账本 " + new_ref)
+    assert new_ref in bot(client, "alice", "账本")
+    assert "已核验" in bot(client, "alice", "确认账本 " + new_ref)
+    partial.accounts[0].total_market_value = Decimal(99999)
+    assert "校验失败" in preview(client)
+    assert status(client, token)["lab_ledger_connected"]
+
+
+def test_missing_account_vs_zero_holdings(client, monkeypatch):
+    from stock_copilot.openclaw import ledger
+
+    enroll(client)
+    _, auth = login(client)
+    status(client, auth["access_token"])
+    batch = ledger.sample_batch()
+    account = batch.accounts[0]
+    batch.accounts.clear()
+    monkeypatch.setattr(ledger, "sample_batch", lambda: batch.model_copy(deep=True))
+    assert "未读到股票账户" in preview(client)
+    account.last_broker_sync_at = "2025-01-01T11:00:00+08:00"
+    account.positions.clear()
+    account.total_market_value = Decimal(0)
+    batch.accounts.append(account)
+    summary = preview(client)
+    assert "0 项持仓" in summary and "滞后" in summary
+    assert "已核验" in bot(client, "alice", "确认账本 " + action(summary, "确认账本"))

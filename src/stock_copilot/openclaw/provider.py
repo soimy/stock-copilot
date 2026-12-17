@@ -15,12 +15,15 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
-from ..auth import Workspace
+from ..auth import Workspace, bind_workspace
+from .ledger import ledger_command
 from .admission import Admission, Peer, digest
 
 SCOPES = ["portfolio.read", "memory.read"]
+access_proof: ContextVar[str] = ContextVar("openclaw_access_digest")
 transport: ContextVar[Peer] = ContextVar("openclaw_transport")
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS verified(actor TEXT PRIMARY KEY, family TEXT);
 CREATE TABLE IF NOT EXISTS bindings(
     actor TEXT PRIMARY KEY, fingerprint TEXT NOT NULL
 );
@@ -91,6 +94,15 @@ class Provider(Admission):
             db.execute("INSERT OR REPLACE INTO consent(actor,expires,flow) VALUES(?,?,?)",
                        (name, now + 120, digest(action)))
             return "unlink_prompt", ticket, f"将撤销当前连接，保留数据。确认请发 /stock 确认解绑 {action}"
+        grant = db.execute("SELECT family FROM grants JOIN verified USING(actor,family) "
+                           "WHERE actor=? AND deadline>?", (name, now)).fetchone()
+        if verb in {"授权账本", "同意只读", "取消账本", "确认账本", "账户不符", "账本", "断开账本", "确认断开"}:
+            ws = self.workspace_for(row["uid"])
+            if not grant or not ws:
+                return "denied", ticket, "请先连接并通过助理查询连接状态。"
+            with bind_workspace(lambda: ws):
+                reply = ledger_command(grant["family"], verb, ref, now)
+            return "ledger", ticket, reply
         connected = db.execute("SELECT 1 FROM grants WHERE actor=? AND deadline>?", (name, now)).fetchone()
         if connected:
             return "progress", ticket, "申请已通过，已授权。请在助理中查询连接状态。"
@@ -243,6 +255,23 @@ class Provider(Admission):
             self.revoke_replayed(db, client, token)
         raise TokenError("invalid_grant")
 
+    def workspace_for(self, uid: str) -> Workspace | None:
+        if re.fullmatch("[0-9a-f]{32}", uid):
+            root = self.root / "users" / uid
+            if not root.is_symlink() and not root.parent.is_symlink():
+                return Workspace(root, uid)
+        return None
+
+    def check_connection(self):
+        ws = transport.get()
+        with self.db() as db:
+            if not db.execute(
+                "INSERT OR REPLACE INTO verified SELECT actor,family FROM grants "
+                "WHERE actor=? AND access=? AND expires>?",
+                (ws.name, access_proof.get(), time.time())
+            ).rowcount:
+                raise ValueError("连接已失效")
+
     def resolve(self, name: str, token: str) -> Workspace | None:
         with self.db() as db:
             row = db.execute(
@@ -250,8 +279,4 @@ class Provider(Admission):
                 "AND g.access=? AND g.expires>? AND g.deadline>? AND a.status='approved'",
                 (name, digest(token), time.time(), time.time()),
             ).fetchone()
-        if row and re.fullmatch("[0-9a-f]{32}", row["uid"]):
-            root = self.root / "users" / row["uid"]
-            if not root.is_symlink() and not root.parent.is_symlink():
-                return Workspace(root, row["uid"])
-        return None
+        return self.workspace_for(row["uid"]) if row else None

@@ -313,23 +313,27 @@ class LedgerDatabase:
             conn.execute("BEGIN IMMEDIATE")
             report = self._check_batch(batch, self.sync_status(conn), confirm_accounts)
             if report["status"] == "complete":
-                conn.execute(
-                    "DELETE FROM daily_position_snapshots WHERE snapshot_date=?",
-                    (batch.snapshot_date,),
-                )
-                conn.execute(
-                    "DELETE FROM daily_account_snapshots WHERE snapshot_date=?",
-                    (batch.snapshot_date,),
-                )
-                conn.execute("DELETE FROM trade_records WHERE trade_date=?", (batch.snapshot_date,))
-                for snap in batch.accounts:
-                    self._upsert_account_snapshot(conn, snap, batch.source)
-                reconcile(conn, batch.snapshot_date)
+                self._replace_snapshot(conn, batch)
                 freshness = position_freshness(report, conn=conn)
             self._record(conn, report)
         if report["status"] != "complete":
             raise SyncRejected(report)
         return {**report, **freshness}
+
+    def _replace_snapshot(self, conn: sqlite3.Connection, batch: SyncBatchResult) -> None:
+        """Replace a verified batch inside the caller's ledger transaction."""
+        conn.execute(
+            "DELETE FROM daily_position_snapshots WHERE snapshot_date=?",
+            (batch.snapshot_date,),
+        )
+        conn.execute(
+            "DELETE FROM daily_account_snapshots WHERE snapshot_date=?",
+            (batch.snapshot_date,),
+        )
+        conn.execute("DELETE FROM trade_records WHERE trade_date=?", (batch.snapshot_date,))
+        for snap in batch.accounts:
+            self._upsert_account_snapshot(conn, snap, batch.source)
+        reconcile(conn, batch.snapshot_date)
 
     def _upsert_account_snapshot(
         self, conn: sqlite3.Connection, snap: AccountSnapshot, source: str
