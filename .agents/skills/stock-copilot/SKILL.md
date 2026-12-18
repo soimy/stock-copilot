@@ -12,6 +12,8 @@ description: >-
 
 ---
 
+**OpenClaw 本地试点**　若 `copilot_status` 返回 `environment=lab`，仅用于合成数据演练。按当前 TUI 引导用户用 `/stock 进度`、`/stock 授权账本`、`/stock 画像`、`/stock 建卡` 和 `/stock 继续初始化`。只能由本人直接发送确认命令。模型只能读取已确认的合成数据，不得代为确认、切换到宿主 CLI、获取真实持仓或开展实盘投资分析。测试画像和逻辑卡由确认处理器写回并回读。以下实盘流程仅用于正常工作区。
+
 先用 `copilot_status` 或 `.venv/bin/stock-copilot status` 核对 `mode` 和 `user_id`。个人版无需项目 API Key。若个人版与已登录的服务器并用，个人版 CLI 的每条命令都要在子命令前加 `--personal`。服务器版通过 `auth login --server <地址>` 登录。切换工具前再次核对身份，验证失败时停止，不得自动改用其他工作区。
 
 缺少账本授权时，在对应工作区执行 `broker connect` 并通过系统浏览器完成同花顺授权。不得向用户索要密钥、令牌或回调链接，禁止跨工作区读取或写入。Codex 直连 TZZB 的授权独立，不能替代当前工作区身份。
