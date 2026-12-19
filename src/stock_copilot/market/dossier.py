@@ -33,6 +33,7 @@ import requests
 
 from ..auth import save_private_json, workspace
 from ..config import private_dir
+from .risk import BENCHMARK, aligned_close, closed_days, daily_history, instrument_risk
 from .session import CN_TZ, session_at
 from .web_search import FinancialWebSearchService
 
@@ -232,14 +233,14 @@ class MarketDossierService:
         self.cache_dir = private_dir(workspace().root) / "market_cache"
         self.cache_dir.mkdir(exist_ok=True)
         self.cache_ttl_seconds = cache_ttl_seconds
-        self._csi300_cache: pd.DataFrame | None = None
+        self._csi300_cache: tuple[str, pd.DataFrame] | None = None
         self.web_search = FinancialWebSearchService()
 
     def _cache_path(self, symbol: str, include_web_search: bool = False) -> Path:
         now = datetime.now(CN_TZ)
         date_tag = f"{now:%Y%m%d}_{session_at(now)}"
         suffix = "_ws" if include_web_search else ""
-        return self.cache_dir / f"{symbol}_{date_tag}{suffix}.json"
+        return self.cache_dir / f"{symbol}_{date_tag}{suffix}_v2.json"
 
     def build_dossier(
         self,
@@ -265,7 +266,7 @@ class MarketDossierService:
             quote_orderbook = self._fetch_tencent_orderbook_and_quote(symbol, asset_type)
         except (ValueError, OverflowError, requests.RequestException):
             quote_orderbook = {"error": "盘口格式异常"}
-        technicals = self._fetch_technicals(code)
+        technicals = self._fetch_technicals(symbol)
         sec_name = quote_orderbook.get("name") or technicals.get("name") or code
         capital_flow = self._fetch_capital_flow_and_late_session(symbol)
         news_catalysts = self._fetch_news_and_announcements(
@@ -307,29 +308,33 @@ class MarketDossierService:
             pass
         return dossier
 
-    def _get_csi300_history(self) -> pd.DataFrame | None:
-        if self._csi300_cache is not None:
-            return self._csi300_cache
+    def _get_csi300_history(self, as_of: str) -> pd.DataFrame | None:
+        cached = self._csi300_cache
+        if as_of and cached is not None and cached[0] == as_of:
+            return cached[1]
         try:
             beg = (datetime.now(tz=CN_TZ) - timedelta(days=160)).strftime("%Y%m%d")
-            df = ef.stock.get_quote_history("沪深300", beg=beg)
+            df = daily_history(BENCHMARK, beg)
             if df is not None and not df.empty:
-                self._csi300_cache = df
+                self._csi300_cache = (as_of, df)
                 return df
         except Exception:
             return None
         return None
 
-    def _fetch_technicals(self, code: str) -> dict[str, Any]:
+    def _fetch_technicals(self, symbol: str) -> dict[str, Any]:
+        code = normalize_code6(symbol)
+        days = closed_days()[-81:]
         beg = (datetime.now(tz=CN_TZ) - timedelta(days=160)).strftime("%Y%m%d")
         try:
-            df = ef.stock.get_quote_history(code, beg=beg)
-        except Exception as exc:
-            return {"error": f"日线拉取失败: {exc}"}
+            df = daily_history(symbol, beg)
+        except Exception:
+            return {"error": "日线拉取失败或数据格式异常"}
 
         if df is None or df.empty:
             return {"error": "未获取到历史日线数据"}
 
+        raw_daily = df
         df = df.copy()
         for col in ("开盘", "收盘", "最高", "最低", "成交量", "成交额", "涨跌幅", "换手率"):
             if col in df.columns:
@@ -414,12 +419,13 @@ class MarketDossierService:
 
         # Alpha vs CSI 300 over 20 trading days
         alpha_20d = None
-        csi = self._get_csi300_history()
-        if csi is not None and len(csi) > 20 and ret_20d is not None:
-            csi_close = pd.to_numeric(csi["收盘"], errors="coerce").dropna()
-            if len(csi_close) > 20:
-                csi_ret_20 = ((float(csi_close.iloc[-1]) - float(csi_close.iloc[-21])) / float(csi_close.iloc[-21])) * 100
-                alpha_20d = round(ret_20d - csi_ret_20, 2)
+        csi = self._get_csi300_history(days[-1] if days else "")
+        dates = df["日期"].astype(str).tail(21).tolist()
+        if (ret_20d is not None and csi is not None and "日期" in csi
+                and dates == csi["日期"].astype(str).tail(21).tolist()):
+            ref = aligned_close(csi, dates)
+            if ref.notna().all() and aligned_close(raw_daily, dates).notna().all():
+                alpha_20d = round(ret_20d - float(ref.iloc[-1] / ref.iloc[0] - 1) * 100, 2)
 
         amt_5d_avg = float(amt.tail(5).mean()) if len(amt) >= 5 else float(amt.mean())
         vol_vs_5d = round(float(amt.iloc[-1]) / amt_5d_avg, 2) if amt_5d_avg > 0 else None
@@ -446,6 +452,7 @@ class MarketDossierService:
             "return_20d_pct": ret_20d,
             "return_60d_pct": ret_60d,
             "alpha_vs_csi300_20d_pct": alpha_20d,
+            "risk": instrument_risk(symbol, raw_daily, csi, days),
             "trend_state": trend_state,
             "moving_averages": {
                 "ma5": round(v_ma5, 4) if v_ma5 else None,

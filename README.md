@@ -75,6 +75,8 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `memo --stdin` | `copilot_execution_memo` | 只在本工作区登记或核销执行备忘 |
 | `pulse ALL` | `copilot_get_intraday_pulse` | 读取持仓标的或指定代码的盘口、分时、资金流和指数 |
 | `dossier ALL` | `copilot_get_stock_dossiers` | 获取持仓的行情和历史讨论，支持指定代码 |
+| `risk` | `copilot_get_portfolio_risk` | 按最近完整快照估算组合波动、相关性和风险贡献 |
+| `review [--symbol 600001.SH] [--limit 50]` | `copilot_get_decision_review` | 查看决策后表现、同向流水和分组统计 |
 | `memory show` | `memory_query` | 检索画像、计划和讨论记录 |
 | `memory set-profile --stdin` | `memory_update_profile` | 更新投资偏好 |
 | `memory set-thesis --stdin` | `memory_upsert_thesis` | 更新个股逻辑卡 |
@@ -82,6 +84,30 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `search` / `fetch-url` | `copilot_web_search` / `copilot_fetch_url` | 可选的第三方搜索与正文抓取，见 [.env.example](.env.example) |
 
 读取历史快照用 `brief --date YYYY-MM-DD` 或 `dossier ALL --date YYYY-MM-DD`。日期只选择本地持仓快照，行情仍按查询时点获取。实时同步不接受日期，`brief --sync` 也不能加 `--date`。
+
+## 风险与决策复盘
+
+```bash
+stock-copilot dossier 600001.SH
+stock-copilot risk
+stock-copilot review
+stock-copilot review --symbol 600001.SH --limit 100
+```
+
+这两个新查询只读本工作区，向东财查询公开日线，不触发券商同步或写入记忆。批量日线单次请求超时设为 4 秒，整批最多等待 30 秒，超时项按缺失处理。按北京时间已收盘的内地交易日对齐，盘中截至上一个交易日。检查行情截止日 `as_of`、持仓日期 `snapshot_date` 和券商同步时间。所有 `_pct` 使用百分数，回撤以正数表示损失幅度。
+
+**个股与组合风险**
+
+- `dossier` 的 `1_price_and_technicals.risk` 基于前复权收盘价，给出 20/60 个交易日的日收益样本标准差、最大回撤、相对沪深300的 Beta 和假设无风险利率为零的区间 Alpha。原有 `alpha_vs_csi300_20d_pct` 仍是简单收益差。20 日波动率分位取此前 60 个滚动窗口中不高于当前值的比例。
+- `risk` 用最近快照中各证券合并市值除以总资产，按这些固定权重估算 60 日风险，现金等剩余敞口按零波动处理。结果包括日波动率、Beta、两两收益相关性和各标的对组合波动率的贡献占比。负贡献表示对冲，零方差时相关性或贡献占比为 null。该估算不能用作历史账户业绩。
+- 同步失败或部分完成时暂停组合估算。日历未知、日线缺口、停牌缺价或暂不支持的市场不会补零，也不会剔除标的重算。缺少沪深300或基准无波动时 Beta 和风险调整后的 Alpha 留空。
+
+**历史决策与成交**
+
+- `review` 默认读取最近 50 轮讨论，`--limit` 允许 1 至 200，`--symbol` 只看该代码。以讨论日期和记录创建日期较晚者之后的首个交易日收盘为起点，用后复权日线计算再过 5、20、60 个交易日的标的收益、最大回撤和相对沪深300的超额。最多涉及 100 个标的。未到期、记录时间无效或缺数据时单独标记。
+- `conditional` 标识带触发条件的判断。统计包含这些判断，未验证条件是否触发。所有评级均按标的原方向展示，减仓后的负超额表示标的跑输。买入或减仓类判断还列出起点起五个交易日内可见的本地同向流水和首个成交日收盘后五日表现。多条判断可能对应同一笔流水。流水不能证明采纳了建议，缺少记录也无法证明未成交。
+- `by_verdict` 按评级和期限汇总完整样本。检验按起点先后保留互不重叠的窗口，去掉零超额，用双侧精确符号检验考察跑赢概率是否偏离 50%，并按本次分组数做 Bonferroni 校正。样本仍可能相关，检验仅供探索，不能证明预测能力。
+- 先检查 `ledger` 中的上次同步状态和快照日期，失败时沿用的历史快照可能已经过期。不指定代码时另列 `account_performance`。从最近收盘日向前取最多 60 个连续收益期，要求账户集合一致、查询及券商同步均在当日收盘后。以当日合计盈亏除以前一日合计总资产串联净值，假设出入金发生在日末。盘中资金变化会带来偏差。缺少连续快照或当日盈亏时停止回溯，样本不足时只给出原因。
 
 ## 盘中快照
 

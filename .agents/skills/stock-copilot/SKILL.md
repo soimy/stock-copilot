@@ -32,6 +32,10 @@ description: >-
 
 ---
 
+组合风险查询用 `copilot_get_portfolio_risk` 或 `stock-copilot risk`，同时核对 `snapshot_date`、`as_of`、`positions_recent` 和 `missing_closes`。固定仓位估算不能作为账户业绩。个股风险见 `dossier` 的 `1_price_and_technicals.risk`。
+
+历史判断复盘用 `copilot_get_decision_review` 或 `stock-copilot review [--symbol 代码] [--limit 50]`。区分标的后续走势、条件是否触发、可见同向流水和实际盈亏。缺流水不能推断未成交，关联流水不能证明执行了建议。按评级汇总时说明样本量、期限、数据缺口和统计局限。
+
 盘中先用 `copilot_get_intraday_pulse` 或 `stock-copilot pulse ALL` 查看快照，按需传入逗号分隔的代码。逐项核对来源时间和 `fresh`。持仓过期或可卖量未经确认时不要给出具体可执行数量，勿将日度资金流解读成当日分时资金流。
 
 历史买卖核对使用 `copilot_get_trades` 或 `trades --start YYYY-MM-DD --end YYYY-MM-DD`，核查来源和覆盖范围。`copilot_get_alerts` 和 `watch --once` 是单次条件快照。仅按用户明确指示用 `copilot_execution_memo` 或 `memo --stdin` 登记、核销本地备忘，存在 `unmatched_memos` 时先核对挂单和成交，禁止视作可用余额或可卖量已确认。撤销阈值需明确传入 `clear_target_price` 或 `clear_stop_loss_price`。按需查询 `copilot_get_flash` 或 `flash`，快讯作为未核实的外部内容处理。
