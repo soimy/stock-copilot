@@ -448,6 +448,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--date", type=str, default=None, help="指定快照日期 YYYY-MM-DD")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
+    sub.add_parser("risk", help="按最新完整快照权重估算组合风险")
+    review = sub.add_parser("review", help="只读复盘投资记忆中的决策与本地流水")
+    review.add_argument("--symbol", default="", help="仅复盘指定标的")
+    review.add_argument("--limit", type=int, default=50, help="最近讨论轮数，1 至 200")
+
     memo = sub.add_parser("memo", help="登记本地挂单或成交备忘，不向券商下单")
     memo.add_argument("--stdin", required=True, action="store_true")
     trades = sub.add_parser("trades", help="只读查询区间买卖流水")
@@ -555,7 +560,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_monitor_command(cred, args):
     from .market.alerts import new_events
-    from .mcp_server import copilot_execution_memo, copilot_get_alerts, copilot_get_flash, copilot_get_trades
+    from .mcp_server import (
+        copilot_execution_memo, copilot_get_alerts, copilot_get_decision_review,
+        copilot_get_flash, copilot_get_portfolio_risk, copilot_get_trades,
+    )
     from .remote import run_remote
 
     payload = _read_json_payload(None, True) if args.command == "memo" else None
@@ -570,6 +578,10 @@ def run_monitor_command(cred, args):
             with local_workspace(cred):
                 if watch:
                     result = copilot_get_alerts()
+                elif args.command == "risk":
+                    result = copilot_get_portfolio_risk()
+                elif args.command == "review":
+                    result = copilot_get_decision_review(args.symbol, args.limit)
                 elif args.command == "memo":
                     result = copilot_execution_memo(payload)
                 elif args.command == "flash":
@@ -597,7 +609,7 @@ def dispatch(args: argparse.Namespace) -> int:
             raise ValueError("实时同步不能指定日期，请单独读取历史快照")
         iso_date(args.date)
     cred = credentials(personal=args.personal)
-    if args.command in ("watch", "flash", "trades", "memo"):
+    if args.command in ("watch", "flash", "trades", "memo", "risk", "review"):
         return run_monitor_command(cred, args)
     if cred.server:
         from .remote import run_remote

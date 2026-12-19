@@ -23,6 +23,8 @@ from .context_builder import CopilotContextService
 from .executions import record_memo
 from .ledger_db import LedgerDatabase
 from .market.alerts import flash, scan
+from .market.risk import portfolio_risk
+from .review import decision_review
 from .sync.tzzb_adapter import trade_history
 from .sync.oauth import BrokerError, token_path
 
@@ -118,7 +120,7 @@ def copilot_get_daily_brief(
     name="copilot_get_stock_dossiers",
     description=(
         "拉取指定标的（传 'ALL' 则自动拉取当前多账户全部在持股票与ETF，也可传逗号分隔如 '600001.SH,510001.SH'）"
-        "的四维深度数据包：1.走势与均线/MACD/RSI/ATR技术指标；2.收盘五档买卖盘口、内外盘、尾盘30分钟异动与主力资金流；"
+        "的四维深度数据包：1.走势、技术指标、波动率、最大回撤及沪深300 Beta；2.收盘五档买卖盘口、内外盘、尾盘30分钟异动与主力资金流；"
         "3.官方公告与财经新闻；4.个股财务估值或ETF规模/折溢价/前十大重仓股，并附带该股持仓成本与历史讨论记忆。"
     ),
 )
@@ -139,6 +141,16 @@ def copilot_get_stock_dossiers(
         force_refresh_market=force_refresh_market,
         include_web_search=include_web_search,
     )
+
+
+@mcp.tool(description="最新完整快照按总资产固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。不代表实际账户收益。")
+def copilot_get_portfolio_risk() -> dict[str, Any]:
+    return portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0))
+
+
+@mcp.tool(description="只读复盘最近1至200轮决策后5/20/60日表现、相对沪深300的超额及本地同向流水。无流水不能推断未成交。")
+def copilot_get_decision_review(symbol: str = "", limit: int = 50) -> dict[str, Any]:
+    return decision_review(_service(), symbol, limit)
 
 
 @mcp.tool(description="批量盘口、指数、分钟线、资金流和板块。ALL 使用当前工作区已保存的持仓，不同步账本。仅 fresh 为真的报价用于盘中触发。")
@@ -175,7 +187,7 @@ _PORTFOLIO_PARAMS = {
     fn.__name__: signature(fn).parameters.keys()
     for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers,
                copilot_get_intraday_pulse, copilot_get_trades, copilot_get_flash, copilot_get_alerts,
-               copilot_execution_memo)
+               copilot_execution_memo, copilot_get_portfolio_risk, copilot_get_decision_review)
 }
 
 
