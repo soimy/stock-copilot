@@ -47,6 +47,60 @@ def callback_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/callback"
 
 
+def register_client(redirect: str) -> str:
+    try:
+        with httpx2.Client(timeout=15, trust_env=False) as client:
+            meta = (
+                client.get(ORIGIN + "/.well-known/oauth-authorization-server")
+                .raise_for_status()
+                .json()
+            )
+            if meta.get("issuer") != ORIGIN + "/" or "S256" not in meta.get(
+                "code_challenge_methods_supported", []
+            ):
+                raise BrokerError("同花顺授权元数据不匹配")
+            # TZZB rejects 'scope' during dynamic registration. Request it at consent only.
+            info = (
+                client.post(
+                    ORIGIN + "/oauth2/register",
+                    json={
+                        "client_name": "Stock-Copilot",
+                        "redirect_uris": [redirect],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                    },
+                )
+                .raise_for_status()
+                .json()
+            )
+            cid = info["client_id"]
+            if not isinstance(cid, str) or not 1 <= len(cid) <= 512:
+                raise ValueError
+            return cid
+    except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise BrokerError("同花顺 OAuth 客户端注册失败，请检查网络并重试") from None
+
+
+def authorization_url(cid: str, redirect: str, state: str, challenge: str) -> str:
+    return (
+        ORIGIN
+        + "/oauth2/authorize?"
+        + urlencode(
+            {
+                "client_id": cid,
+                "response_type": "code",
+                "redirect_uri": redirect,
+                "scope": SCOPE,
+                "resource": MCP_URL,
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+    )
+
+
 def authorize() -> Grant:
     state = secrets.token_urlsafe(32)
     pkce = PKCEParameters.generate()
@@ -82,51 +136,8 @@ def authorize() -> Grant:
 
     with HTTPServer(("127.0.0.1", 0), Callback) as server:
         redirect = callback_url(server.server_port)
-        try:
-            with httpx2.Client(timeout=15, trust_env=False) as client:
-                meta = (
-                    client.get(ORIGIN + "/.well-known/oauth-authorization-server")
-                    .raise_for_status()
-                    .json()
-                )
-                if meta.get("issuer") != ORIGIN + "/" or "S256" not in meta.get(
-                    "code_challenge_methods_supported", []
-                ):
-                    raise BrokerError("同花顺授权元数据不匹配")
-                # TZZB rejects 'scope' during dynamic registration. Request it at consent only.
-                info = (
-                    client.post(
-                        ORIGIN + "/oauth2/register",
-                        json={
-                            "client_name": "Stock-Copilot",
-                            "redirect_uris": [redirect],
-                            "grant_types": ["authorization_code", "refresh_token"],
-                            "response_types": ["code"],
-                            "token_endpoint_auth_method": "none",
-                        },
-                    )
-                    .raise_for_status()
-                    .json()
-                )
-                cid = info["client_id"]
-        except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError):
-            raise BrokerError("同花顺 OAuth 客户端注册失败，请检查网络并重试") from None
-        url = (
-            ORIGIN
-            + "/oauth2/authorize?"
-            + urlencode(
-                {
-                    "client_id": cid,
-                    "response_type": "code",
-                    "redirect_uri": redirect,
-                    "scope": SCOPE,
-                    "resource": MCP_URL,
-                    "state": state,
-                    "code_challenge": pkce.code_challenge,
-                    "code_challenge_method": "S256",
-                }
-            )
-        )
+        cid = register_client(redirect)
+        url = authorization_url(cid, redirect, state, pkce.code_challenge)
         if not webbrowser.open(url):
             print("请在本机浏览器中打开以下一次性授权链接，切勿转发。", url, file=sys.stderr)
         server.timeout = 1

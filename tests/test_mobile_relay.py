@@ -1,0 +1,132 @@
+"""Only synthetic mobile sessions. Never follow a redirect to the broker."""
+import re
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from starlette.testclient import TestClient
+
+from stock_copilot.openclaw import relay
+from stock_copilot.openclaw.admission import digest
+from stock_copilot.sync import oauth
+
+SITE = "https://consent.example.org"
+KEY, OTHER = "a" * 43, "b" * 43
+AUTH = {"Authorization": "Bearer " + KEY}
+ORIGIN = {"Origin": SITE}
+
+
+@pytest.fixture
+def client():
+    config = relay.RelayConfig(origin=SITE, client_id="test",
+                               installations=[digest(KEY), digest(OTHER)])
+    with TestClient(relay.create_relay(config), base_url=SITE, follow_redirects=False) as c:
+        yield c
+
+
+def start(c):
+    claim = secrets.token_urlsafe(32)
+    payload = dict(state=secrets.token_urlsafe(32), challenge=secrets.token_urlsafe(32),
+                   claim_sha256=digest(claim), client_id="test")
+    response = c.post("/start", headers=AUTH, json=payload)
+    assert response.status_code == 200
+    assert list(response.json()) == ["ticket"]
+    ticket = response.json()["ticket"]
+    return payload, dict(ticket=ticket, claim=claim), "/open?ticket=" + ticket
+
+
+def failed(response):
+    assert response.status_code == 303 and response.headers["location"] == "/failed"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_preview_browser_binding_and_single_claim(client):
+    c = client
+    data, receipt, url = start(c)
+    assert c.post("/start", headers=AUTH, json=data).status_code == 409
+    assert c.head(url, headers=ORIGIN).status_code == 405
+    for _ in range(2):
+        page = c.get(url)
+        assert "前往同花顺" in page.text and "set-cookie" not in page.headers
+        assert page.headers["cache-control"] == "no-store"
+        assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+    assert c.post(url).status_code == 403
+    assert c.post(url, headers={"Origin": SITE + ".invalid"}).status_code == 403
+    jump = c.post(url, headers=ORIGIN)
+    assert jump.status_code == 303
+    assert all(v in jump.headers["set-cookie"].lower() for v in ("secure", "httponly", "samesite=lax"))
+    assert "前往同花顺" not in c.post(url, headers=ORIGIN).text
+    target = urlsplit(jump.headers["location"])
+    assert target.scheme + "://" + target.netloc + target.path == oauth.ORIGIN + "/oauth2/authorize"
+    assert parse_qs(target.query) == dict(
+        client_id=["test"], response_type=["code"], redirect_uri=[SITE + relay.CALLBACK],
+        scope=["tools.read"], resource=[oauth.MCP_URL], state=[data["state"]],
+        code_challenge=[data["challenge"]], code_challenge_method=["S256"])
+    callback = relay.CALLBACK + "?code=private-code&state=" + data["state"]
+    assert c.head(callback).status_code == 405
+    failed(c.get(callback + "&code=extra"))
+    failed(c.get(callback + "wrong"))
+    failed(c.get(callback + "&iss=https://other.example.org"))
+    cookie = c.cookies.get(relay.COOKIE)
+    c.cookies.clear()
+    failed(c.get(callback))
+    assert c.post("/collect", headers=AUTH, json={**receipt, "phrase":"12345678"}).status_code == 409
+    c.cookies.set(relay.COOKIE, cookie)
+    res = c.get(callback + "&iss=" + oauth.ORIGIN + "/")
+    assert res.status_code == 303 and res.headers["location"] == "/done"
+    assert res.headers["referrer-policy"] == "no-referrer"
+    failed(c.get(callback))
+    assert "核对授权" not in c.get("/failed").text
+    page = c.get("/done").text
+    assert "private-code" not in page and data["state"] not in page
+    receipt["phrase"] = re.search(r"核对授权 (\d{8})", page)[1]
+    c.cookies.clear()
+    assert "核对授权" not in c.get("/done").text
+    other = {"Authorization":"Bearer " + OTHER}
+    assert c.post("/collect", headers=other, json=receipt).status_code == 404
+    assert c.post("/collect", headers=AUTH, json={**receipt, "claim":KEY}).status_code == 404
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda _: c.post("/collect", headers=AUTH, json=receipt), range(2)))
+    assert sorted(r.status_code for r in replies) == [200, 404]
+    assert next(r for r in replies if r.status_code == 200).json() == {
+        "state": data["state"], "code": "private-code"}
+
+
+def test_cancel_denial_expiry_and_guess_limit(client, monkeypatch):
+    c = client
+    for case in ("cancel", "denied", "expired", "guesses"):
+        data, receipt, url = start(c)
+        c.post(url, headers=ORIGIN)
+        params = {"state":data["state"], "code":"test-code"}
+        if case == "cancel":
+            assert c.post("/cancel", headers=AUTH, json=receipt).status_code == 200
+        elif case == "denied":
+            failed(c.get(relay.CALLBACK, params={**params, "error":"denied"}))
+        elif case == "expired":
+            now = relay.time.monotonic()
+            monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: now + 301))
+        else:
+            c.get(relay.CALLBACK, params=params)
+            phrase = re.search(r"核对授权 (\d{8})", c.get("/done").text)[1]
+            for _ in range(5):
+                assert c.post("/collect", headers=AUTH, json={**receipt, "phrase":
+                    "00000000" if phrase != "00000000" else "00000001"}).status_code == 403
+        failed(c.get(relay.CALLBACK, params=params))
+        assert c.post("/cancel", headers=AUTH, json=receipt).status_code == 404
+
+
+def test_relay_exposes_only_pinned_routes(client):
+    for bad in ("http://localhost", SITE+"/", SITE+":443", SITE+"@evil.org", "https://127.0.0.1"):
+        with pytest.raises(ValueError):
+            relay.Registration(origin=bad, client_id="test")
+    assert client.get("/mcp").status_code == client.post("/weixin").status_code == 404
+    assert client.post("/start").status_code == 401
+    assert client.post("/start", headers={**AUTH, **ORIGIN}).status_code == 401
+    assert client.post("/start", headers={**AUTH, "Host":"elsewhere"}).status_code == 400
+    assert client.post("/start", headers=AUTH, content=b"x"*4100).status_code == 413
+    payload, _, _ = start(client)
+    assert client.post("/start", headers=AUTH, json={**payload, "redirect_uri":SITE}).status_code == 400
+    assert client.post("/start", headers=AUTH, json={**payload, "client_id":"wrong"}).status_code == 409
