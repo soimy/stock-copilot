@@ -167,11 +167,14 @@ def login(client, name="alice"):
     page = client.get("/authorize", params=params)
     assert page.url.path == "/consent"
     assert page.headers["cache-control"] == "no-store"
+    assert page.headers["referrer-policy"] == "strict-origin"
     phrase = re.search(r"确认连接 ([a-f0-9]+)", page.text)[1]
     assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
     other = "alice" if name == "bob" else "bob"
     assert "同意连接" not in bot(client, other, "确认连接 " + phrase)
     assert "同意连接" in bot(client, name, "确认连接 " + phrase)
+    assert client.post(page.url).status_code == 403
+    assert client.post(page.url, headers={"Origin": "null"}).status_code == 403
     assert client.post(page.url, headers={"Origin": "https://other.example.org"}).status_code == 403
     saved = client.cookies.get("stock_consent")
     client.cookies.clear()
@@ -180,6 +183,7 @@ def login(client, name="alice"):
     response = client.post(page.url, headers={"Origin": ORIGIN}, follow_redirects=False)
     client.cookies.clear()
     assert response.status_code == 303
+    assert response.headers["referrer-policy"] == "no-referrer"
     ret = response.headers["location"]
     assert ret.startswith(redirect + "?")
     values = parse_qs(urlsplit(ret).query)

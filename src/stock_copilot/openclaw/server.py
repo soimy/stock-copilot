@@ -127,7 +127,10 @@ def create_lab_app(settings: Settings, port: int = 31940):
 
     async def privacy(request, call_next):
         response = await call_next(request)
-        response.headers.update({"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        # A browser form POST needs Origin, but its Referer must not include the consent flow.
+        form = request.method == "GET" and request.scope["path"] == "/consent" and response.status_code == 200
+        response.headers.update({"Cache-Control": "no-store",
+                                 "Referrer-Policy": "strict-origin" if form else "no-referrer",
                                  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"})
         return response
 
