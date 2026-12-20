@@ -57,6 +57,11 @@ def create_lab_app(settings: Settings, port: int = 31940):
         return {**status, "environment": "lab", "brief": data}
 
     app = server.streamable_http_app(stateless_http=True, json_response=True)
+    if settings.weixin:
+        from .weixin import WeixinInvites
+
+        bridge = WeixinInvites(service, settings.weixin)
+        app.routes.append(Route("/weixin", bridge.endpoint, methods=["POST"]))
     app.routes.extend([
         Route("/bot", service.endpoint, methods=["POST"]),
         Route("/consent", service.consent, methods=["GET", "POST"]),

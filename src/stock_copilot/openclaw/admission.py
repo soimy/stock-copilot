@@ -37,8 +37,15 @@ class Peer(BaseModel, extra="forbid", frozen=True):
         return f"http://127.0.0.1:{self.gateway_port}/oauth/mcp/callback"
 
 
+class WeixinSettings(BaseModel, extra="forbid", frozen=True):
+    bridge_sha256: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+    admin_account_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    admin_sender_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class Settings(BaseModel, extra="forbid"):
     peers: list[Peer] = Field(min_length=2, max_length=32)
+    weixin: WeixinSettings | None = None
 
     @model_validator(mode="after")
     def unique(self):
@@ -47,6 +54,8 @@ class Settings(BaseModel, extra="forbid"):
                 or {p.role for p in self.peers} != {"admin", "user"}):
             raise ValueError("需要独立的用户与管理员身份")
         hashes = [p.bot_sha256 for p in self.peers]
+        if self.weixin:
+            hashes.append(self.weixin.bridge_sha256)
         ports = []
         for peer in self.peers:
             if bool(peer.transport_sha256) != bool(peer.gateway_port):
@@ -127,20 +136,14 @@ class Admission:
     def handle(self, db, actor, verb, ref, now):
         if actor.role == "admin":
             if verb == "待处理" and not ref:
-                rows = db.execute("SELECT ref,actor FROM applications WHERE status='pending'")
+                rows = db.execute("SELECT ref,actor FROM applications WHERE status='pending' AND consent='lab-v1'")
                 items = [f"{r['ref']} · {r['actor']}" for r in rows]
                 return "list", None, ("\n".join(items) + "\n核验后回复 /stock 通过 申请号"
                                       "，也可退回或拒绝。" if items else "暂无待处理申请。")
             states = {"通过": "approved", "退回": "returned", "拒绝": "rejected", "停用": "disabled"}
             if verb not in states:
                 return "ignored", None, "请使用 /stock 待处理。"
-            previous = "approved" if verb == "停用" else "pending"
-            uid = secrets.token_hex(16) if verb == "通过" else None
-            if db.execute(
-                "UPDATE applications SET status=?,reviewer=?,uid=coalesce(?,uid) "
-                "WHERE ref=? AND status=? AND actor<>?",
-                (states[verb], actor.name, uid, ref, previous, actor.name),
-            ).rowcount:
+            if self.decide(db, actor.name, ref, states[verb], "lab-v1"):
                 return states[verb], ref, f"申请 {ref} 已{verb}。"
             return "denied", None, "申请已处理、已失效或无权操作。"
 
@@ -169,6 +172,16 @@ class Admission:
         return "info", ticket, (reason + "本地测试仅使用合成数据。通过后可单独授权只读账本和"
                                 "投资记忆，分析会使用模型。请勿发送真实数据、密码或验证码。"
                                 "同意请回复 /stock 确认申请")
+
+    @staticmethod
+    def decide(db, reviewer, ref, status, consent):
+        previous = "approved" if status == "disabled" else "pending"
+        uid = secrets.token_hex(16) if status == "approved" else None
+        return db.execute(
+            "UPDATE applications SET status=?,reviewer=?,uid=coalesce(?,uid) "
+            "WHERE ref=? AND status=? AND actor<>? AND consent=?",
+            (status, reviewer, uid, ref, previous, reviewer, consent),
+        ).rowcount
 
     def approved(self, db, row, verb, ref, now):
         return "progress", row["ref"], "申请已通过。尚未连接助理。"
