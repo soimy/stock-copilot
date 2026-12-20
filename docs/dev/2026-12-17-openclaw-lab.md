@@ -83,3 +83,27 @@ Gateway 的 `gateway.publicOrigin` 使用该 Gateway 的 `http://127.0.0.1:端�
 | 只有 A 核验账本，B 尝试使用 A 的确认码 | B 无法代确认。A 的简报包含两个模拟账户、一个合并标的，B 的 `brief` 为空。 |
 | A 暂停、恢复、跳过风险偏好、修改画像并确认，再为跨账户持仓建卡 | 确认前读不到草稿，旧版本失效。确认后 A 读回修订后的画像、一张包含两个账户用途的卡片和两条无交易决策的日志。B 无保存记录。 |
 | A 确认解绑后双方再次查询 | A 的工具刷新返回 `invalid_grant`，访谈要求重新连接。B 仍可查询连接状态。 |
+
+## 2026-12-20　微信私聊与个人 OAuth 分项验证
+
+本轮使用 OpenClaw 2026.12.16 和腾讯 `@tencent-weixin/openclaw-weixin` 2.4.10。**本人微信私聊路由通过，手机 OAuth 和多人接入仍待验证。** [G1–G3](2026-12-17-openclaw-acceptance.md) 继续保留。
+
+### 实机私聊
+
+将现有 `openclaw-weixin` 账号的路由指向独立的 `stock-copilot` Agent，保留原来的账号匹配条件、本人准入限制和 `session.dmScope=per-account-channel-peer`。`main` 继续担任系统默认 Agent，不绑定该微信账号。重启网关后，由本人在原微信私聊发送一条带测试标记的消息。新消息与回复均在 `stock-copilot` 的独立私聊会话中，原 `main` 会话未更新。本人确认收到回复。日常网关未加载试点插件、MCP 服务或账本凭证。
+
+### 复验渠道插件
+
+另起临时 Gateway，独立使用 `stock-copilot` 的测试工作区。将合成账号的 `baseUrl` 指向回环模拟服务，模拟 `getupdates`、`getconfig`、`sendmessage` 和模型响应。用两个合成发件人 A、B 及未获准的第三人检查下列行为。不要复用日常登录、调试日志、真实聊天或券商数据。
+
+| 观察点 | 结果 |
+| --- | --- |
+| 入站身份 | 原版 `weixinMessageToMsgContext` 将 `from_user_id` 写入 `From` 和 `To`。已授权的插件命令能拿到 `senderId`，普通消息的 `SenderId` 为空。在仅开放试点 MCP 工具的配置下，模型运行前报告无可用工具。未获准的第三人发送的测试命令未到达注册的探针处理器。 |
+| 原生动作 | 仅在隔离副本给入站上下文补上同一来源的 `SenderId` 后，OpenClaw 提供 `stock-copilot__connect`。工具结果 `details.mcpConnect` 与发送层 `presentation` 按钮的 URL 摘要一致。微信插件只发送正文，模拟 `sendmessage` 未收到该 URL。 |
+| 多人准入 | 启动时 OpenClaw 将测试 `allowFrom` 文件迁入 SQLite。该版插件仍读旧文件，缺失时回退到登录账号的 `userId`。B 在隔离实验补入旧格式测试名单后能进入，重启后又在入口被拒绝。不能据此承诺多人准入可持久化。 |
+
+### 隔离原型的结果与边界
+
+仅在临时副本固定 A 的机器人账号、发件人和独立私聊，使用单人传输凭证。管理员经独立测试接口审批。A 发起连接后，原型从原生工具结果取出动作，校验本地授权地址、回调、资源、范围和 PKCE，限定原私聊短时领取一次。模型未收到登录 URL。B 无法代申请、取链接、确认连接或解绑。A 通过桌面 Chromium 的真实表单完成回调，返回 200。A 的 `copilot_status` 返回已连接，B 的模型仅见个人连接入口。重启后 A 仍可查询进度，解绑后服务端授权数归零。
+
+临时适配未部署到日常插件。仓库的 `/stock` 仍只允许隔离 TUI。试验中 `after_tool_call` 未提供完整的请求人字段，固定单人会话不能证明共享网关能把授权独立绑定到原始发件人。上线前需要可信的请求人及原生动作关联、可持久化的渠道准入、仅向原私聊投递登录动作，以及手机可访问的 [HTTPS 回调](https://docs.openclaw.ai/cli/mcp/transports)。手机不得使用本机回环链接。未验证真实同花顺。

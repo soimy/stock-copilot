@@ -18,8 +18,15 @@ test("only the isolated TUI main session may submit commands", async (t) => {
     else process.env.STOCK_COPILOT_LAB_BOT = previous;
   });
   const send = t.mock.method(globalThis, "fetch", async () => Response.json({ text: "ok" }));
+  // A routed, authorized Weixin DM does not grant access to the TUI's Bot credential.
+  const weixin = {
+    channel: "openclaw-weixin", channelId: "openclaw-weixin", agentId: "stock-copilot",
+    accountId: "lab-im-bot", senderId: "alice@im.wechat", from: "alice@im.wechat", to: "alice@im.wechat",
+    sessionKey: "agent:stock-copilot:openclaw-weixin:lab-im-bot:direct:alice@im.wechat",
+    args: "确认申请",
+  };
   for (const bad of [{isAuthorizedSender:false}, {channel:"wechat"}, {senderId:"other"},
-    {sessionKey:"agent:main:group"}, {config:{}}, {messageThreadId:1}]) {
+    {sessionKey:"agent:main:group"}, {config:{}}, {messageThreadId:1}, weixin]) {
     assert.match((await cmd.handler({...ctx, ...bad})).text, /仅限/);
   }
   assert.equal(send.mock.callCount(), 0);
