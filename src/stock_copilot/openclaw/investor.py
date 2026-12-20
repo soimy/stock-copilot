@@ -51,7 +51,6 @@ class Investor(Provider):
     directory = "openclaw-investor"
     notice = ("将原微信私聊连接到独立投资工作区，允许助理只读访问该用户的投资账本和投资记忆。"
               "初始化只向微信返回脱敏核验信息。同花顺另行授权。不会下单。")
-    command_prefix = ""
 
     def __init__(self, settings, origin):
         super().__init__(settings, origin)
@@ -63,11 +62,30 @@ class Investor(Provider):
                 WHERE NOT EXISTS (SELECT 1 FROM applications WHERE actor=?)""",
                        (secrets.token_hex(6), self.actor, int(time.time()), secrets.token_hex(16), self.actor))
 
-    async def direct(self, request):
+    def trusted(self, request):
         auth = request.headers.getlist("authorization")
-        if ("origin" in request.headers or len(auth) != 1 or not auth[0].startswith("Bearer ")
-                or len(auth[0][7:]) < 32 or not secrets.compare_digest(
-                    digest(auth[0][7:]), self.settings.bridge_sha256)):
+        return ("origin" not in request.headers and len(auth) == 1 and auth[0].startswith("Bearer ")
+                and len(auth[0][7:]) >= 32 and secrets.compare_digest(
+                    digest(auth[0][7:]), self.settings.bridge_sha256))
+
+    async def consent(self, request):
+        # Only the original, in-flight DM handler receives the native authorization redirect.
+        if request.method != "POST" or not self.trusted(request):
+            return JSONResponse({}, 401)
+        flow = digest(request.query_params.get("flow", ""))
+        attempt = digest(request.headers.get("x-stock-attempt", ""))
+        phrase = secrets.token_hex(4)
+        with self.db() as db:
+            changed = db.execute(
+                "UPDATE consent SET phrase=? WHERE actor=? AND flow=? AND browser=? AND phrase IS NULL "
+                "AND client IS NOT NULL AND code IS NULL AND expires>unixepoch()",
+                (phrase, self.actor, flow, attempt)).rowcount
+        if not changed:
+            return JSONResponse({}, 403)
+        return JSONResponse({"text": f"{self.notice}\n5 分钟内发「确认连接 {phrase}」，或发「取消连接」。"})
+
+    async def direct(self, request):
+        if not self.trusted(request):
             return JSONResponse({}, 401)
         try:
             message = Message.model_validate_json(await request.body())
@@ -91,10 +109,22 @@ class Investor(Provider):
             verb, _, ref = message.text.strip().partition(" ")
             if verb == "投资接入" and not ref:
                 self.approved(db, row, "连接", "", now)
-                return {"connect": True}
+                attempt = secrets.token_urlsafe(32)
+                db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), self.actor))
+                return {"connect": attempt}
             if verb in {"初始化进度", "继续初始化"} and not ref:
                 return {"status": True}
-            if verb in {"确认连接", "取消连接", "解绑", "确认解绑"}:
+            if verb in {"授权账本", "核对授权", "确认账本", "账户不符"}:
+                return {"text": "手机账本授权尚未开放。请勿发送同花顺密码、验证码或回调链接。"}
+            if verb == "确认连接":
+                grant = db.execute("SELECT * FROM consent WHERE actor=? AND phrase=? AND expires>? "
+                                   "AND client IS NOT NULL AND code IS NULL AND confirmed=0",
+                                   (self.actor, ref.strip(), now)).fetchone()
+                if not grant:
+                    return {"text": "确认无效或已过期，请重新发「投资接入」。"}
+                db.execute("UPDATE consent SET confirmed=1 WHERE actor=?", (self.actor,))
+                return {"callback": self.callback_url(db, grant)}
+            if verb in {"取消连接", "解绑", "确认解绑"}:
                 text = self.approved(db, row, verb, ref.strip(), now)[2]
                 return {"text": text.replace("/stock ", "")}
             return {"text": "请发「投资接入」连接你的独立投资工作区。"}

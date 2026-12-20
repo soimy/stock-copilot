@@ -87,3 +87,50 @@ test("investment login is independent of the administrator and bound to a verifi
   assert.equal(JSON.parse(opts.body).sender,sender);
   assert.equal(opts.redirect,"error");
 });
+
+test("DM consent keeps the authorization request and callback on the two pinned listeners", async t => {
+  const {investorReply} = await import("./weixin-admin/investor.mjs");
+  const dir = mkdtempSync(join(tmpdir(),"stock-dm-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const mod = join(dir,"mock.mjs");
+  const origin = "http://127.0.0.1:31940", gateway = "http://127.0.0.1:31941";
+  const redirect = gateway + "/oauth/mcp/callback";
+  const params = new URLSearchParams({redirect_uri:redirect,resource:origin+"/mcp",code_challenge_method:"S256"});
+  writeFileSync(mod, `
+    export const requesterMcpOAuthIdentity = () => ({principal:"requester"});
+    export const startMcpOAuthAuthorization = () => ({status:"redirect",authorizationUrl:"${origin}/authorize?${params}"});
+    export const resolveMcpOAuthAccessToken = () => "test-token";
+  `);
+  const pin={port:31940,gatewayPort:31941,secret:"b".repeat(40),identityModule:mod,oauthModule:mod};
+  const cfg={gateway:{publicOrigin:gateway},mcp:{servers:{"stock-investor":{
+    url:origin+"/mcp",auth:"oauth",oauth:{identity:"per-requester"},headers:{"X-Stock-Transport":"p".repeat(40)}}}}};
+  const ctx={AccountId:"bot",From:"user",MessageSidFull:"evt",Timestamp:Date.now(),Body:"投资接入"};
+  let callback = "https://wrong.invalid";
+  const fetch = t.mock.method(globalThis,"fetch",async (url,opts)=>{
+    const u=new URL(url);
+    if (u.origin === gateway) {
+      assert.equal(opts.redirect,"error");
+      assert.equal(opts.headers,undefined);
+      return new Response("ok");
+    }
+    assert.equal(u.origin,origin);
+    if (u.pathname==="/weixin") return Response.json(ctx.Body==="投资接入"?{connect:"attempt"}:{callback});
+    if (u.pathname==="/authorize") {
+      assert.equal(opts.redirect,"manual");
+      return Response.redirect(origin+"/consent?flow="+"x".repeat(43),302);
+    }
+    if (u.pathname==="/consent") {
+      assert.equal(opts.headers["X-Stock-Attempt"],"attempt");
+      return Response.json({text:"核对请求"});
+    }
+    assert.equal(u.pathname,"/mcp");
+    assert.equal(opts.headers.Authorization,"Bearer test-token");
+    return Response.json({result:{structuredContent:{connected:true,mode:"server",environment:"weixin",text:"已连接"}}});
+  });
+  assert.equal(await investorReply(ctx,pin,cfg),"核对请求");
+  ctx.Body="确认连接 12345678";
+  await assert.rejects(investorReply(ctx,pin,cfg),/Invalid callback/);
+  assert.equal(fetch.mock.callCount(),4);
+  callback=redirect+"?code=test&state=mock&iss="+encodeURIComponent(origin);
+  assert.equal(await investorReply(ctx,pin,cfg),"已连接");
+});

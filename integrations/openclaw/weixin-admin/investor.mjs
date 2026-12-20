@@ -1,8 +1,7 @@
-// The Tencent channel does not render MCP login buttons. Keep login on the owner's Mac.
-import {execFileSync} from "node:child_process";
+// The issuer accepts consent from the original verified DM. No OAuth URL enters chat.
 import {pathToFileURL} from "node:url";
 
-export const investorCommand = /^(投资接入|初始化进度|继续初始化|取消连接|解绑|确认解绑|确认连接|授权账本|确认账本|账户不符)/u;
+export const investorCommand = /^(投资接入|初始化进度|继续初始化|取消连接|解绑|确认解绑|确认连接|授权账本|核对授权|确认账本|账户不符)/u;
 
 async function post(url, headers, data) {
   const response = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json", ...headers},
@@ -24,7 +23,8 @@ export async function investorReply(ctx, pin, cfg) {
   const headers = {"X-Stock-Transport":proof};
   const command = {kind:"direct", account:ctx.AccountId, sender:ctx.From, event:ctx.MessageSidFull,
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
-  const result = await post(origin + "/weixin", {Authorization:"Bearer " + pin.secret}, command);
+  const bridge = {Authorization:"Bearer " + pin.secret};
+  const result = await post(origin + "/weixin", bridge, command);
   if (result.text) return result.text;
   // Pinned OpenClaw distribution exports. Never fall back to the shared operator identity.
   const {requesterMcpOAuthIdentity} = await import(pathToFileURL(pin.identityModule).href);
@@ -40,9 +40,21 @@ export async function investorReply(ctx, pin, cfg) {
       if (url.origin !== origin || url.pathname !== "/authorize" || url.username || url.password ||
           url.searchParams.get("redirect_uri") !== redirectUrl || url.searchParams.get("resource") !== server.url ||
           url.searchParams.get("code_challenge_method") !== "S256") throw Error("Unexpected authorization URL");
-      execFileSync("/usr/bin/open", [url.href], {stdio:"ignore", timeout:5000});
-      return "请在这台 Mac 的浏览器核对授权页，按页面提示在此私聊确认连接，再回到浏览器同意。完成后发「继续初始化」。";
+      const response = await fetch(url, {redirect:"manual", signal:AbortSignal.timeout(8000)});
+      const next = new URL(response.headers.get("location"));
+      if (![302,303,307].includes(response.status) || next.origin !== origin || next.username ||
+          next.password || next.hash || next.pathname !== "/consent" ||
+          !/^\?flow=[A-Za-z0-9_-]{43}$/.test(next.search)) throw Error("Invalid consent");
+      return (await post(next.href, {...bridge,"X-Stock-Attempt":result.connect}, {})).text;
     }
+  }
+  if (result.callback) {
+    const url = new URL(result.callback);
+    if (url.origin + url.pathname !== redirectUrl || url.username || url.password || url.hash ||
+        url.searchParams.get("iss") !== origin || !url.searchParams.get("state") ||
+        !url.searchParams.get("code")) throw Error("Invalid callback");
+    const callback = await fetch(url, {redirect:"error", signal:AbortSignal.timeout(20000)});
+    if (callback.status !== 200) throw Error("Connection failed");
   }
   const token = await oauth.resolveMcpOAuthAccessToken({identity, config:server.oauth,
     fetchFn:(url, init) => {

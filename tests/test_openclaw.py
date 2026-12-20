@@ -159,36 +159,52 @@ def login(client, name="alice", send=bot):
     assert "error=access_denied" in client.get(
         "/authorize", params=params, follow_redirects=False
     ).headers["location"]
-    send(client, name, "连接")
+    started = send(client, name, "连接")
     for invalid in ({"resource": "https://other.example.org/"}, {"code_challenge": "invalid"},
                     {"scope": "admin"}, {"redirect_uri": "https://other.example.org"}):
         bad = client.get("/authorize", params={**params, **invalid}, follow_redirects=False)
         assert bad.status_code == 400 or "error=" in bad.headers["location"]
-    page = client.get("/authorize", params=params)
-    assert page.url.path == "/consent"
-    assert page.headers["cache-control"] == "no-store"
-    assert page.headers["referrer-policy"] == "strict-origin"
-    phrase = re.search(r"确认连接 ([a-f0-9]+)", page.text)[1]
-    assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
     other = "alice" if name == "bob" else "bob"
-    assert "同意连接" not in send(client, other, "确认连接 " + phrase)
-    assert "同意连接" in send(client, name, "确认连接 " + phrase)
-    assert client.post(page.url).status_code == 403
-    assert client.post(page.url, headers={"Origin": "null"}).status_code == 403
-    assert client.post(page.url, headers={"Origin": "https://other.example.org"}).status_code == 403
-    saved = client.cookies.get("stock_consent")
-    client.cookies.clear()
-    assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
-    client.cookies.set("stock_consent", saved)
-    response = client.post(page.url, headers={"Origin": ORIGIN}, follow_redirects=False)
-    client.cookies.clear()
-    assert response.status_code == 303
-    assert response.headers["referrer-policy"] == "no-referrer"
-    ret = response.headers["location"]
+    if send is not bot:
+        location = client.get("/authorize", params=params, follow_redirects=False).headers["location"]
+        assert client.get(location).status_code == 401
+        auth = {"Authorization": "Bearer " + key("wx"), "X-Stock-Attempt": started["connect"]}
+        assert client.post(location, headers={**auth,"Origin":ORIGIN}).status_code == 401
+        assert client.post(location, headers={**auth,"X-Stock-Attempt":"other"}).status_code == 403
+        text = client.post(location, headers=auth).json()["text"]
+        assert "http" not in text
+        assert client.post(location, headers=auth).status_code == 403
+        phrase = re.search(r"确认连接 ([a-f0-9]+)", text)[1]
+        assert not send(client, other, "确认连接 " + phrase)
+        assert "无效" in send(client, name, "确认连接 错误")
+        ret = send(client, name, "确认连接 " + phrase)["callback"]
+        assert "无效" in send(client, name, "确认连接 " + phrase)
+    else:
+        page = client.get("/authorize", params=params)
+        assert page.url.path == "/consent"
+        assert page.headers["cache-control"] == "no-store"
+        assert page.headers["referrer-policy"] == "strict-origin"
+        phrase = re.search(r"确认连接 ([a-f0-9]+)", page.text)[1]
+        assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
+        assert "同意连接" not in send(client, other, "确认连接 " + phrase)
+        assert "同意连接" in send(client, name, "确认连接 " + phrase)
+        assert client.post(page.url).status_code == 403
+        assert client.post(page.url, headers={"Origin": "null"}).status_code == 403
+        assert client.post(page.url, headers={"Origin": "https://other.example.org"}).status_code == 403
+        saved = client.cookies.get("stock_consent")
+        client.cookies.clear()
+        assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
+        client.cookies.set("stock_consent", saved)
+        response = client.post(page.url, headers={"Origin": ORIGIN}, follow_redirects=False)
+        client.cookies.clear()
+        assert response.status_code == 303
+        assert response.headers["referrer-policy"] == "no-referrer"
+        ret = response.headers["location"]
     assert ret.startswith(redirect + "?")
     values = parse_qs(urlsplit(ret).query)
     assert values["state"] == ["test"] and values["iss"] == [ORIGIN]
-    assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 400
+    if send is bot:
+        assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 400
     payload = dict(grant_type="authorization_code", code=values["code"][0], client_id=cid,
                    code_verifier=pkce.code_verifier, redirect_uri=redirect, resource=RESOURCE)
     for bad in ({"code_verifier": "x"*60}, {"resource": "https://other.example.org"}):
@@ -553,6 +569,7 @@ def test_real_investor_uses_separate_pinned_oauth_only(tmp_path):
         assert not investor_dm(c, "alice", "投资接入", account="wrong")
         assert "过期" in investor_dm(c, "alice", "投资接入", timestamp=1)
         assert "connect" not in investor_dm(c, "alice", "管理员接入")
+        assert "尚未开放" in investor_dm(c, "alice", "授权账本")
         assert investor_dm(c, "alice", "初始化进度", event="1") == {"status": True}
         assert "已处理" in investor_dm(c, "alice", "投资接入", event="1")
         _, a = login(c, send=investor_dm)

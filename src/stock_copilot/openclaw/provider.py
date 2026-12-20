@@ -191,14 +191,16 @@ class Provider(Admission):
             if (request.method != "POST" or request.headers.get("origin") != self.origin
                     or row["browser"] != digest(browser) or not row["confirmed"]):
                 return PlainTextResponse("请先在原会话确认，再返回原页面。", 403)
-            params = AuthorizationParams.model_validate_json(row["params"])
-            code = secrets.token_urlsafe(32)
-            db.execute("UPDATE consent SET code=?,expires=? WHERE flow=?", (digest(code), time.time()+60, flow))
-            response = RedirectResponse(str(params.redirect_uri) + "?" + urlencode(
-                {"code": code, "state": params.state, "iss": self.origin}
-            ), status_code=303)
+            response = RedirectResponse(self.callback_url(db, row), status_code=303)
             response.delete_cookie(cookie, path="/consent")
             return response
+
+    def callback_url(self, db, row):
+        params = AuthorizationParams.model_validate_json(row["params"])
+        code = secrets.token_urlsafe(32)
+        db.execute("UPDATE consent SET code=?,expires=? WHERE flow=?", (digest(code), time.time()+60, row["flow"]))
+        return str(params.redirect_uri) + "?" + urlencode(
+            {"code": code, "state": params.state, "iss": self.origin})
 
     async def load_authorization_code(self, client, authorization_code):
         with self.db() as db:
