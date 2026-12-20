@@ -98,9 +98,11 @@ CREATE TABLE IF NOT EXISTS events(
 
 
 class Admission:
+    directory = "openclaw-lab"
+
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.root = private_dir(data_root() / "openclaw-lab")
+        self.root = private_dir(data_root() / self.directory)
         self.path = self.root / "auth.sqlite3"
         with self.db() as db:
             db.executescript(_SCHEMA)

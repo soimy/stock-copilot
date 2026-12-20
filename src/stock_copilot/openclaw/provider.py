@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS used_refresh(
 
 
 class Provider(Admission):
+    notice = "允许当前测试网关读取合成账本和投资记忆。不会下单。"
+    command_prefix = "/stock "
+
     def __init__(self, settings, origin):
         super().__init__(settings)
         self.origin = origin
@@ -177,9 +180,9 @@ class Provider(Admission):
                     '<!doctype html><html lang="zh"><meta charset="utf-8">'
                     '<meta name="viewport" content="width=device-width, initial-scale=1">'
                     '<title>连接股票助理</title><h1>连接股票助理</h1>'
-                    '<p>允许当前测试网关读取合成账本和投资记忆。不会下单。</p>'
+                    f'<p>{self.notice}</p>'
                     '<p>仅在本人发起的原会话中发送以下命令。请勿转发。</p>'
-                    f'<pre>/stock 确认连接 {phrase}</pre>'
+                    f'<pre>{self.command_prefix}确认连接 {phrase}</pre>'
                     '<form method="post"><button>已在原会话确认，同意连接</button></form></html>'
                 )
                 page.set_cookie(cookie, browser, httponly=True, samesite="strict", max_age=300,

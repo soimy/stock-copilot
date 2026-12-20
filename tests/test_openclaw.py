@@ -140,7 +140,7 @@ def rpc(client, name, token, tool="copilot_status"):
              "params": {"name": tool, "arguments": {}}})
 
 
-def login(client, name="alice"):
+def login(client, name="alice", send=bot):
     import re
     from urllib.parse import parse_qs, urlsplit
     from mcp.client.auth.oauth2 import PKCEParameters
@@ -159,7 +159,7 @@ def login(client, name="alice"):
     assert "error=access_denied" in client.get(
         "/authorize", params=params, follow_redirects=False
     ).headers["location"]
-    bot(client, name, "连接")
+    send(client, name, "连接")
     for invalid in ({"resource": "https://other.example.org/"}, {"code_challenge": "invalid"},
                     {"scope": "admin"}, {"redirect_uri": "https://other.example.org"}):
         bad = client.get("/authorize", params={**params, **invalid}, follow_redirects=False)
@@ -171,8 +171,8 @@ def login(client, name="alice"):
     phrase = re.search(r"确认连接 ([a-f0-9]+)", page.text)[1]
     assert client.post(page.url, headers={"Origin": ORIGIN}).status_code == 403
     other = "alice" if name == "bob" else "bob"
-    assert "同意连接" not in bot(client, other, "确认连接 " + phrase)
-    assert "同意连接" in bot(client, name, "确认连接 " + phrase)
+    assert "同意连接" not in send(client, other, "确认连接 " + phrase)
+    assert "同意连接" in send(client, name, "确认连接 " + phrase)
     assert client.post(page.url).status_code == 403
     assert client.post(page.url, headers={"Origin": "null"}).status_code == 403
     assert client.post(page.url, headers={"Origin": "https://other.example.org"}).status_code == 403
@@ -520,3 +520,52 @@ def test_partial_jsonl_and_committed_profile_retry(client, settings, monkeypatch
     assert journal.read_bytes().endswith(b"\n")
     md = journal.with_suffix(".md").read_text()
     assert md.count("记录ID") == 1 and md.count("本人确认投资画像") == 1
+
+
+def investor_settings():
+    from stock_copilot.openclaw.investor import InvestorSettings
+    return InvestorSettings(account_sha256=digest("one-bot"), sender_sha256=digest("alice"),
+                            bridge_sha256=digest(key("wx")), gateway_port=31941,
+                            transport_sha256=digest(key("alice-transport")))
+
+
+def investor_dm(client, name, text, **other):
+    data = dict(kind="direct", account="one-bot", sender=name, timestamp=int(time.time()),
+                text="投资接入" if text == "连接" else text, event=str(uuid4()))
+    rsp = client.post("/weixin", headers={"Authorization": "Bearer " + key("wx")},
+                      json={**data, **other})
+    if name != "alice" or "account" in other:
+        assert rsp.status_code == 403
+        return ""
+    assert rsp.status_code == 200
+    body = rsp.json()
+    return body.get("text") or body
+
+
+def test_real_investor_uses_separate_pinned_oauth_only(tmp_path):
+    from stock_copilot.openclaw.investor import create_investor_app
+    settings = investor_settings()
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+        assert c.post("/bot").status_code == 404
+        assert c.post("/weixin").status_code == 401
+        assert c.post("/weixin",headers={"Authorization":"Bearer "+key("alice-transport")}).status_code==401
+        assert not investor_dm(c, "Alice", "投资接入")
+        assert not investor_dm(c, "alice", "投资接入", account="wrong")
+        assert "过期" in investor_dm(c, "alice", "投资接入", timestamp=1)
+        assert "connect" not in investor_dm(c, "alice", "管理员接入")
+        assert investor_dm(c, "alice", "初始化进度", event="1") == {"status": True}
+        assert "已处理" in investor_dm(c, "alice", "投资接入", event="1")
+        _, a = login(c, send=investor_dm)
+        token = a["access_token"]
+        s = rpc(c, "alice", token).json()["result"]["structuredContent"]
+        assert s["connected"] and s["environment"] == "weixin" and s["mode"] == "server"
+        assert rpc(c, "bob", token).status_code == 401
+        assert rpc(c, "alice", token, "copilot_sync_portfolio").json()["result"]["isError"]
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+        assert rpc(c, "alice", token).status_code == 200
+        action = investor_dm(c, "alice", "解绑").split()[-1]
+        assert "已撤销" in investor_dm(c, "alice", "确认解绑 "+action)
+        assert rpc(c, "alice", token).status_code == 401
+    assert not KeyStore().path.exists()
+    assert not (tmp_path/"data"/"personal").exists()
+    assert not (tmp_path/"data"/"openclaw-lab").exists()

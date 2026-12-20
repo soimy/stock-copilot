@@ -25,17 +25,6 @@ from .provider import SCOPES, Provider, access_proof, transport
 def create_lab_app(settings: Settings, port: int = 31940):
     origin = f"http://127.0.0.1:{port}"
     service = Provider(settings, origin)
-    urls = AuthSettings(issuer_url=origin, resource_server_url=service.resource,
-                        validate_token_resource=True)
-    registration = ClientRegistrationOptions(enabled=True, valid_scopes=SCOPES, default_scopes=SCOPES)
-    routes = create_auth_routes(service, urls.issuer_url, client_registration_options=registration)
-    # The SDK default advertises only confidential client methods. OpenClaw uses public PKCE.
-    metadata = build_metadata(urls.issuer_url, None, registration, RevocationOptions())
-    metadata.token_endpoint_auth_methods_supported = ["none"]
-
-    async def discovery(request):
-        return JSONResponse(metadata.model_dump(mode="json", exclude_none=True))
-
     server = MCPServer(name="stock-copilot")
     server.tool(name="memory_query", description="读取当前工作区的测试投资记忆。")(memory_query)
 
@@ -56,14 +45,31 @@ def create_lab_app(settings: Settings, port: int = 31940):
                 data.update(stale=True, positions_recent=False)
         return {**status, "environment": "lab", "brief": data}
 
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    endpoints = [Route("/bot", service.endpoint, methods=["POST"])]
     if settings.weixin:
         from .weixin import WeixinInvites
 
         bridge = WeixinInvites(service, settings.weixin)
-        app.routes.append(Route("/weixin", bridge.endpoint, methods=["POST"]))
+        endpoints.append(Route("/weixin", bridge.endpoint, methods=["POST"]))
+    return oauth_app(service, server, endpoints)
+
+
+def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route]):
+    origin, settings = service.origin, service.settings
+    urls = AuthSettings(issuer_url=origin, resource_server_url=service.resource,
+                        validate_token_resource=True)
+    registration = ClientRegistrationOptions(enabled=True, valid_scopes=SCOPES, default_scopes=SCOPES)
+    routes = create_auth_routes(service, urls.issuer_url, client_registration_options=registration)
+    # The SDK default advertises only confidential client methods. OpenClaw uses public PKCE.
+    metadata = build_metadata(urls.issuer_url, None, registration, RevocationOptions())
+    metadata.token_endpoint_auth_methods_supported = ["none"]
+
+    async def discovery(request):
+        return JSONResponse(metadata.model_dump(mode="json", exclude_none=True))
+
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
     app.routes.extend([
-        Route("/bot", service.endpoint, methods=["POST"]),
+        *endpoints,
         Route("/consent", service.consent, methods=["GET", "POST"]),
         Route("/.well-known/oauth-authorization-server", discovery),
         *[r for r in routes if r.path != "/.well-known/oauth-authorization-server"],
@@ -74,7 +80,7 @@ def create_lab_app(settings: Settings, port: int = 31940):
 
     async def guard(request: Request, call_next):
         headers, path = request.headers, request.scope["path"]
-        if headers.getlist("host") != [f"127.0.0.1:{port}"]:
+        if headers.getlist("host") != [origin.removeprefix("http://")]:
             return JSONResponse({}, 400)
         invalid = JSONResponse({"error": "invalid_request"}, 400)
         if path in {"/authorize", "/consent"}:

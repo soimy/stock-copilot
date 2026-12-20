@@ -53,3 +53,37 @@ test("owner admin commands are handled outside chat and fail closed", async t =>
     assert.equal(JSON.parse(fetch.mock.calls.at(-1).arguments[1].body).text,Body);
   }
 });
+
+test("investment login is independent of the administrator and bound to a verified DM", async t => {
+  const dir = mkdtempSync(join(tmpdir(),"stock-investor-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file = join(dir,"investor.json");
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const sender = "OwNeR@im.wechat", account = "wx-im-bot", channel = "openclaw-weixin";
+  writeFileSync(file, JSON.stringify({secret:"x".repeat(48),port:31940,gatewayPort:31941,
+    accountHash:hash(account),senderHash:hash(sender)}),{mode:0o600});
+  let hook, reply;
+  plugin.register({pluginConfig:{investorFile:file},on(name,fn){hook=fn;}});
+  const ctx = {Provider:channel,OriginatingChannel:channel,ChatType:"direct",AccountId:account,
+    From:sender,To:sender,OriginatingTo:sender,MessageSidFull:"1001",Timestamp:Date.now(),
+    SessionKey:"agent:stock-copilot:"+channel+":"+account+":direct:"+sender.toLowerCase(),Body:"投资接入"};
+  const server={url:"http://127.0.0.1:31940/mcp",auth:"oauth",oauth:{identity:"per-requester"},
+    headers:{"X-Stock-Transport":"p".repeat(48)}};
+  const host={cfg:{mcp:{servers:{"stock-investor":server}},gateway:{bind:"loopback",publicOrigin:"http://127.0.0.1:31941"},
+    session:{dmScope:"per-account-channel-peer"}},
+    dispatcher:{sendFinalReply(p){reply=p.text;return true;},getQueuedCounts(){return {final:1};}}};
+  const call = overrides => hook({ctx:{...ctx,...overrides},sendPolicy:"allow"},host);
+  const fetch = t.mock.method(globalThis,"fetch",async () => Response.json({text:"已确认"}));
+  for (const bad of [{From:sender.toLowerCase()},{ReplyToId:"abc"},{ChatType:"group"},{Body:"管理员接入"},
+    {SessionKey:"agent:main:main"},{MediaPath:"image"}]) assert.equal((await call(bad)).handled,true);
+  server.oauth.identity="operator";
+  assert.equal((await call({})).handled,true);
+  assert.equal(fetch.mock.callCount(),0);
+  server.oauth.identity="per-requester";
+  assert.equal((await call({Body:"确认连接 1234567890"})).handled,true);
+  assert.equal(reply,"已确认");
+  const [url,opts] = fetch.mock.calls[0].arguments;
+  assert.equal(url,"http://127.0.0.1:31940/weixin");
+  assert.equal(JSON.parse(opts.body).sender,sender);
+  assert.equal(opts.redirect,"error");
+});

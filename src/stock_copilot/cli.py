@@ -402,15 +402,21 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
-    if args.openclaw_lab is not None:
+    if args.openclaw_lab is not None or args.openclaw_investor is not None:
         if args.personal or args.transport != "http" or args.host != "127.0.0.1" or args.allowed_host:
             raise AuthError("OpenClaw 试点仅限独立的 127.0.0.1 HTTP 服务")
         import uvicorn
 
-        from .openclaw.admission import Settings
-        from .openclaw.server import create_lab_app
+        if args.openclaw_investor is not None:
+            from .openclaw.investor import InvestorSettings, create_investor_app
 
-        uvicorn.run(create_lab_app(Settings.load(args.openclaw_lab), args.port), host=args.host,
+            app = create_investor_app(InvestorSettings.load(args.openclaw_investor), args.port)
+        else:
+            from .openclaw.admission import Settings
+            from .openclaw.server import create_lab_app
+
+            app = create_lab_app(Settings.load(args.openclaw_lab), args.port)
+        uvicorn.run(app, host=args.host,
                     port=args.port, access_log=False, proxy_headers=False)
         return 0
     if args.transport == "http":
@@ -545,7 +551,9 @@ def build_parser() -> argparse.ArgumentParser:
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
     server.add_argument("--allowed-host", action="append", help="允许反向代理转发的 Host，可重复")
-    server.add_argument("--openclaw-lab", metavar="CONFIG", help="使用独立配置启动本地 OpenClaw 试点")
+    oc = server.add_mutually_exclusive_group()
+    oc.add_argument("--openclaw-lab", metavar="CONFIG", help="使用独立配置启动本地 OpenClaw 试点")
+    oc.add_argument("--openclaw-investor", metavar="CONFIG", help="仅限本机预先登记的微信投资用户")
 
     auth = sub.add_parser("auth", help="密钥签发及本机 CLI 认证")
     actions = auth.add_subparsers(dest="auth_action", required=True)

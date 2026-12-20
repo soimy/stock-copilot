@@ -4,6 +4,17 @@ import { createHash } from "node:crypto";
 const hash = value => createHash("sha256").update(value).digest("hex");
 const recipient = ({account, sender}) => "wx:" + hash(hash(account) + hash(sender));
 
+export function verifiedDirect(ctx) {
+  const {AccountId: account, From: sender} = ctx;
+  const channel = "openclaw-weixin";
+  // OpenClaw lowercases session keys. The authenticated sender itself is case-sensitive.
+  const session = ("agent:stock-copilot:" + channel + ":" + account + ":direct:" + sender).toLowerCase();
+  return ctx.Provider === channel && ctx.OriginatingChannel === channel && ctx.ChatType === "direct" &&
+    !!account && !!sender && sender === ctx.To && sender === ctx.OriginatingTo && ctx.SessionKey === session &&
+    ctx.MessageThreadId == null && !!ctx.MessageSidFull && Number.isSafeInteger(ctx.Timestamp) &&
+    typeof ctx.Body === "string" && (ctx.SenderId == null || ctx.SenderId === sender);
+}
+
 export function createWeixinInvites({port, secret, startBinding, routes, deliver, renderQrPngBase64}) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535 || typeof secret !== "string" || secret.length < 32) {
     throw new Error("Missing isolated Weixin bridge configuration");
@@ -43,14 +54,7 @@ export function createWeixinInvites({port, secret, startBinding, routes, deliver
 
   async function receive(ctx) {
     const {AccountId: account, From: sender, MessageSidFull: event, Timestamp: timestamp} = ctx;
-    const channel = "openclaw-weixin";
-    // OpenClaw lowercases session keys. The authenticated sender itself is case-sensitive.
-    const session = ("agent:stock-copilot:" + channel + ":" + account + ":direct:" + sender).toLowerCase();
-    if (ctx.Provider !== channel || ctx.OriginatingChannel !== channel || ctx.ChatType !== "direct" ||
-        !account || !sender || sender !== ctx.To || sender !== ctx.OriginatingTo ||
-        ctx.SessionKey !== session ||
-        ctx.MessageThreadId != null || !event || !Number.isSafeInteger(timestamp) ||
-        typeof ctx.Body !== "string" || (ctx.SenderId != null && ctx.SenderId !== sender)) {
+    if (!verifiedDirect(ctx)) {
       return {text: "无法验证原微信私聊。"};
     }
     if (ctx.Body.length > 256) return {text: "申请消息过长，请发送简短指令。"};
