@@ -13,6 +13,9 @@ from .admission import digest
 _CONSENT = "weixin-lab-v1"
 _ID = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.@-]{1,128}$")]
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS wx_admin(
+    id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, activated INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS wx_invites(
     ref TEXT PRIMARY KEY, owner TEXT NOT NULL, session_hash TEXT UNIQUE,
     expires INTEGER NOT NULL, account TEXT, sender TEXT, actor TEXT,
@@ -128,6 +131,16 @@ class WeixinInvites:
             return {"text": self.applicant(db, actor, words, now)}
 
     def admin(self, db, words, now):
+        active = db.execute("SELECT 1 FROM wx_admin WHERE owner=?", (self.owner,)).fetchone()
+        if not active:
+            if words != ["管理员接入"]:
+                return {"text": "请在已登记的本人微信私聊发送「管理员接入」。"}
+            db.execute("INSERT OR REPLACE INTO wx_admin VALUES(1,?,?)", (self.owner, now))
+        if words in (["管理员接入"], ["管理员状态"]):
+            count = db.execute("SELECT count(*) FROM wx_invites JOIN applications USING(ref) "
+                               "WHERE owner=? AND status='pending'", (self.owner,)).fetchone()[0]
+            return {"text": f"Stock-Copilot 管理员已接入。待审核 {count} 人。发送「待处理」查看申请。"
+                            "管理员身份不授予账本访问权。"}
         if words == ["邀请"] or (len(words) == 2 and words[0] in {"重发", "取消邀请"}):
             if len(words) == 2:
                 if not db.execute("""

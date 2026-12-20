@@ -44,9 +44,11 @@ export function createWeixinInvites({port, secret, startBinding, routes, deliver
   async function receive(ctx) {
     const {AccountId: account, From: sender, MessageSidFull: event, Timestamp: timestamp} = ctx;
     const channel = "openclaw-weixin";
+    // OpenClaw lowercases session keys. The authenticated sender itself is case-sensitive.
+    const session = ("agent:stock-copilot:" + channel + ":" + account + ":direct:" + sender).toLowerCase();
     if (ctx.Provider !== channel || ctx.OriginatingChannel !== channel || ctx.ChatType !== "direct" ||
         !account || !sender || sender !== ctx.To || sender !== ctx.OriginatingTo ||
-        ctx.SessionKey !== "agent:stock-copilot:" + channel + ":" + account + ":direct:" + sender ||
+        ctx.SessionKey !== session ||
         ctx.MessageThreadId != null || !event || !Number.isSafeInteger(timestamp) ||
         typeof ctx.Body !== "string" || (ctx.SenderId != null && ctx.SenderId !== sender)) {
       return {text: "无法验证原微信私聊。"};
@@ -80,7 +82,7 @@ export function createWeixinInvites({port, secret, startBinding, routes, deliver
       }
     }
     // A notification failure does not undo a submitted application or approval.
-    void flush().catch(() => {});
+    if (routes) void flush().catch(() => {});
     return {text};
   }
   return {receive, flush};

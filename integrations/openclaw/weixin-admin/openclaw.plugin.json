@@ -1,0 +1,11 @@
+{
+  "id": "stock-weixin-admin",
+  "name": "Stock-Copilot Weixin administrator",
+  "activation": {"onStartup": true},
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["bridgeFile"],
+    "properties": {"bridgeFile": {"type": "string", "minLength": 1}}
+  }
+}

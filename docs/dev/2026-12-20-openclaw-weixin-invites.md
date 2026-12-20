@@ -2,9 +2,16 @@
 
 [总方案](2026-12-17-openclaw-onboarding.md) · [渠道实测](2026-12-17-openclaw-lab.md) · [上线验收](2026-12-17-openclaw-acceptance.md)
 
-**当前阶段为本地试点。** 管理员继续使用原来的微信私聊和独立的 `stock-copilot` Agent。朋友应各自绑定微信 ClawBot，在自己的私聊申请。准入流程不调用模型。日常网关尚未启用邀请，不能拿自己的登录码当作好友邀请。
+**当前阶段为本地试点。** 日常网关只接入预先登记的管理员，沿用原来的微信私聊和独立的 `stock-copilot` Agent。管理员指令在模型处理之前执行。日常网关尚未启用好友绑定和主动通知，不能拿自己的登录码当作好友邀请。
 
-## 双方的微信操作
+## 管理员首次接入
+
+1. 部署方在本机核对已登录的微信机器人和它绑定的本人微信，预置两项身份摘要。首个发消息的人不能自行取得管理员权限。
+2. 在原 Bot 私聊里单独发纯文字「管理员接入」。看到「Stock-Copilot 管理员已接入」和待审核人数后，发「待处理」。没有申请时应收到「暂无待处理申请」。
+3. 随时可发「管理员状态」复核。重复接入不会新增管理员，服务重启后保留状态。管理员身份只用于准入审批，个人使用股票助理需要另行开通和授权。
+4. 如提示「无法验证原微信私聊」，先检查独立 Agent 路由和私聊隔离设置。不要引用或转发消息。超过 60 秒的旧消息须由本人重新发送，禁止由服务端代发。
+
+## 完成好友绑定适配后的微信操作
 
 | 人与位置 | 操作与反馈 |
 | --- | --- |
@@ -32,14 +39,16 @@
 }
 ```
 
-- 可信渠道宿主在模型分发前调用 [createWeixinInvites](../../integrations/openclaw/weixin.mjs)。这是适配模块，未注册到日常网关。宿主提供 `port`、`secret`、OpenClaw 的 `renderQrPngBase64`、`startBinding`、`routes`、`deliver`。只有验证来源后的私聊上下文能进入 `receive(ctx)`。原发件人、会话、机器人账号必须一致。宿主将返回的文字和可选 PNG 投递到原私聊，不能把连接回调或秘密交给模型。异常时关闭入口，禁止回退到通用 Agent。
+- 当前[管理员插件](../../integrations/openclaw/weixin-admin/index.mjs)通过 OpenClaw 的 `reply_dispatch` 调用 [createWeixinInvites](../../integrations/openclaw/weixin.mjs)。部署时保留 `weixin-admin/` 和同级的 `weixin.mjs`，将插件入口的绝对路径追加到 `plugins.load.paths`，在 `plugins.allow` 中追加 `stock-weixin-admin` 并启用该条目。其 `config.bridgeFile` 指向当前进程用户私有的 JSON 文件（权限 `0600`），含数值端口 `port`、传输秘密 `secret` 和与服务端匹配的 `accountHash`、`senderHash`。配置文件和服务数据放在仓库及 Agent 工作区之外。
+- 网关使用 `gateway.bind=loopback`、`session.dmScope=per-account-channel-peer`，指定微信账号只绑定 `stock-copilot`。仅按 OpenClaw 规则将预期会话键转为小写。发件人原值、收件人、机器人账号及其摘要仍须精确匹配。插件识别的管理指令只在原私聊处理，异常时停止处理，不转交模型。
+- 当前管理员插件仅向服务转发「管理员接入」「管理员状态」「待处理」。邀请和审批指令在插件本地提示「尚未启用朋友绑定和审批」，不会生成邀请或修改申请。好友接入还需要可信渠道宿主提供 OpenClaw 的 `renderQrPngBase64`、`startBinding`、`routes`、`deliver`。宿主将返回的文字和可选 PNG 投递到原私聊，不能把连接回调或秘密交给模型。
 - `startBinding({expires, confirmed})` 由受信微信绑定服务实现。每次创建独立绑定，返回可编码的官方绑定内容。服务只在官方确认后用规范化的 `{account, sender}` 调用本次 `confirmed`。内部会话秘密不进入二维码。返回成功后也只能接收申请消息；错误、过期、撤回及拒绝时，宿主需停止候选连接并清理临时凭证。不可将候选连接自动加入日常网关。
 - `routes()` 提供已核实的微信路由对。通知只投递到唯一匹配的原账号和发件人，`deliver({account,sender,text,delivery})` 按 `delivery` 去重，确认发送成功才返回 `true`。收消息后尝试投递，宿主也应在启动和恢复后调用 `flush()`。发送结果未知时保留待投递项。重复通知不会重复开通，已失效的待审通知不再发送。
 - [服务端](../../src/stock_copilot/openclaw/weixin.py) 复用 SQLite 事务和申请表。TUI 与微信按准入来源隔离。申请、审批不产生项目 Key、OAuth 令牌、投资记忆或个人账本。传输方能提交受信身份，凭证必须只交给独立渠道宿主。仅允许本机回环，禁止向公网代理该接口。
 
 ## 验收与未通过项
 
-执行 `uv run --locked pytest -q` 和 `node --test integrations/openclaw/*.test.mjs`。覆盖抢扫、重发与旧码、非原私聊、跨来源审批、失败重试、撤回、过期、并发批准、拒绝、停用、重启后通知和独立 ID。
+执行 `uv run --locked pytest -q` 和 `node --test integrations/openclaw/*.test.mjs`。覆盖管理员首次接入、错误机器人、发件人大小写变体、旧消息、重启后状态、抢扫、重发与旧码、非原私聊、跨来源审批、失败重试、撤回、过期、并发批准、拒绝、停用、重启后通知和独立 ID。
 
 另以 OpenClaw 2026.12.16 SDK 生成合成邀请 PNG，使用独立解码器读回模拟绑定内容，连接本地 HTTP 试点。旧码失效，第二人复用失败，首次通知模拟失败，重试后仅原管理员收到。批准后仅原申请人收到结果。未调用真实微信绑定、触达朋友或接入券商。
 

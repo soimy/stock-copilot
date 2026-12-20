@@ -28,6 +28,7 @@ def settings():
 @pytest.fixture
 def client():
     with TestClient(create_lab_app(settings()), base_url=URL) as c:
+        assert "已接入" in dm(c, "owner", "管理员接入")["text"]
         yield c
 
 
@@ -62,6 +63,21 @@ def apply(c, name):
     body = dm(c, name, "确认申请")["text"]
     assert ref in body
     return ref, re.search(r"核对词 ([a-f0-9]+)", body)[1]
+
+
+def test_admin_activation_bound_to_both_weixin_ids():
+    with TestClient(create_lab_app(settings()), base_url=URL) as c:
+        for name, account in [("alice", "owner-bot"), ("owner", "another-bot")]:
+            assert "已接入" not in dm(c, name, "管理员接入", account=account)["text"]
+        assert "start" not in dm(c, "owner", "邀请")
+        assert "已接入" not in dm(c, "owner", "管理员接入", timestamp=1)["text"]
+        first = dm(c, "owner", "管理员接入")
+        assert "待审核 0 人" in first["text"]
+        assert dm(c, "owner", "管理员接入") == first
+    with TestClient(create_lab_app(settings()), base_url=URL) as restarted:
+        assert dm(restarted, "owner", "管理员状态") == first
+        assert "start" in dm(restarted, "owner", "邀请")
+        assert not KeyStore().path.exists()
 
 
 def test_default_closed_and_credentials(client):
