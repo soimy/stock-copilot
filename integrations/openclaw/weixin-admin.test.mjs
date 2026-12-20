@@ -79,8 +79,23 @@ test("investment login is independent of the administrator and bound to a verifi
   server.oauth.identity="operator";
   assert.equal((await call({})).handled,true);
   assert.equal(fetch.mock.callCount(),0);
+  for (const Body of ["https://example.org/broker/oauth/callback?code=mock", "核对授权 https://example.org/?state=synthetic",
+    "请帮我打开 https://example.org/open?ticket=test"]) {
+    assert.equal((await call({Body})).handled,true);
+    assert.match(reply,/请勿发送浏览器地址/);
+  }
+  for (const message of [
+    {Body:"能帮忙看看吗",ReplyToBody:"https://example.org/open?ticket=test"},
+    {Body:null,ReplyToQuoteText:"核对授权 12345678"},
+    {Body:"好的",ReplyToBody:"确认账本 123456abcdef"},
+    {Body:"同花顺 · 快照 2026-12-21 · 共 1 个账户\n确认账本 123456abcdef\n账户不符 123456abcdef"},
+    {Body:"这个要回复吗？核对授权 12345678"},
+    {Body:"确认账本 123456abcdef 这样就行吗"},
+    {Body:"核对授权 12345678",ReplyToIsQuote:true},
+  ]) assert.equal((await call(message)).handled,true);
+  assert.equal(fetch.mock.callCount(),0);
   server.oauth.identity="per-requester";
-  assert.equal((await call({Body:"确认连接 1234567890"})).handled,true);
+  assert.equal((await call({Body:"确认连接 12345678"})).handled,true);
   assert.equal(reply,"已确认");
   const [url,opts] = fetch.mock.calls[0].arguments;
   assert.equal(url,"http://127.0.0.1:31940/weixin");
@@ -114,7 +129,15 @@ test("DM consent keeps the authorization request and callback on the two pinned 
       return new Response("ok");
     }
     assert.equal(u.origin,origin);
-    if (u.pathname==="/weixin") return Response.json(ctx.Body==="投资接入"?{connect:"attempt"}:{callback});
+    if (u.pathname==="/weixin") {
+      if (opts.headers["X-Stock-Access-SHA256"]) {
+        assert.equal(opts.headers["X-Stock-Access-SHA256"], createHash("sha256").update("test-token").digest("hex"));
+        assert.equal(opts.headers.Authorization, "Bearer "+pin.secret);
+        assert.equal(JSON.parse(opts.body).text,ctx.Body);
+        return Response.json({text:"账本核验"});
+      }
+      return Response.json(ctx.Body==="投资接入"?{connect:"attempt"}:{callback});
+    }
     if (u.pathname==="/authorize") {
       assert.equal(opts.redirect,"manual");
       return Response.redirect(origin+"/consent?flow="+"x".repeat(43),302);
@@ -133,4 +156,15 @@ test("DM consent keeps the authorization request and callback on the two pinned 
   assert.equal(fetch.mock.callCount(),4);
   callback=redirect+"?code=test&state=mock&iss="+encodeURIComponent(origin);
   assert.equal(await investorReply(ctx,pin,cfg),"已连接");
+  for (ctx.Body of ["授权账本","核对授权 12345678","初始化进度","账本进度","继续初始化",
+    "账户不符 123abc123abc","确认账本 456def456def","取消账本"]) {
+    const count = fetch.mock.callCount();
+    assert.equal(await investorReply(ctx,pin,cfg),"账本核验");
+    assert.equal(fetch.mock.callCount(),count+2);
+    const [status, direct] = fetch.mock.calls.slice(-2);
+    assert.equal(status.arguments[0],origin+"/mcp");
+    assert.equal(status.arguments[1].body.includes(ctx.Body),false);
+    assert.equal(direct.arguments[0],origin+"/weixin");
+    assert.equal(direct.arguments[1].redirect,"error");
+  }
 });

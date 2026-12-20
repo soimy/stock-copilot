@@ -1,6 +1,8 @@
 """Single pre-enrolled Weixin investor. No lab, administrator or personal data access."""
 
+import os
 import secrets
+import stat
 import time
 from pathlib import Path
 from typing import Annotated
@@ -11,8 +13,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..auth import AuthError
+from ..auth import AuthError, workspace
 from .admission import Peer, digest
+from .mobile_ledger import VERBS, MobileConfig, MobileLedger, ledger_status
 from .provider import Provider
 from .server import oauth_app
 from .weixin import Message
@@ -26,10 +29,12 @@ class InvestorSettings(BaseModel, extra="forbid", frozen=True):
     bridge_sha256: Hash = Field(repr=False)
     transport_sha256: Hash = Field(repr=False)
     gateway_port: int = Field(ge=1024, le=65535)
+    mobile: MobileConfig | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def separate_keys(self):
-        if self.bridge_sha256 == self.transport_sha256:
+        if self.bridge_sha256 == self.transport_sha256 or (
+                self.mobile and digest(self.mobile.secret) in {self.bridge_sha256, self.transport_sha256}):
             raise ValueError("禁止复用传输凭证")
         return self
 
@@ -42,7 +47,13 @@ class InvestorSettings(BaseModel, extra="forbid", frozen=True):
     @classmethod
     def load(cls, filename):
         try:
-            return cls.model_validate_json(Path(filename).read_bytes())
+            path = Path(filename)
+            settings = cls.model_validate_json(path.read_bytes())
+            if settings.mobile:
+                info = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid()):
+                    raise AuthError("含手机接入凭证的配置必须是当前用户的私有文件")
+            return settings
         except (ValueError, OSError):
             raise AuthError("无法读取微信投资用户配置") from None
 
@@ -55,6 +66,7 @@ class Investor(Provider):
     def __init__(self, settings, origin):
         super().__init__(settings, origin)
         self.actor = settings.peers[0].name
+        self.ledger = MobileLedger(self)
         # Only the local operator can provision a user. No chat command can grant admission.
         with self.db() as db:
             db.execute("""INSERT INTO applications(ref,actor,status,created,consent,reviewer,uid)
@@ -94,7 +106,14 @@ class Investor(Provider):
         if (digest(message.account) != self.settings.account_sha256 or
                 digest(message.sender) != self.settings.sender_sha256):
             return JSONResponse({}, 403)
-        return JSONResponse(await run_in_threadpool(self.receive, message))
+        result = await run_in_threadpool(self.receive, message)
+        if "ledger" in result:
+            proofs = request.headers.getlist("x-stock-access-sha256")
+            proof = proofs[0] if len(proofs) == 1 else ""
+            result = {"text": await self.ledger.command(*result["ledger"], proof)}
+        if result.pop("unlinked", False):
+            await self.ledger.cancel()
+        return JSONResponse(result)
 
     def receive(self, message):
         now = int(time.time())
@@ -112,10 +131,8 @@ class Investor(Provider):
                 attempt = secrets.token_urlsafe(32)
                 db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), self.actor))
                 return {"connect": attempt}
-            if verb in {"初始化进度", "继续初始化"} and not ref:
-                return {"status": True}
-            if verb in {"授权账本", "核对授权", "确认账本", "账户不符"}:
-                return {"text": "手机账本授权尚未开放。请勿发送同花顺密码、验证码或回调链接。"}
+            if verb in VERBS:
+                return {"ledger": (verb, ref.strip())}
             if verb == "确认连接":
                 grant = db.execute("SELECT * FROM consent WHERE actor=? AND phrase=? AND expires>? "
                                    "AND client IS NOT NULL AND code IS NULL AND confirmed=0",
@@ -125,8 +142,8 @@ class Investor(Provider):
                 db.execute("UPDATE consent SET confirmed=1 WHERE actor=?", (self.actor,))
                 return {"callback": self.callback_url(db, grant)}
             if verb in {"取消连接", "解绑", "确认解绑"}:
-                text = self.approved(db, row, verb, ref.strip(), now)[2]
-                return {"text": text.replace("/stock ", "")}
+                kind, _, text = self.approved(db, row, verb, ref.strip(), now)
+                return {"text": text.replace("/stock ", ""), "unlinked": kind == "unlink"}
             return {"text": "请发「投资接入」连接你的独立投资工作区。"}
 
 
@@ -138,6 +155,6 @@ def create_investor_app(settings: InvestorSettings, port: int):
     def copilot_status() -> dict[str, object]:
         service.check_connection()
         return {"mode": "server", "environment": "weixin", "connected": True,
-                "text": "独立投资工作区已连接。同花顺账本尚未授权。"}
+                "text": "独立投资工作区已连接。" + ledger_status(workspace(), settings.mobile)}
 
     return oauth_app(service, server, [Route("/weixin", service.direct, methods=["POST"])])

@@ -189,18 +189,17 @@ def _exchange(client_id: str, **params: str) -> dict:
         raise BrokerError("投资账本令牌获取失败，请检查网络或重新执行 broker connect") from None
 
 
+def exchange_code(client_id: str, redirect: str, code: str, verifier: str) -> dict:
+    return _exchange(client_id, grant_type="authorization_code", code=code,
+                     code_verifier=verifier, redirect_uri=redirect)
+
+
 def manage_broker(grant: Grant | None) -> dict:
     with broker_lock():
         if grant is None:
             token_path().unlink(missing_ok=True)
             return {"broker_credentials_saved": False}
-        record = _exchange(
-            grant.client_id,
-            grant_type="authorization_code",
-            code=grant.code,
-            code_verifier=grant.verifier,
-            redirect_uri=callback_url(grant.port),
-        )
+        record = exchange_code(grant.client_id, callback_url(grant.port), grant.code, grant.verifier)
         save_private_json(token_path(), record)
         return {"broker_credentials_saved": True}
 

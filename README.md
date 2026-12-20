@@ -8,6 +8,8 @@ Stock-Copilot 通过同花顺投资账本官方 MCP 只读同步股票和场内 
 
 项目处于早期开发阶段，仅提供查询和记录功能，不提供交易委托。部署前请阅读[数据存储与访问边界](docs/multi-user.md#存储与边界)。
 
+微信 OpenClaw 试点支持独立投资身份和手机首次接入账本，需另行配置受信回调站点。运行 OpenClaw 的主机无需公网入站。详见[微信操作、部署与实测边界](docs/mobile-ledger.md)。
+
 ## 选择部署方式
 
 | | 本机个人版 | 服务器多用户版 |
@@ -114,7 +116,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 
 ## 接入 Agent
 
-同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区通过 `broker connect` 取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
+同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区独立取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
 
 ## 开发与限制
 

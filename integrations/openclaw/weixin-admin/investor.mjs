@@ -1,7 +1,9 @@
 // The issuer accepts consent from the original verified DM. No OAuth URL enters chat.
+import {createHash} from "node:crypto";
 import {pathToFileURL} from "node:url";
 
-export const investorCommand = /^(投资接入|初始化进度|继续初始化|取消连接|解绑|确认解绑|确认连接|授权账本|核对授权|确认账本|账户不符)/u;
+const ledgerCommand = /^(?:初始化进度|继续初始化|账本进度|授权账本|核对授权 [0-9]{8}|(?:确认账本|账户不符) [a-f0-9]{12}|取消账本)$/u;
+export const investorCommand = new RegExp(ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
 
 async function post(url, headers, data) {
   const response = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json", ...headers},
@@ -24,7 +26,8 @@ export async function investorReply(ctx, pin, cfg) {
   const command = {kind:"direct", account:ctx.AccountId, sender:ctx.From, event:ctx.MessageSidFull,
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
-  const result = await post(origin + "/weixin", bridge, command);
+  const ledger = ledgerCommand.test(command.text);
+  const result = ledger ? {} : await post(origin + "/weixin", bridge, command);
   if (result.text) return result.text;
   // Pinned OpenClaw distribution exports. Never fall back to the shared operator identity.
   const {requesterMcpOAuthIdentity} = await import(pathToFileURL(pin.identityModule).href);
@@ -68,5 +71,7 @@ export async function investorReply(ctx, pin, cfg) {
       params:{name:"copilot_status",arguments:{}}});
   const status = rsp.result?.structuredContent;
   if (!status?.connected || status.mode !== "server" || status.environment !== "weixin") throw Error("Not verified");
-  return status.text;
+  if (!ledger) return status.text;
+  const access = createHash("sha256").update(token).digest("hex");
+  return (await post(origin + "/weixin", {...bridge, "X-Stock-Access-SHA256":access}, command)).text;
 }

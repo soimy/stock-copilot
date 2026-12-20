@@ -545,11 +545,13 @@ def investor_settings():
                             transport_sha256=digest(key("alice-transport")))
 
 
-def investor_dm(client, name, text, **other):
+def investor_dm(client, name, text, *, token=None, **other):
     data = dict(kind="direct", account="one-bot", sender=name, timestamp=int(time.time()),
                 text="投资接入" if text == "连接" else text, event=str(uuid4()))
-    rsp = client.post("/weixin", headers={"Authorization": "Bearer " + key("wx")},
-                      json={**data, **other})
+    headers = {"Authorization": "Bearer " + key("wx")}
+    if token:
+        headers["X-Stock-Access-SHA256"] = digest(token)
+    rsp = client.post("/weixin", headers=headers, json={**data, **other})
     if name != "alice" or "account" in other:
         assert rsp.status_code == 403
         return ""
@@ -569,12 +571,13 @@ def test_real_investor_uses_separate_pinned_oauth_only(tmp_path):
         assert not investor_dm(c, "alice", "投资接入", account="wrong")
         assert "过期" in investor_dm(c, "alice", "投资接入", timestamp=1)
         assert "connect" not in investor_dm(c, "alice", "管理员接入")
-        assert "尚未开放" in investor_dm(c, "alice", "授权账本")
-        assert investor_dm(c, "alice", "初始化进度", event="1") == {"status": True}
+        assert "投资接入" in investor_dm(c, "alice", "授权账本")
+        assert "投资接入" in investor_dm(c, "alice", "初始化进度", event="1")
         assert "已处理" in investor_dm(c, "alice", "投资接入", event="1")
         _, a = login(c, send=investor_dm)
         token = a["access_token"]
         s = rpc(c, "alice", token).json()["result"]["structuredContent"]
+        assert "尚未开放" in investor_dm(c, "alice", "授权账本", token=token)
         assert s["connected"] and s["environment"] == "weixin" and s["mode"] == "server"
         assert rpc(c, "bob", token).status_code == 401
         assert rpc(c, "alice", token, "copilot_sync_portfolio").json()["result"]["isError"]

@@ -1,0 +1,246 @@
+"""First investment ledger from a verified DM. All network calls are outbound."""
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx2
+from mcp.client.auth.oauth2 import PKCEParameters
+from pydantic import Field, TypeAdapter
+
+from ..auth import Workspace, save_private_json
+from ..config import private_dir
+from ..ledger_db import LedgerDatabase, position_freshness
+from ..models import SyncBatchResult
+from ..sync import oauth, tzzb_adapter
+from .admission import digest
+from .relay import Nonce, Registration
+
+VERBS = {"初始化进度", "继续初始化", "账本进度", "授权账本", "核对授权", "确认账本", "账户不符", "取消账本"}
+UNAVAILABLE = "手机账本授权尚未开放。请勿发送同花顺密码、验证码或回调链接。"
+RETRY = "本次接入未完成，请重新发「授权账本」。"
+CHECKING = "正在只读核验，请稍后发「初始化进度」查看结果。"
+
+
+class MobileConfig(Registration):
+    secret: Nonce = Field(repr=False)
+
+    async def post(self, path, **payload):
+        async with httpx2.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
+            return await asyncio.wait_for(client.post(self.origin + path, json=payload,
+                headers={"Authorization": "Bearer " + self.secret}), timeout=6)
+
+
+@dataclass(repr=False)
+class Pending:
+    ws: Workspace
+    family: str
+    deadline: float
+    state: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    claim: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    pkce: PKCEParameters = field(default_factory=PKCEParameters.generate)
+    ticket: str = ""
+    action: str = ""
+    job: asyncio.Task | None = None
+    record: dict | None = None
+    batch: SyncBatchResult | None = None
+    report: dict | None = None
+    error: str = ""
+
+
+def summary(flow):
+    batch = flow.batch
+    lines = [f"同花顺 · 快照 {batch.snapshot_date} · 共 {len(batch.accounts)} 个账户"]
+    for i, snap in enumerate(batch.accounts, 1):
+        kind = {"common": "普通", "rzrq": "两融", "manual": "手工"}[snap.account.account_type]
+        key = snap.account.account_key.partition(":")[2]
+        suffix = " · 标识尾号 " + key[-4:] if re.fullmatch(r"[0-9]{8,}", key) else ""
+        count = sum(not p.is_cleared and p.shares > 0 for p in snap.positions)
+        stamp = snap.last_broker_sync_at or ""
+        try:
+            stamp = datetime.fromisoformat(stamp).isoformat(" ", timespec="seconds") if len(stamp) > 10 else "未知"
+        except ValueError:
+            stamp = "未知"
+        lines.append(f"{kind}账户 {i}{suffix} · {count} 项持仓 · 券商更新 {stamp}")
+    if not position_freshness(flow.report)["positions_recent"]:
+        lines.append("券商时间滞后或未知，不能当作当前持仓。")
+    lines.append(f"以上都是你的账户吗？确认后才保存只读授权和首批快照。\n确认账本 {flow.action}\n账户不符 {flow.action}")
+    return "\n".join(lines)
+
+
+def publish(flow, authorized):
+    # A first-time user has no directory. Publish the two verified files in a single rename.
+    ws = flow.ws
+    with TemporaryDirectory(dir=private_dir(ws.root.parent)) as tmp:
+        staging = Workspace(Path(tmp) / "first", ws.user_id)
+        credentials = staging.root / "tzzb.json"
+        save_private_json(credentials, flow.record)
+        db = LedgerDatabase(staging.db_path)
+        db.save_batch(flow.batch)
+        staging.db_path.chmod(0o600)
+        report = db.sync_status()
+        if (report["status"] != "complete" or report["latest_snapshot_date"] != flow.batch.snapshot_date
+                or report["last_broker_sync_at"] != flow.report["last_broker_sync_at"]
+                or db.get_summary_counts(flow.batch.snapshot_date)["account_snapshots"] != len(flow.batch.accounts)
+                or json.loads(credentials.read_bytes()) != flow.record
+                or os.path.lexists(ws.root) or not authorized() or time.monotonic() >= flow.deadline
+                or (flow.record["expires_at"] is not None and flow.record["expires_at"] <= time.time())):
+            raise ValueError
+        staging.root.rename(ws.root)
+
+
+class MobileLedger:
+    """One pre-enrolled investor per ASGI service. Pending state stays on its event loop."""
+
+    def __init__(self, service):
+        self.service = service
+        self.config = service.settings.mobile
+        self.pending: Pending | None = None
+
+    def drop(self, state):
+        flow = self.pending
+        if flow and flow.state == state:
+            self.pending = None
+            if flow.job and flow.job is not asyncio.current_task():
+                flow.job.cancel()
+
+    async def cancel(self):
+        flow = self.pending
+        if not flow:
+            return
+        self.drop(flow.state)
+        if flow.ticket and not flow.action:
+            try:
+                await self.config.post("/cancel", ticket=flow.ticket, claim=flow.claim)
+            except (httpx2.HTTPError, TimeoutError):
+                pass  # Local cancellation is final even if the remote ticket must time out.
+
+    def session(self, db, proof=None):
+        row = db.execute(
+            "SELECT uid,family,access FROM grants JOIN verified USING(actor,family) "
+            "JOIN applications USING(actor) WHERE actor=? AND status='approved' "
+            "AND expires>unixepoch() AND deadline>unixepoch()", (self.service.actor,)).fetchone()
+        if row and (proof is None or (re.fullmatch(r"[a-f0-9]{64}", proof)
+                                     and secrets.compare_digest(proof, row["access"]))):
+            ws = self.service.workspace_for(row["uid"])
+            if ws:
+                return ws, row["family"]
+
+    def current(self, flow):
+        if self.pending is not flow or time.monotonic() >= flow.deadline:
+            return False
+        with self.service.db() as db:
+            return self.session(db) == (flow.ws, flow.family) and not os.path.lexists(flow.ws.root)
+
+    async def start(self, ws, family):
+        flow = self.pending = Pending(ws, family, time.monotonic() + 300)
+        asyncio.get_running_loop().call_later(300, self.drop, flow.state)
+        try:
+            response = await self.config.post("/start", client_id=self.config.client_id,
+                state=flow.state, challenge=flow.pkce.code_challenge, claim_sha256=digest(flow.claim))
+            flow.ticket = TypeAdapter(Nonce).validate_python(response.raise_for_status().json()["ticket"])
+            if not self.current(flow):
+                self.drop(flow.state)
+                return RETRY
+        except (httpx2.HTTPError, TimeoutError, KeyError, TypeError, ValueError):
+            self.drop(flow.state)
+            return "暂时无法创建手机授权，请稍后重发「授权账本」。"
+        return ("在 5 分钟内打开下方链接，只在同花顺官网登录。只读查询账户、持仓和当日流水，不会下单。"
+                "回本私聊核对授权，再确认账户才保存。勿转发链接或发送验证码。可发「取消账本」。\n"
+                f"{self.config.origin}/open?ticket={flow.ticket}")
+
+    async def verify(self, flow, phrase):
+        try:
+            response = await self.config.post("/collect", ticket=flow.ticket, claim=flow.claim, phrase=phrase)
+            if not self.current(flow):
+                self.drop(flow.state)
+                return
+            if response.status_code in (403, 409):
+                flow.error = "尚未授权或短语不匹配，请核对手机结果页。可发「取消账本」重新开始。"
+                return
+            data = response.raise_for_status().json()
+            if data["state"] != flow.state or not re.fullmatch(r"[!-~]{1,4096}", data["code"]):
+                raise ValueError
+            record = await asyncio.to_thread(oauth.exchange_code, self.config.client_id,
+                self.config.callback, data["code"], flow.pkce.code_verifier)
+            if not self.current(flow):
+                self.drop(flow.state)
+                return
+            batch = await asyncio.wait_for(tzzb_adapter._fetch(record["access_token"]), timeout=90)
+            if not self.current(flow):
+                self.drop(flow.state)
+                return
+            report = LedgerDatabase._check_batch(batch, {
+                "latest_snapshot_date": None, "last_success_at": None, "last_broker_sync_at": {}}, None)
+            if report["status"] != "complete":
+                raise ValueError
+            flow.record, flow.batch, flow.report = record, batch, report
+            flow.action = secrets.token_hex(6)
+        except Exception:
+            # Broker and network errors may contain access tokens or account labels.
+            flow.error = "未能核验完整账本，不能视为空仓。请检查同花顺账户绑定、授权及网络。未保存，请重新发「授权账本」。"
+            flow.ticket = ""
+        finally:
+            flow.job = None
+
+    async def command(self, verb, ref, proof):
+        with self.service.db() as db:
+            session = self.session(db, proof)
+            if not session:
+                return "请先发「投资接入」并完成本人连接。"
+            ws, family = session
+            flow = self.pending
+            if flow and (session != (flow.ws, flow.family) or time.monotonic() >= flow.deadline):
+                self.drop(flow.state)
+                flow = None
+            if os.path.lexists(ws.root):
+                if flow:
+                    self.drop(flow.state)
+                return ledger_status(ws, self.config)
+            if not self.config:
+                return "独立投资工作区已连接。" + ledger_status(ws, self.config)
+            if verb in {"确认账本", "账户不符"}:
+                if not flow or not flow.action or ref != flow.action:
+                    return "本批次确认无效或已过期，请发「初始化进度」。"
+                self.drop(flow.state)
+                if verb == "账户不符":
+                    return "已丢弃本次授权和快照，请核对同花顺登录身份后再发「授权账本」。"
+                try:
+                    if flow.record["expires_at"] is not None and flow.record["expires_at"] <= time.time():
+                        return RETRY
+                    publish(flow, lambda: self.session(db, proof) == session)
+                except Exception:
+                    return "首次保存未完成，未替换已有数据。请发「初始化进度」。"
+                return f"已核验并保存 {flow.batch.snapshot_date} 首批账本，下一步是建立投资画像。"
+        if verb == "取消账本" and not ref:
+            await self.cancel()
+            return "已取消本次接入，未保存账本。同花顺侧的授权请在官方页面管理。"
+        if verb == "授权账本" and not ref and (not flow or (flow.error and not flow.ticket)):
+            return await self.start(ws, family)
+        if not flow:
+            return "独立投资工作区已连接。" + ledger_status(ws, self.config)
+        if flow.job:
+            return CHECKING
+        if flow.action:
+            return summary(flow)
+        if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):
+            flow.error = ""
+            flow.job = asyncio.create_task(self.verify(flow, ref))
+            return CHECKING
+        return flow.error or "请打开原授权链接，再发结果页上的整条「核对授权」指令。需要重来可发「取消账本」。"
+
+
+def ledger_status(ws, config):
+    if os.path.lexists(ws.root):
+        if all(p.is_file() and not p.is_symlink() and p.stat().st_size
+               for p in (ws.root / "tzzb.json", ws.db_path)):
+            return "已保存首批账本文件。尚未重新同步，不能视为当前持仓。"
+        return "工作区已有数据，已停止首次接入。请联系管理员核实。"
+    return "同花顺账本尚未授权。" + ("请发「授权账本」。" if config else UNAVAILABLE)
