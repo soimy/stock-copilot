@@ -193,3 +193,99 @@ def test_concurrent_claim_in_one_workspace_and_independent_second_workspace(watc
         list(pool.map(drain, users * 4))
     assert send.call_count == 2
     assert {c.args[0]: c.args[2]["webhook-id"] for c in send.call_args_list} == deliveries
+
+
+@pytest.mark.parametrize("count", [31, 32, 33])
+def test_one_scan_delivers_all_due_reviews_before_the_next_tick(watch, monkeypatch, count):
+    from stock_copilot.watch import webhook
+    from test_watch_engine import example
+    store, _ = watch
+    configure()
+    plan = dict(example(), initial="review")
+    plan["states"]["review"]["timeout"]["seconds"] = 30
+    for i in range(count):
+        store.put(str(i), plan)
+    send = Mock(return_value=204)
+    monkeypatch.setattr(webhook, "post", send)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        monkeypatch.setattr(webhook, "_POOL", pool)
+        events = store.scan()["events"]
+    assert len(events) == count
+    assert [call.args[2]["webhook-id"] for call in send.call_args_list] == [e["event_id"] for e in events]
+
+
+def test_busy_workers_keep_the_next_workspaces_wakeup(watch, monkeypatch):
+    from stock_copilot.watch import webhook
+    from test_watch_engine import example
+    store, _ = watch
+    keys = KeyStore()
+    release = Event()
+    sent = set()
+    def post(url, body, headers, **kwargs):
+        release.wait(5)
+        sent.add((url, headers["webhook-id"]))
+        return 204
+    monkeypatch.setattr(webhook, "post", post)
+    expected = set()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        monkeypatch.setattr(webhook, "_POOL", pool)
+        try:
+            for i in range(5):
+                with local_workspace(Credentials(keys.issue()["api_key"])):
+                    url = f"https://example.org/alerts/{i}"
+                    configure(url=url)
+                    store.put("one", dict(example(), initial="review"))
+                    event, = store.scan()["events"]
+                    expected.add((url, event["event_id"]))
+        finally:
+            release.set()
+    assert sent == expected
+
+
+def test_idle_cleanup_skips_delivered_history(watch, hooks, monkeypatch):
+    from contextlib import contextmanager
+    store, _ = watch
+    hook, send = hooks
+    configure()
+    event = review(watch)
+    hook.drain()
+    assert send.call_count == 1
+    with store._db() as db, db:
+        db.executemany("INSERT INTO watch_events(event_id,plan_id,body,closed) VALUES(?,?,?,?)",
+                       ((str(i), event["plan_id"], "{}", "resolved") for i in range(10000)))
+        db.execute("INSERT INTO watch_deliveries(cursor) SELECT cursor FROM watch_events WHERE closed IS NOT NULL")
+
+    # Count SQLite work instead of depending on the machine's speed.
+    original = store._db
+    ticks = []
+    @contextmanager
+    def measured():
+        with original() as db:
+            db.set_progress_handler(lambda: ticks.append(1), 1000)
+            yield db
+    monkeypatch.setattr(store, "_db", measured)
+    hook.drain()
+    assert len(ticks) < 10
+    assert send.call_count == 1
+
+
+def test_new_risk_preempts_remaining_reviews_during_delivery(watch, hooks, monkeypatch):
+    from test_watch_engine import example, quote
+    store, clock = watch
+    hook, send = hooks
+    configure()
+    for i in range(2):
+        store.put(str(i), dict(example(), initial="review", guards=[]))
+    assert len(store.scan()["events"]) == 2
+
+    def add_risk(url, body, headers, **kwargs):
+        send.side_effect = None
+        store.put("risk", example())
+        clock[0] += timedelta(seconds=1)
+        monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 9) for s in needs})
+        assert store.scan()["events"][0]["reason"] == "risk"
+        return 204
+
+    send.side_effect = add_risk
+    hook.drain()
+    assert [json.loads(c.args[1]).get("reason") for c in send.call_args_list] == [None, "risk", None]

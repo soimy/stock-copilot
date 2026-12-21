@@ -8,13 +8,14 @@ import os
 import sqlite3
 import stat
 from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore
+from threading import Lock
 
 from ..auth import AuthError, KeyStore, bind_workspace, workspace
 from .transport import post, validate_url
 
 _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="watch-delivery")
-_SLOTS = BoundedSemaphore(4)
+_QUEUE_LOCK = Lock()
+_QUEUED = set()
 
 
 def _target():
@@ -95,22 +96,25 @@ def drain():
     if not _authorized(workspace()):
         return
     with _db() as db:
-        for index in range(32):
+        # New events are due immediately. Backoff retries belong to a later scan.
+        with db:
+            cutoff = now()
+            db.execute("""UPDATE watch_deliveries SET due=NULL
+                        WHERE due IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM watch_events e WHERE e.cursor=watch_deliveries.cursor
+                            AND (e.closed IS NOT NULL OR json_extract(e.body,'$.expires_at')<=?))""",
+                       (cutoff.isoformat(),))
+        while True:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if not _authorized(workspace()):
                     return
                 at = now()
-                if index == 0:
-                    db.execute("""UPDATE watch_deliveries SET due=NULL
-                                WHERE due IS NOT NULL AND cursor IN (
-                                    SELECT cursor FROM watch_events WHERE closed IS NOT NULL
-                                    OR json_extract(body,'$.expires_at')<=?)""", (at.isoformat(),))
                 row = db.execute("""SELECT cursor,body,attempts,binding
                     FROM watch_deliveries JOIN watch_events USING(cursor)
                     WHERE due<=? AND closed IS NULL AND json_extract(body,'$.expires_at')>?
                     ORDER BY json_extract(body,'$.reason') IS 'risk' DESC,cursor LIMIT 1""",
-                                 (at.timestamp(), at.isoformat())).fetchone()
+                                 (cutoff.timestamp(), at.isoformat())).fetchone()
                 if not row:
                     return
                 # A lease recovers abandoned attempts after a process exits.
@@ -130,17 +134,21 @@ def drain():
 
 def schedule():
     ws = workspace()
-    if not (ws.root / "watch-webhook.json").is_file() or not _SLOTS.acquire(blocking=False):
+    if not (ws.root / "watch-webhook.json").is_file():
         return
 
     def run():
+        with _QUEUE_LOCK:
+            _QUEUED.remove(ws)
         try:
             with bind_workspace(lambda: ws):
                 drain()
         except (sqlite3.Error, AuthError, OSError):
             # Keep undelivered rows for the next authenticated scan.
             return
-        finally:
-            _SLOTS.release()
 
-    _POOL.submit(run)
+    # Coalesce only queued work. A scan during an active delivery can add a new risk.
+    with _QUEUE_LOCK:
+        if ws not in _QUEUED:
+            _POOL.submit(run)
+            _QUEUED.add(ws)
