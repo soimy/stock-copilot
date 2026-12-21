@@ -48,3 +48,13 @@
 独立审查还复现了取消后立即复用短语导致的错领。单进程站点自签发起在内存中保留短语 5 分钟，最多 4096 条，领取、取消或猜测超限时立刻丢弃回执，短语保留至窗口结束。连续三次冲突或达到上限时丢弃新回执，既有回执仍可领取。重启清空回执及短语。测试覆盖交换浏览器 Cookie 对应的回调、原私聊使用错误短语、碰撞后重试和连续碰撞。用重新打包的服务和两个独立 Chromium 上下文（375 × 740、390 × 844）走模拟跨站授权，交换入口后各按自己的私聊领取均失败，重新发起正常链路均成功。
 
 核对短语只能证明能同时操作相应浏览器和原私聊。同花顺未提供可与微信直接比对的身份。主动把链接和结果页核对指令都转交他人会破坏这一前提，仍需本人核对账户归属，无法辨认时应放弃。此次使用回环测试域名与合成数据，未作真机验收。
+
+## 第五阶段 · Name.com 子域名与 Cloudflare 回执服务
+
+选择 [Pages 外部子域名 CNAME](https://developers.cloudflare.com/pages/configuration/custom-domains/)，保留根域名的 Name.com 托管。公网探针已验证 `stock.nanoo.app` 指向 `stock-nano.pages.dev`。北京时间 2026-12-21 18:07–18:10 通过 Globalping 重复三轮 HTTPS GET，16 个大陆省级地区、23 城。189 次中的 2 次探针离线，另有 180 次证书、HTTP 200、响应头和正文均通过。IPv4 为 121/124，IPv6 为 59/63。仅 165 次在 5 秒内通过。未覆盖全部地区，不能推断微信、同花顺或持续可用性。公网上线内容仍只有探针。
+
+[Cloudflare 实现](../../integrations/mobile-relay/cloudflare/)保持原协议。Pages 高级模式保留首页和探针，只有精确的自有 HTTPS 域名可以通过生产绑定将允许的路径送入一个私有 Durable Object。按[官方绑定说明](https://developers.cloudflare.com/pages/functions/bindings/)由单独 Worker 提供对象，禁用该 Worker 的公网入口和可观测日志。使用 [Free 支持的 SQLite 后端](https://developers.cloudflare.com/durable-objects/platform/pricing/)，一个命名对象串行处理短时本地操作，避免并发错领和跨用户短语碰撞。限流、异常响应和第三方请求日志仍须在托管平台核查。
+
+数据库保存票据、浏览器和领取凭证的摘要。每份授权码使用对应随机票据派生的 AES-GCM 密钥加密，原始票据和密钥不落库。Cloudflare 处理请求时仍能看到票据和授权码，属于可信边界。领取、取消或到期后删除回执。短语签发 5 分钟内禁止复用。每次访问清理过期行，另用 alarm 安排清理。过期检查不依赖闹钟准时执行，删除也不保证物理备份立即清除。服务重启保留有效回执，首次受理新配置时使旧客户端或旧安装列表的未完成流程失效。主机端的 PKCE、确认和首次写入机制不变。
+
+本地验证在 `integrations/mobile-relay/cloudflare` 运行 `npm ci`、`npm test` 和 `npm run check`。Miniflare 使用独立的 Pages 和 Worker 模块、临时 SQLite、合成安装与模拟授权结果，不跟随外部登录跳转。测试包括预览、错浏览器、拒绝、并发领取、取消后冲突、过期、SQLite 重启、配置变更和无配置时关闭授权。Wrangler 只进行构建和部署预检。未用真实同花顺客户端、微信或账本。
