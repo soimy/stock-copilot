@@ -164,3 +164,77 @@ with TestClient(args[0], base_url=config['origin']) as c:
     assert c.post('/start').status_code == 401
     assert c.post('/mcp').status_code == 404
 """], cwd=tmp_path, check=True)
+
+
+def test_swapped_links_callbacks_and_matching_digits(client, monkeypatch):
+    c = client
+    a, mine, url_a = start(c)
+    b, other, url_b = start(c)
+    # Each phone opens the other user's link. Simulate two independent cookie jars.
+    def open_link(url):
+        c.cookies.clear()
+        jump = c.post(url, headers=ORIGIN)
+        assert jump.status_code == 303
+        return c.cookies.get(relay.COOKIE)
+
+    phone_a, phone_b = open_link(url_b), open_link(url_a)
+    assert phone_a != phone_b
+    failed(c.get(url_b))
+
+    def visit(cookie, params):
+        c.cookies.clear()
+        c.cookies.set(relay.COOKIE, cookie)
+        return c.get(relay.CALLBACK, params=params)
+
+    result_a = dict(state=b["state"], code="from-phone-a")
+    result_b = dict(state=a["state"], code="from-phone-b")
+    failed(visit(phone_a, result_b))
+    failed(visit(phone_b, result_a))
+    digits = iter([123, 123, 456])
+    monkeypatch.setattr(relay.secrets, "randbelow", lambda _: next(digits))
+    assert visit(phone_a, result_a).headers["location"] == "/done"
+    assert "核对授权 00000123" in c.get("/done").text
+    assert visit(phone_b, result_b).headers["location"] == "/done"
+    assert "核对授权 00000456" in c.get("/done").text
+    # Neither original DM may collect a code obtained by following a forwarded link.
+    for receipt, phrase in [(mine, "00000123"), (other, "00000456")]:
+        response = c.post("/collect", headers=AUTH, json={**receipt, "phrase":phrase})
+        assert response.status_code == 403 and response.json() == {}
+        assert c.post("/cancel", headers=AUTH, json=receipt).status_code == 200
+
+
+def test_repeated_phrase_collision_discards_only_new_receipt(client, monkeypatch):
+    c = client
+    monkeypatch.setattr(relay.secrets, "randbelow", lambda _: 7)
+    a, mine, first = start(c)
+    b, other, second = start(c)
+    c.post(first, headers=ORIGIN)
+    assert c.get(relay.CALLBACK, params={"state":a["state"], "code":"ok"}).headers["location"] == "/done"
+    c.post(second, headers=ORIGIN)
+    failed(c.get(relay.CALLBACK, params={"state":b["state"], "code":"discarded"}))
+    assert c.post("/collect", headers=AUTH, json={**other, "phrase":"00000007"}).status_code == 404
+    assert c.post("/collect", headers=AUTH, json={**mine, "phrase":"00000007"}).json()["code"] == "ok"
+
+
+@pytest.mark.parametrize("finish", ["cancel", "collect", "guesses"])
+def test_displayed_phrase_stays_reserved_after_removal(client, monkeypatch, finish):
+    c = client
+    a, mine, first = start(c)
+    b, other, second = start(c)
+    digits = iter([7, 7, 8])
+    monkeypatch.setattr(relay.secrets, "randbelow", lambda _: next(digits))
+    c.post(second, headers=ORIGIN)
+    c.get(relay.CALLBACK, params={"state": b["state"], "code": "phone-a"})
+    assert "核对授权 00000007" in c.get("/done").text
+    if finish == "guesses":
+        for _ in range(5):
+            assert c.post("/collect", headers=AUTH, json={**other, "phrase": "00000000"}).status_code == 403
+    else:
+        if finish == "collect":
+            other["phrase"] = "00000007"
+        assert c.post("/" + finish, headers=AUTH, json=other).status_code == 200
+    c.cookies.clear()
+    c.post(first, headers=ORIGIN)
+    c.get(relay.CALLBACK, params={"state": a["state"], "code": "phone-b"})
+    assert "核对授权 00000008" in c.get("/done").text
+    assert c.post("/collect", headers=AUTH, json={**mine, "phrase": "00000007"}).status_code == 403

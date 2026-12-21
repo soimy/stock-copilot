@@ -103,6 +103,8 @@ small{{display:block;color:#526b64;line-height:1.55}}
 def create_relay(config: RelayConfig):
     # One event loop. No await between a state check and its mutation. Restart drops every flow.
     flows: dict[str, Flow] = {}
+    # A phone may still display a phrase after the corresponding DM cancelled or collected it.
+    displayed: set[str] = set()
 
     def lookup(ticket):
         flow = flows.get(ticket)
@@ -187,9 +189,15 @@ def create_relay(config: RelayConfig):
         if "error" in query or not re.fullmatch(r"[!-~]{1,4096}", code):
             flows.pop(ticket)
             return invalid
-        flow.code = code
-        flow.phrase = f"{secrets.randbelow(10**8):08d}"
-        return RedirectResponse("/done", 303)
+        for _ in range(3):
+            phrase = f"{secrets.randbelow(10**8):08d}"
+            if phrase not in displayed and len(displayed) < 4096:
+                displayed.add(phrase)
+                asyncio.get_running_loop().call_later(300, displayed.discard, phrase)
+                flow.code, flow.phrase = code, phrase
+                return RedirectResponse("/done", 303)
+        flows.pop(ticket)
+        return invalid
 
     async def guard(request, call_next):
         path = request.scope["path"]
