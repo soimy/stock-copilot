@@ -75,6 +75,10 @@ def fields(condition, *, bar=False, depth=0) -> set[str]:
     return names
 
 
+def feeds(names):
+    return {"minute" if name.startswith("bar.") else name.split(".")[0] for name in names}
+
+
 def _time_only(condition, expected=True):
     """Can a clock predicate alone establish this result without market evidence?"""
     op, args = next(iter(condition.items()))
@@ -235,15 +239,13 @@ def check(condition, row, now, since) -> tuple[bool | None, list[dict]]:
         return (None if value is None else not value), evidence
     if op in ("all", "any"):
         decisive = op == "any"
-        result, evidence = not decisive, []
-        for child in args:
-            value, facts = check(child, row, now, since)
-            if value is decisive:
-                return value, facts
-            if value is None:
-                result = None
-            evidence.extend(facts)
-        return result, evidence if result is not None else []
+        children = [check(child, row, now, since) for child in args]
+        # Keep all decisive branches: the first can be cached while another is new.
+        if any(value is decisive for value, _ in children):
+            return decisive, [fact for value, facts in children if value is decisive for fact in facts]
+        if any(value is None for value, _ in children):
+            return None, []
+        return not decisive, [fact for _, facts in children for fact in facts]
     if op == "time_in":
         clock = now.astimezone(CN_TZ).strftime("%H:%M")
         return any(start <= clock < end for start, end in args), []

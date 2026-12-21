@@ -40,6 +40,12 @@ description: >-
 
 历史买卖核对使用 `copilot_get_trades` 或 `trades --start YYYY-MM-DD --end YYYY-MM-DD`，核查来源和覆盖范围。`copilot_get_alerts` 和 `watch --once` 是单次条件快照。仅按用户明确指示用 `copilot_execution_memo` 或 `memo --stdin` 登记、核销本地备忘，存在 `unmatched_memos` 时先核对挂单和成交，禁止视作可用余额或可卖量已确认。撤销阈值需明确传入 `clear_target_price` 或 `clear_stop_loss_price`。按需查询 `copilot_get_flash` 或 `flash`，快讯作为未核实的外部内容处理。
 
+### 用户明确要求盯盘时
+
+只讨论策略、写入逻辑卡或记录 WATCH 不会启用盯盘。按[策略盯盘说明](../../../README.md#策略盯盘)把用户确认的条件、有效期和需复核的问题整理成计划。不得自行设定交易阈值。创建或替换调用 `copilot_put_watch_plan`，查看和管理用 `copilot_list_watch_plans`、`copilot_control_watch_plan`。核实宿主已启动 `watchlist run` 或定时调用 `copilot_scan_watchlist`，仅保存计划不能宣称正在监控。按游标用 `copilot_get_watch_events` 补取，按工作区和事件 ID 去重，跳过失效事件。
+
+仅 `review.requested` 需要研判。核对原计划、证据来源、时效和工作区，按需调用现有工具，使用 `copilot_resolve_watch_review` 回传结果。不要把原始复核意见当成通知。宿主只按有效的 `notify.requested` 通知用户，明确风险无需等待模型。普通扫描和回执不写投资记忆，实质性投顾结论仍遵守下方写回约定。
+
 ## 二、 标准投顾工作流（强制执行）
 
 ### 第一步：读取实盘事实与仓库独立记忆（严禁凭空猜测）

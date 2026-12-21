@@ -254,3 +254,45 @@ def test_watch_batch_excludes_indices_and_unneeded_quotes(monkeypatch, tmp_path)
     pulse.intraday_pulse(tmp_path, symbols, False, True,
                          sources={symbols[0]: {"quote"}, symbols[1]: set()})
     batch.assert_called_once_with(symbols[:1])
+
+
+def test_earlier_guard_does_not_hide_later_guard_release():
+    from stock_copilot.watch.engine import advance, initial
+    plan = example()
+    plan["guards"] = [{"when": {op: ["quote.price", threshold]}, "to": "seek", "notify": "risk"}
+                      for op, threshold in (("gt", 12), ("lt", 10))]
+    p = initial(plan, START)
+    hits = []
+    for i, price in enumerate((9, 13, 9, 9)):
+        at = START + timedelta(seconds=30*i)
+        hits.append(bool(advance(plan, p, quote(at, price), at)))
+    assert hits == [True, True, True, False]
+
+
+def test_cached_true_branch_does_not_hide_new_matching_quote():
+    from stock_copilot.watch.engine import advance, initial
+    plan = example()
+    plan["guards"][0]["when"] = {"all": [
+        {"time_in": [["10:01", "10:30"]]},
+        {"any": [{"lt": ["minute.vwap", 10]}, {"lt": ["quote.price", 9]}]},
+    ]}
+    before = START - timedelta(seconds=30)
+    p = initial(plan, before)
+    minute = {"fresh": True, "vwap": 9.9, "as_of": "2026-12-21T10:00:00+08:00"}
+    assert not advance(plan, p, dict(quote(before, 10.5), minute=minute), before)
+    result = advance(plan, p, dict(quote(START, 8.9), minute=minute), START)
+    assert result and result["reason"] == "risk"
+
+
+def test_unrequested_shared_feeds_are_not_consumed_before_stage_entry():
+    from stock_copilot.watch.engine import advance, initial
+    plan = example()
+    plan["states"]["confirm"] = {"transitions": [
+        {"when": {"lt": ["minute.vwap", 10]}, "to": "done", "notify": "risk"}
+    ]}
+    p = initial(plan, START)
+    minute = {"fresh": True, "vwap": 9.9, "as_of": "2026-12-21T10:01:00+08:00"}
+    assert not advance(plan, p, dict(quote(START), minute=minute), START)
+    assert "minute" not in p["seen"]
+    later = START + timedelta(seconds=30)
+    assert advance(plan, p, dict(quote(later), minute=minute), later)["reason"] == "risk"

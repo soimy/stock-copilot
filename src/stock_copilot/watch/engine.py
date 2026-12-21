@@ -5,7 +5,7 @@ from secrets import token_hex
 
 from ..market.pulse import LIVE
 from ..market.session import session_at
-from .rules import check, fields
+from .rules import check, feeds, fields
 
 
 def initial(plan, now):
@@ -57,11 +57,13 @@ def _move(plan, p, now, edge, evidence, source=None):
         return _event(plan, p, now, evidence, edge["notify"])
 
 
-def _sample(p, row, now):
+def _sample(p, row, now, sources):
     """Ignore delayed feeds independently. A quote failure must not hide another risk."""
     row = dict(row)
     changed = set()
     for name, limit in (("quote", 20), ("minute", 150), ("levels", None)):
+        if name not in sources:
+            continue
         data = row.get(name, {})
         stamp = data.get("as_of")
         if not stamp or (limit and not data.get("fresh")):
@@ -100,9 +102,10 @@ def advance(plan, p, row, now, result=None):
 
     state = plan["states"][p["state"]]
     since = datetime.fromisoformat(p["entered_at"])
-    row, changed = _sample(p, row, now)
+    names = needed(plan, p, resolving=result is not None)
+    row, changed = _sample(p, row, now, feeds(names))
     missing = []
-    for name in needed(plan, p, resolving=result is not None):
+    for name in names:
         feed, key = name.split(".")
         if feed == "bar":
             if not row["minute"] or not row.get("bars"):
@@ -111,16 +114,20 @@ def advance(plan, p, row, now, result=None):
             missing.append(name)
     p["missing"] = sorted(missing)
     blocked = False
+    winner = None
     for i, guard in enumerate(plan.get("guards", [])):
         hit, evidence = check(guard["when"], row, now, datetime.fromisoformat(plan["valid_from"]))
         if hit is not False:
             blocked = True
         if hit is False and i in p["latched_guards"]:
             p["latched_guards"].remove(i)
-        if hit and i not in p["latched_guards"] and _new_evidence(evidence, changed):
+        # Evaluate every release even if an earlier rule won this scan.
+        if not winner and hit and i not in p["latched_guards"] and _new_evidence(evidence, changed):
             p["latched_guards"].append(i)
             source = {"when": guard["when"], "since": plan["valid_from"], "state": p["state"], "guard": i}
-            return _move(plan, p, now, guard, evidence, source)
+            winner = guard, evidence, source
+    if winner:
+        return _move(plan, p, now, *winner)
 
     if "timeout" in state:
         seconds = state["timeout"]["seconds"]

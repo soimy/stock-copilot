@@ -3,13 +3,12 @@
 from ..market.dossier import MarketDossierService
 from ..market.pulse import intraday_pulse
 from ..market.session import trading_days
+from .rules import feeds
 
 
 def fetch(requests):
     cache = MarketDossierService().cache_dir
-    sources = {symbol: {name.split(".")[0] if not name.startswith("bar.") else "minute"
-                        for name in fields}
-               for symbol, fields in requests.items()}
+    sources = {symbol: feeds(names) for symbol, names in requests.items()}
     symbols = sorted(sources)
     rows = {}
     for start in range(0, len(symbols), 100):

@@ -31,6 +31,7 @@ class AuthError(Exception):
 class Workspace:
     root: Path
     user_id: str
+    key_version: bytes = field(default=b"", repr=False)
 
     @property
     def mode(self) -> str:
@@ -130,7 +131,13 @@ class KeyStore:
         directory = self.root / "users" / uid
         if directory.is_symlink() or directory.parent.is_symlink():
             raise AuthError("工作区路径异常")
-        return Workspace(directory, uid)
+        return Workspace(directory, uid, hashlib.sha256(digest).digest())
+
+    def still_authorized(self, ws: Workspace) -> bool:
+        """Check an asynchronous delivery against the original key generation."""
+        with self._db() as db:
+            row = db.execute("SELECT digest FROM api_keys WHERE user_id=?", (ws.user_id,)).fetchone()
+        return bool(row and row[0] and hashlib.sha256(row[0]).digest() == ws.key_version)
 
 
 # The SDK copies ContextVars into synchronous tool workers. Never default an

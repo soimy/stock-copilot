@@ -200,7 +200,17 @@ def _watch_call(fn, *args):
         return {"error": str(exc)}
 
 
-@mcp.tool(description="仅按用户明确要求创建盯盘计划，替换须同时指定计划 ID 和版本。同一请求重试沿用 request_id。保存后须由宿主启动扫描。")
+@mcp.tool(description=(
+    "仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。"
+    "plan 必填 symbol、valid_from 和 valid_until（带时区 ISO 时间）、initial（初始阶段名）、states（阶段名到对象）。"
+    '行情阶段示例 {"transitions":[{"when":{"lte":["quote.price",9.6]},"to":"end","notify":"risk"}]}，'
+    '结束阶段 {"terminal":true}。可选 guards 为优先跳转数组。阶段可设 timeout={"seconds":120,"to":"end"}。'
+    "复核阶段须有 question、timeout 和 on_result，后者把 CONFIRMED、WAIT、INVALIDATED、INSUFFICIENT_DATA "
+    "各映射为含 to 的跳转，仅 CONFIRMED 可附 notify=opportunity。"
+    "条件支持 all/any/not、time_in、lt/lte/gt/gte/eq/between、consecutive_1m。"
+    "可用 quote.price/change_pct/etf_premium_discount_pct、minute.vwap/volume_5m_vs_prior/change_{5,15,30}m_pct、"
+    "levels.high/low、连续分钟条件中的 bar.close/vwap。数值仅作示例，阈值以用户确认为准。"
+))
 def copilot_put_watch_plan(
     request_id: str, plan: dict[str, Any], plan_id: str | None = None, revision: StrictInt | None = None,
 ) -> dict[str, Any]:
@@ -219,7 +229,7 @@ def copilot_control_watch_plan(
     return _watch_call(watch.control, plan_id, revision, action)
 
 
-@mcp.tool(description="只扫描一次当前工作区盯盘计划，保存进度并返回本轮新事件。不下单、不自动通知。")
+@mcp.tool(description="扫描一次并保存进度。review.requested 需复核，notify.requested 由宿主转达。已配置 Webhook 时会投递事件，按 event_id 去重。")
 def copilot_scan_watchlist() -> dict[str, Any]:
     return _watch_call(watch.scan)
 

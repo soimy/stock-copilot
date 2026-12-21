@@ -28,7 +28,7 @@
 
 ### 第三批 · 回调和验收
 
-- [ ] 在 `tests/test_watch_webhook.py` 以模拟接收端测试签名、超时、重试、撤权、过期、目标变化和重启。运行 `uv run --locked pytest -q tests/test_watch_webhook.py`。
-- [ ] 在 `src/stock_copilot/watch/webhook.py` 实现工作区私有配置、预先批准的 HTTPS 目标、签名及有界异步投递。扫描与复核提交后调度，失败按相同 ID 退避重试。不得接受来自计划或工具参数的地址和密钥。
-- [ ] 更新 `README.md`、`.agents/skills/stock-copilot/SKILL.md`，给出可运行的调用和恢复方法，核对设计第 6 节验收矩阵。复测旧接口和完整模拟流程。
-- [ ] 完成独立审查与分支整体审查，提交推送并对 main 创建草稿 PR，保留工作树。
+- [x] 在 `tests/test_watch_webhook.py` 以模拟接收端测试签名、超时、重试、撤权、过期、目标变化和重启。运行 `uv run --locked pytest -q tests/test_watch_webhook.py`。
+- [x] 在 `src/stock_copilot/watch/webhook.py` 和 `src/stock_copilot/watch/transport.py` 实现工作区私有配置、预先批准的 HTTPS 目标、签名及有界异步投递。扫描与复核提交后调度，失败按相同 ID 退避重试。不得接受来自计划或工具参数的地址和密钥。
+- [x] 更新 `README.md`、`.agents/skills/stock-copilot/SKILL.md`，给出可运行的调用和恢复方法，核对设计第 6 节验收矩阵。复测旧接口和完整模拟流程。
+- [x] 完成独立审查与分支整体审查，提交推送并对 main 创建草稿 PR，保留工作树。

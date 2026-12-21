@@ -9,7 +9,7 @@ from ..auth import workspace
 from ..ledger_db import LedgerDatabase
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
-from . import engine, market
+from . import engine, market, webhook
 from .rules import RESULTS, validate_plan
 
 _SCHEMA = """
@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS watch_events(
     cursor INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
     plan_id TEXT NOT NULL REFERENCES watch_plans(plan_id), body TEXT NOT NULL,
     closed TEXT, resolution TEXT);
+CREATE TABLE IF NOT EXISTS watch_deliveries(
+    cursor INTEGER PRIMARY KEY REFERENCES watch_events(cursor), binding BLOB,
+    attempts INTEGER NOT NULL DEFAULT 0, due REAL, error TEXT);
+CREATE INDEX IF NOT EXISTS watch_due ON watch_deliveries(due) WHERE due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS watch_open ON watch_events(plan_id) WHERE closed IS NULL;
 """
 
@@ -65,7 +69,7 @@ def _view(pid, revision, plan, p):
     status = p["status"]
     if status in ("active", "paused") and at >= datetime.fromisoformat(plan["valid_until"]):
         status = "expired"
-    return {"plan_id": pid, "revision": revision, "plan": plan, "status": status,
+    return {"plan_id": pid, "revision": revision, "plan": plan, "status": status, "delivery_error": None,
             "state": p["state"], "entered_at": p["entered_at"], "last_scan": p.get("last_scan"),
             "as_of": p["seen"], "missing": p.get("missing", []), "last_error": p.get("last_error"),
             "pending": p["pending"] if p.get("deadline", "") > at.isoformat() else None}
@@ -81,6 +85,12 @@ def plans(plan_id=None):
         rows = [_get(db, plan_id)] if plan_id is not None else db.execute("SELECT * FROM watch_plans")
         items = [_view(r["plan_id"], r["revision"], json.loads(r["plan"]), json.loads(r["progress"]))
                  for r in rows]
+        errors = dict(db.execute("""SELECT plan_id,error FROM watch_deliveries JOIN watch_events USING(cursor)
+                                  WHERE error IS NOT NULL AND closed IS NULL
+                                  AND json_extract(body,'$.expires_at')>? ORDER BY cursor""",
+                                 (now().isoformat(),)))
+        for item in items:
+            item["delivery_error"] = errors.get(item["plan_id"])
         return {"plans": items, "latest_cursor": _latest(db)}
 
 
@@ -205,6 +215,7 @@ def _apply(db, row, quotes, at, result=None):
                       AND json_extract(body,'$.reason')='opportunity'""", (pid,))
     cursor = db.execute("INSERT INTO watch_events(event_id,plan_id,body) VALUES(?,?,?)",
                         (event["event_id"], pid, _json(event))).lastrowid
+    webhook.enqueue(db, cursor)
     return [dict(event, cursor=cursor)]
 
 
@@ -243,6 +254,7 @@ def scan():
             emitted = [e for e in emitted if at < datetime.fromisoformat(e["expires_at"])
                        and db.execute("SELECT 1 FROM watch_events WHERE cursor=? AND closed IS NULL",
                                       (e["cursor"],)).fetchone()]
+        webhook.schedule()
         return {"events": emitted, "session": session_at(at), "scanned": scanned,
                 "conflicts": len(conflicts), "latest_cursor": _latest(db)}
 
@@ -292,5 +304,6 @@ def resolve(event_id, revision, result, rationale):
                 response = {"status": "resolved", "events": emitted}
                 record = _json({"result": result, "rationale": rationale, "response": response})
                 db.execute("UPDATE watch_events SET resolution=? WHERE event_id=?", (record, event_id))
-                return response
+            webhook.schedule()
+            return response
         raise WatchError("盯盘状态已更新，请重试复核")
