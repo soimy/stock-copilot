@@ -594,8 +594,13 @@ def run_watchlist(cred: Credentials, args: argparse.Namespace) -> int:
     def stream(cursor):
         if cursor is None:
             cursor = invoke(api.copilot_list_watch_plans)["latest_cursor"]
+        calendar_unknown = False
         while True:
             summary = invoke(api.copilot_scan_watchlist)
+            unknown = summary["session"] == "CALENDAR_UNKNOWN"
+            if unknown and not calendar_unknown:
+                print("CALENDAR_UNKNOWN 交易日历不可用，已暂停行情判断，请检查日历覆盖范围。", file=sys.stderr, flush=True)
+            calendar_unknown = unknown
             while cursor < summary["latest_cursor"]:
                 page = invoke(api.copilot_get_watch_events, after=cursor)
                 for event in page["events"]:

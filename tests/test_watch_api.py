@@ -204,3 +204,25 @@ def test_remote_plan_validation_reports_business_error(command, monkeypatch, sdk
         command("pause", "--plan-id", created["plan_id"], "--revision", "2")
     with pytest.raises(ValueError, match="计划有效期"):
         command("put", "--stdin", request_id="bad", plan=dict(example(), valid_until=example()["valid_from"]))
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_calendar_unknown_warns_once_per_outage_without_polluting_jsonl(remote, sdk_remote, monkeypatch, capsys):
+    from stock_copilot.market import session
+    if remote:
+        monkeypatch.setenv("STOCK_COPILOT_API_KEY", KeyStore().issue()["api_key"])
+        monkeypatch.setenv("STOCK_COPILOT_SERVER", "http://127.0.0.1:8000/mcp")
+    days = []
+    monkeypatch.setattr(session, "trading_days", lambda: days)
+    phases = iter([[], [START.strftime("%Y%m%d")], [], None])
+    def next_tick(seconds):
+        new_days = next(phases)
+        if new_days is None:
+            raise KeyboardInterrupt
+        days[:] = new_days
+    monkeypatch.setattr(cli.time, "sleep", next_tick)
+    with pytest.raises(KeyboardInterrupt):
+        invoke("run", "--interval", "12")
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err.count("CALENDAR_UNKNOWN") == 2

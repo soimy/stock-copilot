@@ -182,12 +182,16 @@ def events(after=0, limit=100):
                 "next_cursor": page[-1]["cursor"] if page else after}
 
 
+def _snapshot(row):
+    return dict(row, plan=json.loads(row["plan"]), progress=json.loads(row["progress"]))
+
+
 def _collect(rows, result=None):
     at = now()
     needs = {}
     if session_at(at) in LIVE:
         for r in rows:
-            plan, p = json.loads(r["plan"]), json.loads(r["progress"])
+            plan, p = r["plan"], r["progress"]
             if (p["status"] == "active" and datetime.fromisoformat(plan["valid_from"]) <= at
                     < datetime.fromisoformat(plan["valid_until"])):
                 needs.setdefault(plan["symbol"], set()).update(engine.needed(plan, p, result))
@@ -196,14 +200,21 @@ def _collect(rows, result=None):
 
 def _apply(db, row, quotes, at, result=None):
     pid = row["plan_id"]
-    plan, p = json.loads(row["plan"]), json.loads(row["progress"])
+    plan, p = row["plan"], row["progress"]
     pending = p["pending"]
     event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, result)
     if result is None and p["status"] != "expired":
         p["last_error"] = "部分行情不可用" if p.get("missing") else None
         if not p["last_error"]:
             p["last_scan"] = at.isoformat()
-    db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=?", (_json(p), pid))
+    # Every lifecycle change increments seq. A stale snapshot must not touch events.
+    updated = db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=? AND seq=?",
+                         (_json(p), pid, row["seq"]))
+    if not updated.rowcount:
+        return None
+    if p["status"] == "expired":
+        _close(db, pid, "expired")
+        return []
     if pending and pending != p["pending"]:
         db.execute("UPDATE watch_events SET closed=? WHERE event_id=?",
                    ("resolved" if result else "superseded", pending))
@@ -221,31 +232,38 @@ def _apply(db, row, quotes, at, result=None):
 
 def scan():
     with _db() as db:
-        rows = db.execute("SELECT * FROM watch_plans WHERE json_extract(progress,'$.status')='active'").fetchall()
+        rows = [_snapshot(r) for r in db.execute(
+            "SELECT * FROM watch_plans WHERE json_extract(progress,'$.status')='active'")]
         emitted = []
         scanned = 0
         for attempt in range(2):
             quotes = _collect(rows)
-            conflicts = []
+            recheck = {}
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 workspace()
                 at = now()
+                session = session_at(at)
                 for row in rows:
-                    current = _get(db, row["plan_id"])
-                    if current["seq"] != row["seq"]:
-                        if json.loads(current["progress"])["status"] == "active":
-                            conflicts.append(current)
+                    plan = row["plan"]
+                    expired = at >= datetime.fromisoformat(plan["valid_until"])
+                    if not expired and session not in LIVE:
                         continue
-                    plan = json.loads(row["plan"])
-                    if at >= datetime.fromisoformat(plan["valid_until"]):
-                        _close(db, row["plan_id"], "expired")
-                    elif (plan["symbol"] not in quotes or session_at(at) not in LIVE
-                          or at < datetime.fromisoformat(plan["valid_from"])):
+                    ready = plan["symbol"] in quotes and at >= datetime.fromisoformat(plan["valid_from"])
+                    events = _apply(db, row, quotes, at) if expired or ready else None
+                    if events is None:
+                        # A skipped future plan may have been replaced during the fetch.
+                        recheck[row["plan_id"]] = row["seq"]
                         continue
-                    else:
+                    if not expired:
                         scanned += 1
-                    emitted.extend(_apply(db, row, quotes, at))
+                    emitted.extend(events)
+                conflicts = []
+                if recheck:
+                    conflicts = [_snapshot(r) for r in db.execute("""
+                        SELECT p.* FROM json_each(?) AS old JOIN watch_plans p ON p.plan_id=old.key
+                        WHERE p.seq<>old.value AND json_extract(p.progress,'$.status')='active'
+                    """, (_json(recheck),))]
             if not conflicts:
                 break
             rows = conflicts
@@ -255,7 +273,7 @@ def scan():
                        and db.execute("SELECT 1 FROM watch_events WHERE cursor=? AND closed IS NULL",
                                       (e["cursor"],)).fetchone()]
         webhook.schedule()
-        return {"events": emitted, "session": session_at(at), "scanned": scanned,
+        return {"events": emitted, "session": session, "scanned": scanned,
                 "conflicts": len(conflicts), "latest_cursor": _latest(db)}
 
 
@@ -271,8 +289,8 @@ def _review(db, event_id, revision, result, rationale, at):
         if saved["result"] != result or saved["rationale"] != rationale:
             raise WatchError("复核结果冲突")
         return None, saved["response"]
-    current = _get(db, row["plan_id"], revision)
-    if (not event["active"] or json.loads(current["progress"])["pending"] != event_id
+    current = _snapshot(_get(db, row["plan_id"], revision))
+    if (not event["active"] or current["progress"]["pending"] != event_id
             or session_at(at) not in LIVE):
         raise WatchError("复核已失效")
     return current, None
@@ -295,12 +313,12 @@ def resolve(event_id, revision, result, rationale):
                 db.execute("BEGIN IMMEDIATE")
                 workspace()
                 at = now()
-                current, saved = _review(db, event_id, revision, result, rationale, at)
+                _, saved = _review(db, event_id, revision, result, rationale, at)
                 if saved:
                     return saved
-                if current["seq"] != row["seq"]:
-                    continue
                 emitted = _apply(db, row, quotes, at, result)
+                if emitted is None:
+                    continue
                 response = {"status": "resolved", "events": emitted}
                 record = _json({"result": result, "rationale": rationale, "response": response})
                 db.execute("UPDATE watch_events SET resolution=? WHERE event_id=?", (record, event_id))

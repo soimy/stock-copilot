@@ -281,3 +281,57 @@ def test_only_confirmation_fetches_source_but_all_results_check_risk(watch, monk
     assert requests == [{e["symbol"]: fields}]
     if result != "CONFIRMED":
         assert not store.plans(e["plan_id"])["plans"][0]["missing"]
+
+
+def test_quiet_scan_decodes_each_snapshot_once_without_per_plan_reads(watch, monkeypatch):
+    import json
+    from unittest.mock import Mock
+    store, clock = watch
+    for i in range(100):
+        store.put(str(i), example())
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 12) for s in needs})
+    reads = Mock(wraps=store._get)
+    codec = Mock(wraps=json)
+    monkeypatch.setattr(store, "_get", reads)
+    monkeypatch.setattr(store, "json", codec)
+    summary = store.scan()
+    assert summary["scanned"] == 100 and not summary["events"]
+    assert (codec.loads.call_count, reads.call_count) == (200, 0)
+
+
+def test_stale_expiry_cannot_close_replacement_event(watch, monkeypatch):
+    store, clock = watch
+    plan = dict(example(), valid_until=(START + timedelta(seconds=10)).isoformat())
+    pid = store.put("old", plan)["plan_id"]
+    fetch = store.market.fetch
+    def replace(needs):
+        monkeypatch.setattr(store.market, "fetch", fetch)
+        store.put("new", dict(example(), initial="review"), pid, 1)
+        clock[0] += timedelta(seconds=12)
+        assert store.scan()["events"][0]["revision"] == 2
+        return fetch(needs)
+    monkeypatch.setattr(store.market, "fetch", replace)
+    assert not store.scan()["events"]
+    event, = store.events()["events"]
+    assert event["active"] and event["revision"] == 2
+    assert store.plans(pid)["plans"][0]["pending"] == event["event_id"]
+
+
+def test_replacement_can_start_while_another_symbol_is_being_fetched(watch, monkeypatch):
+    store, clock = watch
+    store.put("current", example())
+    plan = dict(example(), symbol="600002.SH")
+    future = dict(plan, valid_from=(START + timedelta(hours=1)).isoformat())
+    pid = store.put("future", future)["plan_id"]
+    requests = []
+    def fetch(needs):
+        requests.append(list(needs))
+        if len(requests) == 1:
+            store.put("immediate", plan, pid, 1)
+        return {s: quote(clock[0], 9 if s == plan["symbol"] else 12) for s in needs}
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    result = store.scan()
+    assert requests == [["600001.SH"], ["600002.SH"]]
+    assert result["scanned"] == 2 and not result["conflicts"]
+    event, = result["events"]
+    assert (event["plan_id"], event["revision"], event["reason"]) == (pid, 2, "risk")

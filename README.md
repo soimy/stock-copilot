@@ -150,7 +150,7 @@ stock-copilot watchlist list
 stock-copilot watchlist run --interval 30
 ```
 
-**运行与恢复。** 最后一条命令在前台持续扫描，最短间隔 12 秒。无事件时标准输出静默，有事件时每行输出一条 JSON。默认从启动时的最新游标开始。宿主保存已处理的连续游标，重启时加 `--after 41` 从下一条补取。也可定时调用单次扫描，使用 `events` 读取其他进程产生的事件，按 `has_more` 和 `next_cursor` 分页。宿主停止调度后无新扫描，检查 `last_scan`、`missing`、`last_error` 和 `delivery_error`。两次采样之间的短暂触及可能漏掉。日历未知时暂停判断。
+**运行与恢复。** 最后一条命令在前台持续扫描，最短间隔 12 秒。无事件时标准输出静默，有事件时每行输出一条 JSON。默认从启动时的最新游标开始。宿主保存已处理的连续游标，重启时加 `--after 41` 从下一条补取。也可定时调用单次扫描，使用 `events` 读取其他进程产生的事件，按 `has_more` 和 `next_cursor` 分页。宿主停止调度后无新扫描，检查 `last_scan`、`missing`、`last_error` 和 `delivery_error`。两次采样之间的短暂触及可能漏掉。日历未知时暂停判断。单次扫描返回 `session=CALENDAR_UNKNOWN`，前台循环在每次进入该状态时向标准错误输出一次诊断，标准输出仍只包含 JSONL 事件。
 
 **规则。** [完整多阶段示例和接口契约](docs/superpowers/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
 
