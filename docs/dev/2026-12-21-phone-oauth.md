@@ -51,7 +51,7 @@
 
 ## 第五阶段 · Name.com 子域名与 Cloudflare 回执服务
 
-选择 [Pages 外部子域名 CNAME](https://developers.cloudflare.com/pages/configuration/custom-domains/)，保留根域名的 Name.com 托管。公网探针已验证 `stock.nanoo.app` 指向 `stock-nano.pages.dev`。北京时间 2026-12-21 18:07–18:10 通过 Globalping 重复三轮 HTTPS GET，16 个大陆省级地区、23 城。189 次中的 2 次探针离线，另有 180 次证书、HTTP 200、响应头和正文均通过。IPv4 为 121/124，IPv6 为 59/63。仅 165 次在 5 秒内通过。未覆盖全部地区，不能推断微信、同花顺或持续可用性。公网上线内容仍只有探针。
+选择 [Pages 外部子域名 CNAME](https://developers.cloudflare.com/pages/configuration/custom-domains/)，保留根域名的 Name.com 托管。公网探针已验证 `stock.nanoo.app` 指向 `stock-nano.pages.dev`。北京时间 2026-12-21 18:07–18:10 通过 Globalping 重复三轮 HTTPS GET，16 个大陆省级地区、23 城。189 次中的 2 次探针离线，另有 180 次证书、HTTP 200、响应头和正文均通过。IPv4 为 121/124，IPv6 为 59/63。仅 165 次在 5 秒内通过。未覆盖全部地区，不能推断微信、同花顺或持续可用性。此轮测试时公网仅部署了探针。
 
 [Cloudflare 实现](../../integrations/mobile-relay/cloudflare/)保持原协议。Pages 高级模式保留首页和探针，只有精确的自有 HTTPS 域名可以通过生产绑定将允许的路径送入一个私有 Durable Object。按[官方绑定说明](https://developers.cloudflare.com/pages/functions/bindings/)由单独 Worker 提供对象，禁用该 Worker 的公网入口和可观测日志。使用 [Free 支持的 SQLite 后端](https://developers.cloudflare.com/durable-objects/platform/pricing/)，一个命名对象串行处理短时本地操作，避免并发错领和跨用户短语碰撞。限流、异常响应和第三方请求日志仍须在托管平台核查。
 
@@ -65,4 +65,16 @@
 
 本地联调执行部署手册中的隔离测试。在临时工作区，Python 投资服务使用原有出站客户端构造请求，测试传输层通过标准输入输出把请求交给独立的本地 Pages 和 Durable Object 实例。浏览器请求也走测试传输层，禁止外部跳转。默认 Python 套件继续使用原 ASGI 回调站点。
 
-联调覆盖模拟两名微信用户、好友审批、逐人连接和 S256 核对、短语及确认指令互换、交错领取、两份不同账本的首次保存和回读、取消、停用、投资服务重启、原工作区保护、演练同意和拒绝。独立 Worker 的持久化只用于短时回执，主机重启后仍需重新发起。没有接触真实客户端、账号或账本。公网部署、平台日志检查、蜂窝网络真机演练、真实同花顺注册和跨站回调均待验收。
+联调覆盖模拟两名微信用户、好友审批、逐人连接和 S256 核对、短语及确认指令互换、交错领取、两份不同账本的首次保存和回读、取消、停用、投资服务重启、原工作区保护、演练同意和拒绝。独立 Worker 的持久化只用于短时回执，主机重启后仍需重新发起。没有接触真实客户端、账号或账本。本阶段只做本地验证。公网演练结果见下文。
+
+## 第七阶段 · 公网模拟回调
+
+2026-12-21 北京时间 22:32 至 22:34，在 `d53ee1c` 上完成[演练部署](../cloudflare-mobile.md)。原 Pages 项目仅更新生产版本，保留首页、探针和此前成功的回滚版本。生产环境的 `RECEIPTS` 绑定指向新建的 SQLite 型 Durable Object。预览环境未绑定。专用 Worker 禁用公开地址及预览 URL，只配置了 `drill`。未修改 Name.com、原 Worker、日常 OpenClaw 或本人账本。
+
+从本机出站通过公网 HTTPS 做了以下合成验证。没有发送真实 OAuth 请求。
+
+- 自定义域名首页及 `/probe` 返回 200。匿名 POST `/start` 返回 401，`/_worker.js` 和 `/mcp` 返回 404。直接向 Pages 默认域名 POST `/start` 返回 404。
+- 预览链接不设置浏览器 Cookie，错误来源的确认被拒绝。模拟拒绝后票据失效。模拟同意后，本机校验 state 和模拟响应成功，重复领取返回 404。
+- 两个独立 HTTP 客户端互换回调均被拒绝，交换核对数字均返回 403。各自并发领取两次，每组只有一次得到自己的结果，另一次返回 404，结果页随即失效。
+
+回读 Worker 配置未发现启用的可观测日志、Logpush 或尾随消费者。Pages 的生产与预览环境必须共用 `fail_open`，此次保留原值 `true`。真实授权前仍须复核超额时的回退行为、平台日志保留及限流。自动化未验证手机蜂窝网络、微信内置浏览器、真实同花顺跨站回调和两名真实用户的账本隔离。好友入口继续关闭。
