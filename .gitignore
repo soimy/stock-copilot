@@ -53,3 +53,6 @@ build/
 .idea/
 .vscode/
 *.swp
+
+# Local Git worktrees
+/.worktrees/
