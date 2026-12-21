@@ -45,6 +45,8 @@ test("only the provider can confirm the scan, the private session never goes int
   const reply=await bridge.receive(ctx);
   assert.ok(!JSON.stringify(reply).includes(start.session));
   assert.equal(reply.png.toString(),"image");
+  assert.match(reply.text,/好友扫码后.*私聊发「申请」/);
+  assert.ok(!reply.text.includes("opaque"));
   assert.equal(events.length,1);
   assert.equal(events[0].text,"邀请");
   assert.equal(await confirmed({account:"guest-bot",sender:"user",token:"private"}),true);

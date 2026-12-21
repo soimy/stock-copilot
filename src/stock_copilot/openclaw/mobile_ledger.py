@@ -24,9 +24,9 @@ from .admission import digest
 from .relay import Nonce, Registration
 
 VERBS = {"初始化进度", "继续初始化", "账本进度", "授权账本", "核对授权", "确认账本", "账户不符", "取消账本"}
-UNAVAILABLE = "手机账本授权尚未开放。请勿发送同花顺密码、验证码或回调链接。"
+UNAVAILABLE = "手机账本授权尚未开放。请勿发送密码、短信验证码或网页地址。"
 RETRY = "本次接入未完成，请重新发「授权账本」。"
-CHECKING = "正在只读核验，请稍后发「初始化进度」查看结果。"
+CHECKING = "正在核验账户，尚未保存。稍后发「账本进度」查看结果。"
 
 
 class MobileConfig(Registration):
@@ -71,7 +71,8 @@ def summary(flow):
         lines.append(f"{kind}账户 {i}{suffix} · {count} 项持仓 · 券商更新 {stamp}")
     if not position_freshness(flow.report)["positions_recent"]:
         lines.append("券商时间滞后或未知，不能当作当前持仓。")
-    lines.append(f"以上都是你的账户吗？确认后才保存只读授权和首批快照。\n确认账本 {flow.action}\n账户不符 {flow.action}")
+    lines.append("全部是你的账户吗？确认后才保存只读授权和账本。\n只发一行，不确定请选「账户不符」。")
+    lines.extend([f"确认账本 {flow.action}", f"账户不符 {flow.action}"])
     return "\n".join(lines)
 
 
@@ -153,8 +154,8 @@ class MobileLedger:
         except (httpx2.HTTPError, TimeoutError, KeyError, TypeError, ValueError):
             self.drop(flow.state)
             return "暂时无法创建手机授权，请稍后重发「授权账本」。"
-        return ("在 5 分钟内打开下方链接，只在同花顺官网登录。只读查询账户、持仓和当日流水，不会下单。"
-                "回本私聊核对授权，再确认账户才保存。勿转发链接或发送验证码。可发「取消账本」。\n"
+        return ("点下方链接，只在同花顺官网登录。完成后复制整条指令，回这里发送。\n"
+                "请在 5 分钟内确认账户。勿转发链接或发送短信验证码。可发「取消账本」。\n"
                 f"{self.config.origin}/open?ticket={flow.ticket}")
 
     async def verify(self, flow, phrase):
@@ -163,8 +164,15 @@ class MobileLedger:
             if not self.current(flow):
                 self.drop(flow.state)
                 return
-            if response.status_code in (403, 409):
-                flow.error = "尚未授权或短语不匹配，请核对手机结果页。可发「取消账本」重新开始。"
+            if response.status_code == 409:
+                flow.error = "还没收到授权。请先在手机上完成授权，再复制整条指令发回这里。"
+                return
+            if response.status_code == 403:
+                flow.error = "核对数字不匹配。请从你刚打开的结果页重新复制整条指令。"
+                return
+            if response.status_code == 404:
+                flow.error = "本次授权已失效，请重新发「授权账本」。"
+                flow.ticket = ""
                 return
             data = response.raise_for_status().json()
             if data["state"] != flow.state or not re.fullmatch(r"[!-~]{1,4096}", data["code"]):
@@ -209,7 +217,7 @@ class MobileLedger:
                 return "独立投资工作区已连接。" + ledger_status(ws, self.config)
             if verb in {"确认账本", "账户不符"}:
                 if not flow or not flow.action or ref != flow.action:
-                    return "本批次确认无效或已过期，请发「初始化进度」。"
+                    return "本次确认无效或已过期，请发「账本进度」。"
                 self.drop(flow.state)
                 if verb == "账户不符":
                     return "已丢弃本次授权和快照，请核对同花顺登录身份后再发「授权账本」。"
@@ -218,14 +226,16 @@ class MobileLedger:
                         return RETRY
                     publish(flow, lambda: self.session(db, proof) == session)
                 except Exception:
-                    return "首次保存未完成，未替换已有数据。请发「初始化进度」。"
-                return f"已核验并保存 {flow.batch.snapshot_date} 首批账本，下一步是建立投资画像。"
+                    return "首次保存未完成，未替换已有数据。请发「账本进度」。"
+                return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。快照不代表最新持仓。"
         if verb == "取消账本" and not ref:
             await self.cancel()
             return "已取消本次接入，未保存账本。同花顺侧的授权请在官方页面管理。"
         if verb == "授权账本" and not ref and (not flow or (flow.error and not flow.ticket)):
             return await self.start(ws, family)
         if not flow:
+            if verb == "核对授权":
+                return RETRY
             return "独立投资工作区已连接。" + ledger_status(ws, self.config)
         if flow.job:
             return CHECKING
@@ -234,8 +244,14 @@ class MobileLedger:
         if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):
             flow.error = ""
             flow.job = asyncio.create_task(self.verify(flow, ref))
-            return CHECKING
-        return flow.error or "请打开原授权链接，再发结果页上的整条「核对授权」指令。需要重来可发「取消账本」。"
+            # A slow check keeps running. Recheck the original DM's access before showing accounts.
+            done, _ = await asyncio.wait({flow.job}, timeout=2)
+            if not done:
+                return CHECKING
+            if self.pending is not flow:
+                return "本次授权已结束。请发「账本进度」。"
+            return await self.command("账本进度", "", proof)
+        return flow.error or "请打开刚才的链接，授权后复制整条指令发回这里。重试请先发「取消账本」，再发「授权账本」。"
 
 
 def ledger_status(ws, config):
@@ -244,4 +260,4 @@ def ledger_status(ws, config):
                for p in (ws.root / "tzzb.json", ws.db_path)):
             return "已保存首批账本文件。尚未重新同步，不能视为当前持仓。"
         return "工作区已有数据，已停止首次接入。请联系管理员核实。"
-    return "同花顺账本尚未授权。" + ("请发「授权账本」。" if config else UNAVAILABLE)
+    return "同花顺账本尚未授权。发「授权账本」开始只读接入。" if config else UNAVAILABLE

@@ -84,6 +84,11 @@ test("investment login is independent of the administrator and bound to a verifi
     assert.equal((await call({Body})).handled,true);
     assert.match(reply,/请勿发送浏览器地址/);
   }
+  for (const message of [{Body:"00001234"}, {Body:"帮我看看",ReplyToBody:"１２３４５６７８"}, {Body:"20261221"}]) {
+    assert.equal((await call(message)).handled,true);
+    assert.match(reply,/整条指令.*日期/);
+  }
+  assert.equal(await call({Body:"查询 20261221 收盘数据"}),undefined);
   for (const message of [
     {Body:"能帮忙看看吗",ReplyToBody:"https://example.org/open?ticket=test"},
     {Body:null,ReplyToQuoteText:"核对授权 12345678"},

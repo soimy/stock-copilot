@@ -100,6 +100,7 @@ def pilot(tmp_path, monkeypatch, request):
     def phone(send=dm, code="broker-code"):
         message = send("授权账本")
         assert "5 分钟" in message and secret not in message
+        assert "整条指令" in message and "短信验证码" in message and message.count("https://") == 1
         url = message.splitlines()[-1]
         assert url.startswith(site + "/open?ticket=") and "state" not in url
         jump = browser.post(url, headers={"Origin":site})
@@ -139,11 +140,13 @@ def test_first_ledger_requires_explicit_review(pilot):
     assert not investor_dm(p.client, "bob", "授权账本", token=p.token)
     phrase = p.phone()
     wrong = "核对授权 00000000" if not phrase.endswith("00000000") else "核对授权 00000001"
-    assert "核验" in p.dm(wrong)
+    assert "不匹配" in p.dm(wrong)
     assert "不匹配" in p.progress() and not p.exchanged
-    assert "核验" in p.dm(phrase, event="unique")
+    immediate = p.dm(phrase, event="unique")
     assert "已处理" in p.dm(phrase, event="unique")
     page = p.progress()
+    assert immediate == page == p.dm("账本进度")
+    assert "只发一行" in page and "不确定" in page
     assert "2 个账户" in page and "尾号 6789" in page and "滞后" in page and "0 项持仓" in page
     assert all(s not in page for s in ("123456789", "510001", "private", "broker-code", "模拟宽基"))
     assert not p.users.exists() and len(p.exchanged) == 1
@@ -225,11 +228,39 @@ def test_outage_never_redirects_to_host(pilot):
     assert not pilot.users.exists() and not pilot.exchanged
 
 
+def test_unfinished_and_invalid_authorization_give_distinct_next_steps(pilot):
+    p = pilot
+    assert "授权账本" in p.dm("核对授权 00000000")
+    assert "https://" in p.dm("授权账本")
+    assert "先在手机" in p.dm("核对授权 00000000")
+    assert "已取消" in p.dm("取消账本")
+    phrase = p.phone()
+    wrong = "核对授权 00000000" if not phrase.endswith("00000000") else "核对授权 00000001"
+    for _ in range(5):
+        assert "不匹配" in p.dm(wrong)
+    assert "已失效" in p.dm(phrase)
+    assert "https://" in p.dm("授权账本")
+    assert not p.exchanged and not p.users.exists()
+
+
+def test_cancel_before_immediate_reply_does_not_release_accounts(pilot):
+    p = pilot
+    p.fault = "slow"
+    p.running, p.stopped = threading.Event(), threading.Event()
+    with ThreadPoolExecutor() as pool:
+        reply = pool.submit(p.dm, p.phone())
+        assert p.running.wait(1)
+        assert "已取消" in p.dm("取消账本")
+        assert "本次授权已结束" in reply.result(timeout=2)
+    assert p.stopped.is_set() and not p.users.exists()
+
+
 def test_cancel_in_flight_does_not_republish(pilot):
     p = pilot
     p.fault = "slow"
     p.running, p.stopped = threading.Event(), threading.Event()
-    assert "核验" in p.dm(p.phone())
+    assert p.dm(p.phone()) == mobile.CHECKING
+    assert p.dm("账本进度") == mobile.CHECKING
     assert p.running.wait(2)
     assert "已取消" in p.dm("取消账本")
     assert p.stopped.wait(2)
@@ -318,12 +349,12 @@ def approve_friend(c):
     assert not c.post("/weixin", headers=auth, json=scan).json()["bound"]
     assert "本人连接" in admission(c, "bob", "申请")["text"]
     submitted = admission(c, "bob", "确认申请")["text"]
-    ref, word = re.search(r"申请 (\w+) 已提交。核对词 (\w+)", submitted).groups()
+    ref, word = re.fullmatch(r"申请号 ([a-f0-9]{12}) 核对词 ([a-f0-9]{8})", submitted.splitlines()[-1]).groups()
     assert "未开通" in friend_dm(c, "bob", "投资接入")
     assert "不符" in admission(c, "alice", f"通过 {ref} wrong")["text"]
     assert "已通过" in admission(c, "alice", f"通过 {ref} {word}")["text"]
     result = admission(c, "bob", "进度")["text"]
-    assert "已通过" in result and "初始化进度" in result and "账本" not in result
+    assert "已通过" in result and "投资接入" in result and "初始化进度" in result and "账本" not in result
     assert "投资接入" in friend_dm(c, "bob", "授权账本")
     _, grant = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
     return ref, grant["access_token"]
@@ -343,11 +374,11 @@ def test_interleaved_approved_weixin_investors(pilot, end):
         return friend_dm(c, "bob", text, token, **extra)
 
     a, b = p.phone(), p.phone(friend, "friend-code")
-    assert "核验" in p.dm(b, event="same")
-    assert "核验" in friend(a, event="same")
+    assert "不匹配" in p.dm(b, event="same")
+    assert "不匹配" in friend(a, event="same")
     assert "不匹配" in p.progress() and "不匹配" in p.progress(friend)
     assert not p.exchanged and not p.users.exists()
-    assert "核验" in friend(b) and "核验" in p.dm(a)
+    assert "1 个账户" in friend(b) and "2 个账户" in p.dm(a)
     first, second = p.progress(), p.progress(friend)
     assert "2 个账户" in first and "1 个账户" in second
     mine, other = (re.search(r"确认账本 [a-f0-9]{12}", page)[0] for page in (first, second))

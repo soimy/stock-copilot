@@ -174,7 +174,7 @@ def login(client, name="alice", send=bot, *, bridge="wx", gateway_port=None):
         text = client.post(location, headers=auth).json()["text"]
         assert "http" not in text
         assert client.post(location, headers=auth).status_code == 403
-        phrase = re.search(r"确认连接 ([a-f0-9]+)", text)[1]
+        phrase = re.fullmatch(r"确认连接 ([a-f0-9]{8})", text.splitlines()[-1])[1]
         assert not send(client, other, "确认连接 " + phrase)
         assert "无效" in send(client, name, "确认连接 错误")
         ret = send(client, name, "确认连接 " + phrase)["callback"]

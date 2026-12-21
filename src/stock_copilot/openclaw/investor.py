@@ -91,9 +91,9 @@ class InvestorSettings(RouteKeys):
 
 class InvestorInvites(WeixinInvites):
     consent = "weixin-friend-v1"
-    approved_text = "已通过。请在原私聊发「投资接入」，已连接可发「初始化进度」。"
-    disclosure = ("将向邀请人提交申请。批准后仍须本人连接助理，另行授权同花顺只读查询。"
-                  "核对本人账户并确认后才保存授权和账本。可撤回申请或解绑助理。")
+    approved_text = "已通过。请在助理私聊发「投资接入」。已连接可发「初始化进度」。"
+    disclosure = ("申请将发给邀请人。通过后须本人连接助理，另行授权同花顺只读查询。"
+                  "确认账户后才保存授权和账本。可撤回申请或解绑助理。")
 
     async def disabled(self, actor):
         if ledger := self.admission.ledgers.get(actor):
@@ -102,8 +102,8 @@ class InvestorInvites(WeixinInvites):
 
 class Investor(Provider):
     directory = "openclaw-investor"
-    notice = ("将原微信私聊连接到独立投资工作区，允许助理只读访问该用户的投资账本和投资记忆。"
-              "初始化只向微信返回脱敏核验信息。同花顺另行授权。不会下单。")
+    notice = ("连接后，助理可只读访问你的账本和投资记忆，不会下单。"
+              "微信只显示脱敏核对信息。同花顺需另行授权。")
 
     def bind_peers(self):
         settings = self.settings
@@ -147,7 +147,7 @@ class Investor(Provider):
                 (phrase, route.actor, flow, attempt)).rowcount
         if not changed:
             return JSONResponse({}, 403)
-        return JSONResponse({"text": f"{self.notice}\n5 分钟内发「确认连接 {phrase}」，或发「取消连接」。"})
+        return JSONResponse({"text": f"{self.notice}\n可发「取消连接」。同意请在 5 分钟内单独发送最后一行。\n确认连接 {phrase}"})
 
     async def direct(self, request):
         route = self.trusted(request)
@@ -181,7 +181,7 @@ class Investor(Provider):
                 return {"text": "用户未开通或消息已过期。"}
             if not db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,'direct',NULL)",
                               (actor, digest(message.event), now)).rowcount:
-                return {"text": "消息已处理，请发「初始化进度」。"}
+                return {"text": "消息已处理，请发「账本进度」。"}
             verb, _, ref = message.text.strip().partition(" ")
             if verb == "投资接入" and not ref:
                 self.approved(db, row, "连接", "", now)

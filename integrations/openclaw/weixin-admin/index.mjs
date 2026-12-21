@@ -54,7 +54,9 @@ export default {
       };
       const quoted = [ctx.ReplyToBody, ctx.ReplyToQuoteText].filter(t => typeof t === "string");
       if ([body, ...quoted].some(t => sensitiveUrl.test(t)))
-        return reply("请勿发送浏览器地址。请回原私聊发「取消账本」，再重新授权。");
+        return reply("请勿发送浏览器地址。请在原私聊先发「取消账本」，再发「授权账本」。");
+      if ([body, ...quoted].some(t => /^[0-9０-９]{8}$/u.test(t.trim())))
+        return reply("请勿单发数字或短信验证码。核对账本请从结果页复制整条指令，发回原私聊。查日期请写明问题。");
       if ((!investor && !reserved.test(body) && sensitive(body)) || quoted.some(sensitive))
         return reply("请勿转发核验内容。如需确认，请在原私聊单独发送完整指令，不要引用其他消息。");
       if (!investor && !enabled.has(body) && !reserved.test(body)) return;

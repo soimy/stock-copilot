@@ -162,8 +162,8 @@ class WeixinInvites:
             ref, session = secrets.token_hex(6), secrets.token_hex(32)
             db.execute("INSERT INTO wx_invites(ref,owner,session_hash,expires) VALUES(?,?,?,?)",
                        (ref, self.owner, digest(session), now + 300))
-            return {"text": f"邀请 {ref}，一人一码，最多 5 分钟有效。请仅转给指定朋友。"
-                            f"过期请发「重发 {ref}」。",
+            return {"text": f"邀请 {ref}，只把这张邀请二维码私发给指定好友。最多 5 分钟有效。"
+                            f"过期发「重发 {ref}」。",
                     "start": {"session": session, "expires": now + 300}}
         if words == ["待处理"]:
             rows = db.execute("SELECT ref FROM wx_invites JOIN applications USING(ref) "
@@ -224,7 +224,7 @@ class WeixinInvites:
             return "邀请已过期，请重新获取邀请。"
         if words == ["申请"]:
             db.execute("UPDATE wx_invites SET explained=1 WHERE ref=?", (ref,))
-            return self.disclosure + "请勿发送密码或验证码。同意请发「确认申请」。"
+            return self.disclosure + "\n请勿发送密码或短信验证码。同意请发「确认申请」。"
         if not row["explained"] or words != ["确认申请"]:
             return "请发「申请」阅读说明。"
         phrase = secrets.token_hex(4)
@@ -232,5 +232,5 @@ class WeixinInvites:
         db.execute("INSERT INTO applications(ref,actor,status,created,consent) VALUES(?,?,'pending',?,?)",
                    (ref, actor, now, self.consent))
         _notice(db, ref, self.owner, "pending", self.prompt(ref))
-        return (f"申请 {ref} 已提交。核对词 {phrase}，请通过原好友聊天告知邀请人，"
-                f"勿发到群聊。可发「进度」或「撤回 {ref}」。")
+        return (f"已提交。请把最后一行私发给邀请人，勿发到群聊。\n可发「进度」或「撤回 {ref}」。\n"
+                f"申请号 {ref} 核对词 {phrase}")

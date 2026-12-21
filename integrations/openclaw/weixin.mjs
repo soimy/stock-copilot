@@ -80,7 +80,7 @@ export function createWeixinInvites({port, secret, startBinding, routes, deliver
           throw new Error("No valid binding QR");
         }
         const png = Buffer.from(await renderQrPngBase64(content), "base64");
-        return {text: text + " 扫码后请在新私聊发「申请」。", png};
+        return {text: text + "\n请提醒好友扫码后，在新开的助理私聊发「申请」。", png};
       } catch {
         return {text: "未能签发绑定码。请确认微信官方授权状态后重新邀请。"};
       }
