@@ -168,3 +168,83 @@ test("DM consent keeps the authorization request and callback on the two pinned 
     assert.equal(direct.arguments[1].redirect,"error");
   }
 });
+
+test("two verified routes use distinct bridges and requester tokens, only owner may approve", async t => {
+  const dir = mkdtempSync(join(tmpdir(),"stock-friends-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const investorFile = join(dir,"investor.json"), bridgeFile = join(dir,"admin.json");
+  const mod = join(dir,"identity.mjs");
+  writeFileSync(mod, `
+    export const requesterMcpOAuthIdentity = (name, url, src) => ({principal:"requester",
+      token:[name,src.agentAccountId,src.requesterSenderId].join("/")});
+    export const resolveMcpOAuthAccessToken = ({identity}) => identity.token;
+  `);
+  const hash = v => createHash("sha256").update(v).digest("hex");
+  const owner = {accountHash:hash("one"),senderHash:hash("Alice"),secret:"a".repeat(43)};
+  const friend = {accountHash:hash("two"),senderHash:hash("Bob"),secret:"b".repeat(43)};
+  const pin = {...owner, friends:[friend], port:31940, gatewayPort:31941, identityModule:mod, oauthModule:mod};
+  const admin = {...owner, secret:"c".repeat(43), port:31940, investorApprovals:true, friends:[friend]};
+  const write = (file, data) => writeFileSync(file, JSON.stringify(data), {mode:0o600});
+  write(investorFile, pin);
+  write(bridgeFile, admin);
+  const server = key => ({url:"http://127.0.0.1:31940/mcp",auth:"oauth",oauth:{identity:"per-requester"},
+    headers:{"X-Stock-Transport":key.repeat(43)}});
+  const name = "stock-investor-" + hash(friend.accountHash + friend.senderHash).slice(0,12);
+  const servers = {"stock-investor":server("x"), [name]:server("y")};
+  const cfg = {gateway:{bind:"loopback",publicOrigin:"http://127.0.0.1:31941"},
+    session:{dmScope:"per-account-channel-peer"},mcp:{servers}};
+  let hook;
+  plugin.register({pluginConfig:{investorFile,bridgeFile},on(_,fn){hook=fn;}});
+  async function call(account,sender,body,extra={}) {
+    let result;
+    const channel = "openclaw-weixin";
+    const ctx = {Provider:channel,OriginatingChannel:channel,ChatType:"direct",AccountId:account,From:sender,
+      To:sender,OriginatingTo:sender,MessageSidFull:"test",Timestamp:Date.now(),Body:body,...extra,
+      SessionKey:`agent:stock-copilot:${channel}:${account}:direct:${sender.toLowerCase()}`};
+    await hook({ctx,sendPolicy:"allow"},{cfg,dispatcher:{
+      sendFinalReply({text}){result=text;return true;},getQueuedCounts(){return {final:1};}}});
+    return result;
+  }
+  const fetch = t.mock.method(globalThis,"fetch",async (url,{headers,body})=>{
+    if (url.endsWith("/mcp")) {
+      const key = headers["X-Stock-Transport"];
+      const expected = key === "x".repeat(43) ? "stock-investor/one/Alice" : name + "/two/Bob";
+      assert.equal(headers.Authorization, "Bearer " + expected);
+      return Response.json({result:{structuredContent:{connected:true,mode:"server",environment:"weixin"}}});
+    }
+    const {account,sender,text} = JSON.parse(body);
+    if (text === "初始化进度") {
+      const first = account === "one";
+      assert.equal(headers.Authorization,"Bearer "+(first?owner:friend).secret);
+      assert.equal(headers["X-Stock-Access-SHA256"], hash([first?"stock-investor":name,account,sender].join("/")));
+      return Response.json({text:sender});
+    }
+    assert.equal(headers.Authorization,"Bearer "+admin.secret);
+    return Response.json({text:"仅审批"});
+  });
+  const progress = (a,b) => call(a,b,"初始化进度");
+  assert.deepEqual(await Promise.all([progress("one","Alice"),progress("two","Bob")]),["Alice","Bob"]);
+  const decision = "通过 012345abcdef deadbeef";
+  assert.equal(await call("one","Alice",decision),"仅审批");
+  assert.equal(fetch.mock.callCount(),5);
+  for (const [a,b] of [["two","Alice"],["one","Bob"],["two","bob"],["unknown","Bob"]])
+    assert.match(await progress(a,b),/仅限/);
+  assert.match(await call("two","Bob",decision),/仅限/);
+  assert.match(await call("one","Alice",decision,{ReplyToId:"x"}),/仅限/);
+  assert.equal(await call("one","Alice","https://example.org/quote?code=600000"),undefined);
+  for (const text of ["今天收到核对词 deadbeef","核对词是 deadbeef","012345abcdef deadbeef","申请号：012345abcdef，deadbeef"]) {
+    assert.match(await call("one","Alice",text),/请勿转发/);
+    assert.match(await call("one","Alice","好的",{ReplyToQuoteText:text}),/请勿转发/);
+  }
+  assert.match(await call("one","Alice","好的",{ReplyToBody:"通过：012345abcdef deadbeef"}),/请勿转发/);
+  assert.match(await call("one","Alice","好的",{ReplyToBody:decision}),/请勿转发/);
+  write(bridgeFile,{...admin,port:31942});
+  assert.match(await call("one","Alice",decision),/暂不可用/);
+  servers[name].enabled=false;
+  assert.match(await progress("two","Bob"),/暂不可用/);
+  delete servers[name];
+  assert.match(await progress("two","Bob"),/暂不可用/);
+  write(investorFile,{...pin,friends:[friend,friend]});
+  assert.match(await progress("one","Alice"),/暂不可用/);
+  assert.equal(fetch.mock.callCount(),5);
+});

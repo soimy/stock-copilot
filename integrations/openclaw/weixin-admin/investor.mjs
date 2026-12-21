@@ -13,13 +13,13 @@ async function post(url, headers, data) {
 }
 
 export async function investorReply(ctx, pin, cfg) {
-  const name = "stock-investor", server = cfg.mcp?.servers?.[name];
+  const name = pin.name ?? "stock-investor", server = cfg.mcp?.servers?.[name];
   const origin = "http://127.0.0.1:" + pin.port;
   const redirectUrl = "http://127.0.0.1:" + pin.gatewayPort + "/oauth/mcp/callback";
   const proof = server?.headers?.["X-Stock-Transport"];
   if (!Number.isInteger(pin.port) || !Number.isInteger(pin.gatewayPort) ||
       cfg.gateway.publicOrigin + "/oauth/mcp/callback" !== redirectUrl ||
-      server?.url !== origin + "/mcp" || server.auth !== "oauth" || server.oauth?.identity !== "per-requester" ||
+      server?.url !== origin + "/mcp" || server.enabled === false || server.auth !== "oauth" || server.oauth?.identity !== "per-requester" ||
       typeof proof !== "string" || proof.length < 32 || typeof pin.secret !== "string" || pin.secret.length < 32 ||
       ctx.Body.length > 256) throw Error("Invalid investor settings");
   const headers = {"X-Stock-Transport":proof};
