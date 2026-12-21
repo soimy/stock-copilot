@@ -1,0 +1,296 @@
+"""Workspace-scoped plan progress and transactional event history."""
+
+import json
+from contextlib import closing, contextmanager
+from datetime import datetime
+from secrets import token_hex
+
+from ..auth import workspace
+from ..ledger_db import LedgerDatabase
+from ..market.pulse import LIVE
+from ..market.session import CN_TZ, session_at
+from . import engine, market
+from .rules import RESULTS, validate_plan
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS watch_plans(
+    plan_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, seq INTEGER NOT NULL,
+    plan TEXT NOT NULL, progress TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watch_requests(
+    request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, response TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watch_events(
+    cursor INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
+    plan_id TEXT NOT NULL REFERENCES watch_plans(plan_id), body TEXT NOT NULL,
+    closed TEXT, resolution TEXT);
+CREATE INDEX IF NOT EXISTS watch_open ON watch_events(plan_id) WHERE closed IS NULL;
+"""
+
+
+class WatchError(ValueError):
+    """Expected plan or lifecycle error safe for the authenticated caller."""
+
+
+def now():
+    return datetime.now(CN_TZ)
+
+
+def _json(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise WatchError("需要非空字符串")
+    return value
+
+
+@contextmanager
+def _db():
+    with closing(LedgerDatabase()._connect()) as db:
+        db.executescript(_SCHEMA)
+        yield db
+
+
+def _get(db, pid, revision=None):
+    row = db.execute("SELECT * FROM watch_plans WHERE plan_id=?", (_text(pid),)).fetchone()
+    if not row:
+        raise WatchError("盯盘计划不存在")
+    if revision is not None and (type(revision) is not int or revision != row["revision"]):
+        raise WatchError("计划版本不匹配")
+    return row
+
+
+def _view(pid, revision, plan, p):
+    at = now()
+    status = p["status"]
+    if status in ("active", "paused") and at >= datetime.fromisoformat(plan["valid_until"]):
+        status = "expired"
+    return {"plan_id": pid, "revision": revision, "plan": plan, "status": status,
+            "state": p["state"], "entered_at": p["entered_at"], "last_scan": p.get("last_scan"),
+            "as_of": p["seen"], "missing": p.get("missing", []), "last_error": p.get("last_error"),
+            "pending": p["pending"] if p.get("deadline", "") > at.isoformat() else None}
+
+
+def _latest(db):
+    return db.execute("SELECT COALESCE(MAX(cursor), 0) FROM watch_events").fetchone()[0]
+
+
+def plans(plan_id=None):
+    with _db() as db, db:
+        db.execute("BEGIN")
+        rows = [_get(db, plan_id)] if plan_id is not None else db.execute("SELECT * FROM watch_plans")
+        items = [_view(r["plan_id"], r["revision"], json.loads(r["plan"]), json.loads(r["progress"]))
+                 for r in rows]
+        return {"plans": items, "latest_cursor": _latest(db)}
+
+
+def _close(db, pid, reason):
+    db.execute("UPDATE watch_events SET closed=? WHERE plan_id=? AND closed IS NULL", (reason, pid))
+
+
+def put(request_id, plan, plan_id=None, revision=None):
+    _text(request_id)
+    if (plan_id is None) != (revision is None):
+        raise WatchError("替换计划须同时指定计划 ID 和版本")
+    try:
+        plan = validate_plan(plan)
+    except ValueError as exc:
+        raise WatchError(str(exc)) from None
+    payload = _json([plan_id, revision, plan])
+    with _db() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute("SELECT * FROM watch_requests WHERE request_id=?", (request_id,)).fetchone()
+        if previous:
+            if previous["payload"] != payload:
+                raise WatchError("请求 ID 已用于其他操作")
+            return json.loads(previous["response"])
+        at = now()
+        if at >= datetime.fromisoformat(plan["valid_until"]):
+            raise WatchError("不能启用过期计划")
+        p = engine.initial(plan, at)
+        if plan_id is None:
+            plan_id, revision = token_hex(16), 1
+            db.execute("INSERT INTO watch_plans VALUES(?,?,0,?,?)",
+                       (plan_id, revision, _json(plan), _json(p)))
+        else:
+            old = _get(db, plan_id, revision)
+            if (json.loads(old["progress"])["status"] == "cancelled"
+                    or at >= datetime.fromisoformat(json.loads(old["plan"])["valid_until"])):
+                raise WatchError("不能替换已取消或过期的计划")
+            revision += 1
+            _close(db, plan_id, "replaced")
+            db.execute("UPDATE watch_plans SET revision=?,seq=seq+1,plan=?,progress=? WHERE plan_id=?",
+                       (revision, _json(plan), _json(p), plan_id))
+        response = _view(plan_id, revision, plan, p)
+        db.execute("INSERT INTO watch_requests VALUES(?,?,?)", (request_id, payload, _json(response)))
+        return response
+
+
+def control(plan_id, revision, action):
+    if type(revision) is not int or action not in ("pause", "resume", "cancel"):
+        raise WatchError("无效的计划操作或版本")
+    with _db() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = _get(db, plan_id, revision)
+        plan, p = json.loads(row["plan"]), json.loads(row["progress"])
+        status = _view(plan_id, revision, plan, p)["status"]
+        if action == "resume" and status == "paused":
+            # Resuming resets the stage, not the evidence or risk latch of this revision.
+            p.update(state=plan["initial"], status="active", step=p["step"] + 1,
+                     entered_at=max(now(), datetime.fromisoformat(plan["valid_from"])).isoformat())
+            p.pop("source", None)
+            p.pop("deadline", None)
+        elif action == "pause" and status == "active":
+            p.update(status="paused", pending=None)
+        elif action == "cancel" and status in ("active", "paused", "completed"):
+            p.update(status="cancelled", pending=None)
+        else:
+            raise WatchError("当前状态不允许此操作")
+        _close(db, plan_id, action)
+        db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=?", (_json(p), plan_id))
+        return _view(plan_id, revision, plan, p)
+
+
+def _read_event(row, at):
+    event = json.loads(row["body"])
+    reason = row["closed"]
+    if not reason and at >= datetime.fromisoformat(event["expires_at"]):
+        reason = "expired"
+    return dict(event, cursor=row["cursor"], active=not reason, inactive_reason=reason)
+
+
+def events(after=0, limit=100):
+    if (type(after) is not int or not 0 <= after < 2**63
+            or type(limit) is not int or not 1 <= limit <= 100):
+        raise WatchError("游标须为非负整数，每页 1 至 100 个事件")
+    with _db() as db:
+        rows = db.execute("SELECT * FROM watch_events WHERE cursor>? ORDER BY cursor LIMIT ?",
+                          (after, limit + 1)).fetchall()
+        at = now()
+        page = [_read_event(r, at) for r in rows[:limit]]
+        return {"events": page, "has_more": len(rows) > limit,
+                "next_cursor": page[-1]["cursor"] if page else after}
+
+
+def _collect(rows, resolving=False):
+    at = now()
+    needs = {}
+    if session_at(at) in LIVE:
+        for r in rows:
+            plan, p = json.loads(r["plan"]), json.loads(r["progress"])
+            if (p["status"] == "active" and datetime.fromisoformat(plan["valid_from"]) <= at
+                    < datetime.fromisoformat(plan["valid_until"])):
+                needs.setdefault(plan["symbol"], set()).update(engine.needed(plan, p, resolving=resolving))
+    return market.fetch(needs) if needs else {}
+
+
+def _apply(db, row, quotes, at, result=None):
+    pid = row["plan_id"]
+    plan, p = json.loads(row["plan"]), json.loads(row["progress"])
+    pending = p["pending"]
+    event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, result)
+    if result is None and p["status"] != "expired":
+        p["last_error"] = "部分行情不可用" if p.get("missing") else None
+        if not p["last_error"]:
+            p["last_scan"] = at.isoformat()
+    db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=?", (_json(p), pid))
+    if pending and pending != p["pending"]:
+        db.execute("UPDATE watch_events SET closed=? WHERE event_id=?",
+                   ("resolved" if result else "superseded", pending))
+    if not event:
+        return []
+    event.update(plan_id=pid, revision=row["revision"])
+    if event.get("reason") == "risk":
+        db.execute("""UPDATE watch_events SET closed='risk' WHERE plan_id=? AND closed IS NULL
+                      AND json_extract(body,'$.reason')='opportunity'""", (pid,))
+    cursor = db.execute("INSERT INTO watch_events(event_id,plan_id,body) VALUES(?,?,?)",
+                        (event["event_id"], pid, _json(event))).lastrowid
+    return [dict(event, cursor=cursor)]
+
+
+def scan():
+    with _db() as db:
+        rows = db.execute("SELECT * FROM watch_plans WHERE json_extract(progress,'$.status')='active'").fetchall()
+        emitted = []
+        scanned = 0
+        for attempt in range(2):
+            quotes = _collect(rows)
+            conflicts = []
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                workspace()
+                at = now()
+                for row in rows:
+                    current = _get(db, row["plan_id"])
+                    if current["seq"] != row["seq"]:
+                        if json.loads(current["progress"])["status"] == "active":
+                            conflicts.append(current)
+                        continue
+                    plan = json.loads(row["plan"])
+                    if at >= datetime.fromisoformat(plan["valid_until"]):
+                        _close(db, row["plan_id"], "expired")
+                    elif (plan["symbol"] not in quotes or session_at(at) not in LIVE
+                          or at < datetime.fromisoformat(plan["valid_from"])):
+                        continue
+                    else:
+                        scanned += 1
+                    emitted.extend(_apply(db, row, quotes, at))
+            if not conflicts:
+                break
+            rows = conflicts
+        # Another writer may have invalidated the first pass while we retried a conflict.
+        if attempt:
+            emitted = [e for e in emitted if at < datetime.fromisoformat(e["expires_at"])
+                       and db.execute("SELECT 1 FROM watch_events WHERE cursor=? AND closed IS NULL",
+                                      (e["cursor"],)).fetchone()]
+        return {"events": emitted, "session": session_at(at), "scanned": scanned,
+                "conflicts": len(conflicts), "latest_cursor": _latest(db)}
+
+
+def _review(db, event_id, revision, result, rationale, at):
+    row = db.execute("SELECT * FROM watch_events WHERE event_id=?", (event_id,)).fetchone()
+    if not row:
+        raise WatchError("复核事件不存在")
+    event = _read_event(row, at)
+    if event["revision"] != revision or event["type"] != "review.requested":
+        raise WatchError("复核类型或版本不匹配")
+    if row["resolution"]:
+        saved = json.loads(row["resolution"])
+        if saved["result"] != result or saved["rationale"] != rationale:
+            raise WatchError("复核结果冲突")
+        return None, saved["response"]
+    current = _get(db, row["plan_id"], revision)
+    if (not event["active"] or json.loads(current["progress"])["pending"] != event_id
+            or session_at(at) not in LIVE):
+        raise WatchError("复核已失效")
+    return current, None
+
+
+def resolve(event_id, revision, result, rationale):
+    _text(event_id)
+    _text(rationale)
+    if type(revision) is not int or _text(result) not in RESULTS:
+        raise WatchError("无效复核结果或版本")
+    with _db() as db:
+        for attempt in range(2):
+            with db:
+                db.execute("BEGIN")
+                row, saved = _review(db, event_id, revision, result, rationale, now())
+            if saved:
+                return saved
+            quotes = _collect([row], resolving=True)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                workspace()
+                at = now()
+                current, saved = _review(db, event_id, revision, result, rationale, at)
+                if saved:
+                    return saved
+                if current["seq"] != row["seq"]:
+                    continue
+                emitted = _apply(db, row, quotes, at, result)
+                response = {"status": "resolved", "events": emitted}
+                record = _json({"result": result, "rationale": rationale, "response": response})
+                db.execute("UPDATE watch_events SET resolution=? WHERE event_id=?", (record, event_id))
+                return response
+        raise WatchError("盯盘状态已更新，请重试复核")

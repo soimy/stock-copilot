@@ -12,10 +12,11 @@ Antigravity, Codex, OpenCode, Windsurf) to:
 from __future__ import annotations
 
 from inspect import signature
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import StrictInt
 
 from .auth import credentials, local_workspace, workspace
 from .config import iso_date
@@ -27,6 +28,7 @@ from .market.risk import portfolio_risk
 from .review import decision_review
 from .sync.tzzb_adapter import trade_history
 from .sync.oauth import BrokerError, token_path
+from .watch import store as watch
 
 
 class PortfolioMCPServer(MCPServer):
@@ -42,7 +44,15 @@ class PortfolioMCPServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         if name in _PORTFOLIO_PARAMS:
             if arguments.keys() - _PORTFOLIO_PARAMS[name]:
-                raise ToolError("工具参数未声明，实时同步不接受日期参数")
+                raise ToolError("工具参数未声明")
+            # The SDK parses JSON strings before validation, including "null" for optional IDs.
+            if "plan" in arguments and not isinstance(arguments["plan"], dict):
+                raise ToolError("plan 必须是对象")
+            if isinstance(arguments.get("revision"), str):
+                raise ToolError("revision 必须是整数")
+            pid = arguments.get("plan_id")
+            if pid is not None and (not isinstance(pid, str) or pid.strip() == "null"):
+                raise ToolError("无效的计划 ID")
             if "snapshot_date" in arguments and arguments.get("sync_first"):
                 raise ToolError("实时同步不能指定日期")
             if arguments.get("snapshot_date") is not None:
@@ -183,11 +193,57 @@ def copilot_get_alerts() -> dict[str, Any]:
     return scan(_service())
 
 
+def _watch_call(fn, *args):
+    try:
+        return fn(*args)
+    except watch.WatchError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool(description="仅按用户明确要求创建盯盘计划，替换须同时指定计划 ID 和版本。同一请求重试沿用 request_id。保存后须由宿主启动扫描。")
+def copilot_put_watch_plan(
+    request_id: str, plan: dict[str, Any], plan_id: str | None = None, revision: StrictInt | None = None,
+) -> dict[str, Any]:
+    return _watch_call(watch.put, request_id, plan, plan_id, revision)
+
+
+@mcp.tool(description="列出当前工作区盯盘计划、阶段、最近扫描情况和待复核事件，可按计划 ID 筛选。")
+def copilot_list_watch_plans(plan_id: str | None = None) -> dict[str, Any]:
+    return _watch_call(watch.plans, plan_id)
+
+
+@mcp.tool(description="暂停、从初始阶段恢复或取消指定版本的盯盘计划。")
+def copilot_control_watch_plan(
+    plan_id: str, revision: StrictInt, action: Literal["pause", "resume", "cancel"],
+) -> dict[str, Any]:
+    return _watch_call(watch.control, plan_id, revision, action)
+
+
+@mcp.tool(description="只扫描一次当前工作区盯盘计划，保存进度并返回本轮新事件。不下单、不自动通知。")
+def copilot_scan_watchlist() -> dict[str, Any]:
+    return _watch_call(watch.scan)
+
+
+@mcp.tool(description="只读补取游标之后的盯盘事件，每页 1 至 100 条。仅 active 为真的事件仍需处理。")
+def copilot_get_watch_events(after: StrictInt = 0, limit: StrictInt = 100) -> dict[str, Any]:
+    return _watch_call(watch.events, after, limit)
+
+
+@mcp.tool(description="回传待复核事件的结果和简短依据。仅按返回的 notify.requested 事件通知用户。")
+def copilot_resolve_watch_review(
+    event_id: str, revision: StrictInt,
+    result: Literal["CONFIRMED", "WAIT", "INSUFFICIENT_DATA", "INVALIDATED"], rationale: str,
+) -> dict[str, Any]:
+    return _watch_call(watch.resolve, event_id, revision, result, rationale)
+
+
 _PORTFOLIO_PARAMS = {
     fn.__name__: signature(fn).parameters.keys()
     for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers,
                copilot_get_intraday_pulse, copilot_get_trades, copilot_get_flash, copilot_get_alerts,
-               copilot_execution_memo, copilot_get_portfolio_risk, copilot_get_decision_review)
+               copilot_execution_memo, copilot_get_portfolio_risk, copilot_get_decision_review,
+               copilot_put_watch_plan, copilot_list_watch_plans, copilot_control_watch_plan,
+               copilot_scan_watchlist, copilot_get_watch_events, copilot_resolve_watch_review)
 }
 
 

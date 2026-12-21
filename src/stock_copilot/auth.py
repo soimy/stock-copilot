@@ -108,11 +108,19 @@ class KeyStore:
             ]
 
     def authenticate(self, key: str | None) -> Workspace:
+        return self.resolver(key)()
+
+    def resolver(self, key: str | None) -> Callable[[], Workspace]:
+        """Allow revalidation after slow operations without retaining the bearer token."""
         if not key or len(key) > 256:
             raise AuthError("缺少或无效的 API Key，请执行 auth login")
+        digest = self._digest(key)
+        return lambda: self._lookup(digest)
+
+    def _lookup(self, digest: bytes) -> Workspace:
         with self._db() as db:
             row = db.execute(
-                "SELECT user_id FROM api_keys WHERE digest=?", (self._digest(key),)
+                "SELECT user_id FROM api_keys WHERE digest=?", (digest,)
             ).fetchone()
         if not row:
             raise AuthError("API Key 无效或已撤销")

@@ -21,10 +21,10 @@
 
 ### 第二批 · 存储和工具
 
-- [ ] 在 `tests/test_watch_store.py`、`tests/test_watch_api.py` 测试无持仓、幂等、暂停恢复、并发旧观测、撤权、分页、JSONL、stdio 和模拟 HTTP。运行 `uv run --locked pytest -q tests/test_watch_store.py tests/test_watch_api.py`。
-- [ ] 在 `src/stock_copilot/watch/store.py` 复用 LedgerDatabase。计划创建、版本更新和复核以请求或事件去重。观测在事务外获取，事务内检查更新序号并写进度和事件，冲突重新取数。按工作区游标补取，已撤销事件只读。
-- [ ] 按设计第 4 节在 `src/stock_copilot/mcp_server.py`、`src/stock_copilot/cli.py` 和 `src/stock_copilot/remote.py` 接入同一套接口。循环输出按启动游标及后续事件追赶，空轮次静默，认证失败停止。
-- [ ] 完成独立审查、全量验证，提交并推送 CLI、MCP 和持久化。
+- [x] 在 `tests/test_watch_store.py`、`tests/test_watch_api.py` 测试无持仓、幂等、暂停恢复、并发旧观测、撤权、分页、JSONL、stdio 和模拟 HTTP。运行 `uv run --locked pytest -q tests/test_watch_store.py tests/test_watch_api.py`。
+- [x] 在 `src/stock_copilot/watch/store.py` 复用 LedgerDatabase。计划创建、版本更新和复核以请求或事件去重。观测在事务外获取，事务内检查更新序号并写进度和事件，冲突重新取数。按工作区游标补取，已撤销事件只读。
+- [x] 按设计第 4 节在 `src/stock_copilot/mcp_server.py`、`src/stock_copilot/cli.py` 接入同一套接口，复用 `src/stock_copilot/remote.py` 的远程调用，在 `auth.py` 和 `http_server.py` 复验授权。循环输出按启动游标及后续事件追赶，空轮次静默，认证失败停止。
+- [x] 完成独立审查、全量验证，提交并推送 CLI、MCP 和持久化。
 
 ### 第三批 · 回调和验收
 

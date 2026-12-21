@@ -1,0 +1,263 @@
+"""Workspace isolation, event replay, optimistic concurrency and review lifecycle."""
+
+from datetime import timedelta
+
+import pytest
+
+from stock_copilot.auth import Credentials, KeyStore, local_workspace
+from test_watch_engine import START, example, observed, quote
+
+
+@pytest.fixture
+def watch(monkeypatch):
+    from stock_copilot.watch import store
+    with local_workspace(Credentials()):
+        clock = [START]
+        monkeypatch.setattr(store, "now", lambda: clock[0])
+        monkeypatch.setattr(store.market, "fetch", lambda needs: {s: observed(clock[0]) for s in needs})
+        yield store, clock
+
+
+def test_idempotent_creation_control_and_replacement(watch):
+    store, clock = watch
+    req = store.put("one", example())
+    assert store.put("one", example()) == req
+    pid = req["plan_id"]
+    assert req["revision"] == 1 and len(store.plans()["plans"]) == 1
+    with pytest.raises(ValueError):
+        store.put("one", dict(example(), symbol="600002"))
+    assert store.control(pid, 1, "pause")["status"] == "paused"
+    assert store.scan()["events"] == []
+    store.control(pid, 1, "resume")
+    store.scan()
+    assert store.plans(pid)["plans"][0]["state"] == "confirm"
+    changed = store.put("two", dict(example(), symbol="600002"), pid, 1)
+    assert changed["revision"] == 2 and changed["state"] == "seek"
+    with pytest.raises(ValueError):
+        store.control(pid, 1, "cancel")
+    store.control(pid, 2, "cancel")
+    with pytest.raises(ValueError):
+        store.control(pid, 2, "resume")
+
+
+def review(watch):
+    store, clock = watch
+    pid = store.put("one", example())["plan_id"]
+    assert store.scan()["events"] == []
+    clock[0] += timedelta(seconds=175)
+    e, = store.scan()["events"]
+    assert e["type"] == "review.requested" and e["plan_id"] == pid
+    assert store.scan()["events"] == []
+    return e
+
+
+def test_resolve_idempotency_pagination_and_replay(watch):
+    store, clock = watch
+    e = review(watch)
+    args = (e["event_id"], 1, "CONFIRMED", "合成证据")
+    result = store.resolve(*args)
+    assert store.resolve(*args) == result
+    assert result["events"][0]["reason"] == "opportunity"
+    with pytest.raises(ValueError):
+        store.resolve(e["event_id"], 1, "WAIT", "no")
+    page = store.events(0, 1)
+    assert page["has_more"] and not page["events"][0]["active"]
+    assert page["next_cursor"] == e["cursor"]
+    page = store.events(page["next_cursor"])
+    assert not page["has_more"] and page["events"][0]["active"]
+    clock[0] += timedelta(minutes=3)
+    assert not store.events(e["cursor"])["events"][0]["active"]
+
+
+def test_expiry_and_cancel_disallow_old_reviews(watch):
+    store, clock = watch
+    e = review(watch)
+    clock[0] += timedelta(seconds=120)
+    with pytest.raises(ValueError):
+        store.resolve(e["event_id"], 1, "CONFIRMED", "too late")
+    assert store.scan()["events"] == []
+    assert store.plans()["plans"][0]["state"] == "cooldown"
+    store.control(e["plan_id"], 1, "cancel")
+    assert not store.events()["events"][0]["active"]
+
+
+def test_unheld_shared_symbol_scan_and_cross_workspace(watch, monkeypatch):
+    store, clock = watch
+    e = review(watch)
+    store.put("two", example())
+    calls = []
+    def crash(needs):
+        calls.append(needs)
+        return {s: quote(clock[0], 9) for s in needs}
+    monkeypatch.setattr(store.market, "fetch", crash)
+    clock[0] += timedelta(seconds=15)
+    result = store.scan()
+    assert len(result["events"]) == 2 and all(x["reason"] == "risk" for x in result["events"])
+    assert len(calls) == 1 and list(calls[0]) == ["600001.SH"]
+    with pytest.raises(ValueError):
+        store.resolve(e["event_id"], 1, "CONFIRMED", "too late")
+    with local_workspace(Credentials(KeyStore().issue()["api_key"])):
+        assert not store.events()["events"] and not store.plans()["plans"]
+        with pytest.raises(ValueError):
+            store.control(e["plan_id"], 1, "pause")
+        with pytest.raises(ValueError):
+            store.resolve(e["event_id"], 1, "WAIT", "other")
+
+
+def test_out_of_order_scan_loses_to_newer_nontriggering_observation(watch, monkeypatch):
+    store, clock = watch
+    store.put("one", example())
+    calls = []
+    def fetch(needs):
+        calls.append(1)
+        if len(calls) == 1:
+            clock[0] += timedelta(seconds=5)
+            store.scan()
+            return {"600001.SH": quote(START, 9)}
+        return {"600001.SH": quote(clock[0], 11)}
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    assert store.scan()["events"] == []
+    assert store.plans()["plans"][0]["state"] == "seek"
+    assert store.events()["events"] == []
+
+
+def test_non_trading_and_outside_validity_skip_fetch(watch, monkeypatch):
+    store, clock = watch
+    store.put("one", example())
+    monkeypatch.setattr(store.market, "fetch", lambda n: pytest.fail("unexpected request"))
+    for hour in (8, 12, 16):
+        clock[0] = START.replace(hour=hour)
+        assert store.scan()["events"] == []
+    assert store.plans()["plans"][0]["status"] == "expired"
+
+
+
+def test_100_quiet_scans_do_no_extra_work(watch, monkeypatch):
+    store, clock = watch
+    store.put("one", example())
+    store.put("two", example())
+    calls = []
+    def fetch(needs):
+        assert needs == {"600001.SH": {"quote.price"}}
+        calls.append(1)
+        return {"600001.SH": quote(clock[0], 12)}
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    for _ in range(100):
+        assert not store.scan()["events"]
+        clock[0] += timedelta(seconds=15)
+    assert len(calls) == 100 and store.plans()["latest_cursor"] == 0
+
+
+def test_cancel_during_scan_and_pending_revision_revocation(watch, monkeypatch):
+    store, clock = watch
+    event = review(watch)
+    pid = event["plan_id"]
+    store.put("replace", example(), pid, 1)
+    assert not store.events()["events"][0]["active"]
+    with pytest.raises(ValueError):
+        store.resolve(event["event_id"], 1, "CONFIRMED", "stale")
+    def fetch(needs):
+        store.control(pid, 2, "cancel")
+        return {"600001.SH": quote(clock[0], 9)}
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    assert not store.scan()["events"]
+    assert store.plans(pid)["plans"][0]["status"] == "cancelled"
+
+
+def test_revoke_during_scan(watch, monkeypatch):
+    from stock_copilot.auth import AuthError
+    store, clock = watch
+    keys = KeyStore()
+    who = keys.issue()
+    with local_workspace(Credentials(who["api_key"])):
+        store.put("one", example())
+        def revoke(needs):
+            keys.revoke(who["user_id"])
+            return {"600001.SH": quote(clock[0], 9)}
+        monkeypatch.setattr(store.market, "fetch", revoke)
+        with pytest.raises(AuthError):
+            store.scan()
+
+
+def test_duplicate_resolution_during_fetch_is_idempotent(watch, monkeypatch):
+    store, clock = watch
+    event = review(watch)
+    args = event["event_id"], 1, "CONFIRMED", "same"
+    nested = []
+    original = store.market.fetch
+    def fetch(needs):
+        monkeypatch.setattr(store.market, "fetch", original)
+        nested.append(store.resolve(*args))
+        return original(needs)
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    assert store.resolve(*args) == nested[0]
+    assert len(store.events()["events"]) == 2
+
+
+def test_expired_plan_cannot_be_silently_reenabled(watch):
+    store, clock = watch
+    pid = store.put("one", example())["plan_id"]
+    clock[0] = START.replace(hour=15)
+    with pytest.raises(ValueError):
+        store.put("renew", dict(example(), valid_until="2026-12-22T15:00:00+08:00"), pid, 1)
+
+
+def test_shared_symbol_future_start_and_stale_scan_clock(watch, monkeypatch):
+    store, clock = watch
+    pid = store.put("one", example())["plan_id"]
+    later = store.put("two", dict(example(), valid_from="2026-12-21T10:30:00+08:00"))
+    assert store.scan()["scanned"] == 1
+    assert store.plans(later["plan_id"])["plans"][0]["last_scan"] is None
+    stamp = store.plans(pid)["plans"][0]["last_scan"]
+    assert stamp == START.isoformat()
+    clock[0] += timedelta(seconds=30)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: {} for s in needs})
+    store.scan()
+    current = store.plans(pid)["plans"][0]
+    assert current["last_scan"] == stamp and current["last_error"]
+
+
+def test_conflict_retry_must_not_return_other_cancelled_event(watch, monkeypatch):
+    store, clock = watch
+    first = store.put("first", example())["plan_id"]
+    second = store.put("second", example())["plan_id"]
+    calls = []
+    def fetch(needs):
+        if not calls:
+            store.put("update", example(), second, 1)
+        else:
+            store.control(first, 1, "cancel")
+        calls.append(1)
+        return {s: quote(clock[0], 9 if len(calls) == 1 else 12) for s in needs}
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    assert not store.scan()["events"]
+    assert not store.events()["events"][0]["active"]
+
+
+def test_duplicate_resolution_between_preflight_reads(watch, monkeypatch):
+    store, clock = watch
+    event = review(watch)
+    args = event["event_id"], 1, "CONFIRMED", "same"
+    original = store._get
+    nested = []
+    def during_read(*a, **kw):
+        monkeypatch.setattr(store, "_get", original)
+        nested.append(store.resolve(*args))
+        return original(*a, **kw)
+    monkeypatch.setattr(store, "_get", during_read)
+    assert store.resolve(*args) == nested[0]
+
+
+def test_resume_preserves_guard_latch_and_consumed_quotes(watch, monkeypatch):
+    store, clock = watch
+    plan = example()
+    plan["guards"][0]["to"] = "seek"
+    pid = store.put("loop", plan)["plan_id"]
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(START, 9) for s in needs})
+    assert store.scan()["events"]
+    store.control(pid, 1, "pause")
+    clock[0] += timedelta(seconds=10)
+    store.control(pid, 1, "resume")
+    assert not store.scan()["events"]
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 9) for s in needs})
+    assert not store.scan()["events"]

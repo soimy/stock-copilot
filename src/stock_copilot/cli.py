@@ -8,6 +8,7 @@ import sys
 import time
 from decimal import Decimal
 from getpass import getpass
+from inspect import signature
 from typing import Any
 
 from rich.console import Console
@@ -465,6 +466,24 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--interval", type=int, default=60, help="轮询秒数，至少 12 秒")
 
+    watchlist = sub.add_parser("watchlist", help="管理和扫描当前工作区的多阶段盯盘计划")
+    plans = watchlist.add_subparsers(dest="watch_action", required=True)
+    for action, help_text in (("put", "创建或替换计划"), ("resolve", "回传复核结果")):
+        command = plans.add_parser(action, help=help_text)
+        command.add_argument("--stdin", required=True, action="store_true", help="从标准输入读取 JSON")
+    plans.add_parser("list", help="查看计划和最近扫描情况").add_argument("--plan-id")
+    for action, help_text in (("pause", "暂停"), ("resume", "从头恢复"), ("cancel", "取消")):
+        control = plans.add_parser(action, help=help_text + "指定版本的计划")
+        control.add_argument("--plan-id", required=True)
+        control.add_argument("--revision", required=True, type=int)
+    events = plans.add_parser("events", help="只读补取历史事件，检查 active 后处理")
+    events.add_argument("--after", type=int, default=0, help="上次处理的游标，不含该条")
+    events.add_argument("--limit", type=int, default=100, help="每页 1 至 100 条")
+    run = plans.add_parser("run", help="前台轮询并逐行输出有效事件")
+    run.add_argument("--once", action="store_true", help="只扫描一次，输出本轮摘要和新事件")
+    run.add_argument("--interval", type=int, default=60, help="轮询秒数，至少 12 秒")
+    run.add_argument("--after", type=int, help="从此游标之后补取，默认从启动时的最新游标开始")
+
     pulse = sub.add_parser("pulse", help="盘口、分时与指数快照，不触发账本同步")
     pulse.add_argument("symbols", nargs="?", default="ALL")
     pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额同比")
@@ -558,6 +577,64 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_watchlist(cred: Credentials, args: argparse.Namespace) -> int:
+    from . import mcp_server as api
+    from .remote import call
+
+    def invoke(tool, **params):
+        if cred.server:
+            result = call(cred, tool.__name__, **params)
+        else:
+            with local_workspace(cred):
+                result = tool(**params)
+        if "error" in result:
+            raise ValueError(result["error"])
+        return result
+
+    def stream(cursor):
+        if cursor is None:
+            cursor = invoke(api.copilot_list_watch_plans)["latest_cursor"]
+        while True:
+            summary = invoke(api.copilot_scan_watchlist)
+            while cursor < summary["latest_cursor"]:
+                page = invoke(api.copilot_get_watch_events, after=cursor)
+                for event in page["events"]:
+                    if event.pop("active"):
+                        event.pop("inactive_reason")
+                        print(json.dumps(event, ensure_ascii=False, allow_nan=False), flush=True)
+                cursor = page["next_cursor"]
+                if not page["has_more"]:
+                    break
+            time.sleep(args.interval)
+
+    action = args.watch_action
+    if action in ("put", "resolve"):
+        tool = api.copilot_put_watch_plan if action == "put" else api.copilot_resolve_watch_review
+        params = _read_json_payload(None, True)
+        try:
+            signature(tool).bind(**params)
+        except TypeError as exc:
+            raise ValueError(f"盯盘参数不匹配，{exc}") from None
+        result = invoke(tool, **params)
+    elif action == "list":
+        result = invoke(api.copilot_list_watch_plans, plan_id=args.plan_id)
+    elif action == "events":
+        result = invoke(api.copilot_get_watch_events, after=args.after, limit=args.limit)
+    elif action == "run":
+        if args.interval < 12:
+            raise ValueError("轮询间隔至少 12 秒")
+        if args.after is not None and (args.once or not 0 <= args.after < 2**63):
+            raise ValueError("--after 仅用于前台轮询，游标须为非负整数")
+        if not args.once:
+            return stream(args.after)
+        result = invoke(api.copilot_scan_watchlist)
+    else:
+        result = invoke(api.copilot_control_watch_plan, plan_id=args.plan_id,
+                        revision=args.revision, action=action)
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    return 0
+
+
 def run_monitor_command(cred, args):
     from .market.alerts import new_events
     from .mcp_server import (
@@ -609,6 +686,8 @@ def dispatch(args: argparse.Namespace) -> int:
             raise ValueError("实时同步不能指定日期，请单独读取历史快照")
         iso_date(args.date)
     cred = credentials(personal=args.personal)
+    if args.command == "watchlist":
+        return run_watchlist(cred, args)
     if args.command in ("watch", "flash", "trades", "memo", "risk", "review"):
         return run_monitor_command(cred, args)
     if cred.server:
