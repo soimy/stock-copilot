@@ -98,12 +98,14 @@ export class Receipts extends DurableObject {
       const cfg = JSON.parse(this.env.RELAY_CONFIG);
       const url = new URL(req.url);
       if (cfg.origin !== "https://stock.nanoo.app" || url.origin !== cfg.origin ||
+          !["drill", "broker"].includes(cfg.mode) ||
+          (cfg.mode === "drill") !== (cfg.client_id === "stock-copilot-drill-v1") ||
           typeof cfg.client_id !== "string" || !cfg.client_id || cfg.client_id.length > 512 ||
           !Array.isArray(cfg.installations) || !cfg.installations.length || cfg.installations.length > 1024 ||
           !cfg.installations.every(h => typeof h === "string" && HASH.test(h))) return error(503);
       const path = url.pathname, params = url.searchParams;
       if (params.size !== new Set(params.keys()).size) return path === CALLBACK ? invalid() : error(400);
-      if (path === "/failed") return page("failed");
+      if (path === "/failed") return page(cfg.mode === "drill" ? "refused" : "failed");
       const api = ["/start", "/cancel", "/collect"].includes(path);
       // Do not block other users while reading a request body.
       const input = api ? await apiInput(req, path, cfg) : null;
@@ -157,17 +159,19 @@ export class Receipts extends DurableObject {
   }
 
   async #phone(req, path, params, cfg) {
+    const drill = cfg.mode === "drill";
     if (path === "/open") {
       const ticket = params.get("ticket");
       if (!NONCE.test(ticket)) return invalid();
       const id = await digest(ticket);
       const [f] = this.db.exec("SELECT * FROM flows WHERE id=? AND browser IS NULL", id).toArray();
       if (!f || !cfg.installations.includes(f.owner)) return invalid();
-      if (req.method === "GET") return page("open");
+      if (req.method === "GET") return drill ? page("trial", ticket) : page("open");
+      if (!drill && params.has("deny")) return invalid();
       if (req.headers.get("Origin") !== cfg.origin) return error(403);
       const browser = token();
       this.db.exec("UPDATE flows SET browser=? WHERE id=?", await digest(browser), id);
-      return authorize(cfg, f, ticket + "." + browser);
+      return authorize(cfg, f, ticket + "." + browser, params.has("deny"));
     }
     const cookies = (req.headers.get("Cookie") || "").split(/;\s*/).filter(c => c.startsWith(COOKIE + "="));
     if (cookies.length !== 1) return invalid();
@@ -177,11 +181,11 @@ export class Receipts extends DurableObject {
     const id = await digest(ticket);
     const [f] = this.db.exec("SELECT * FROM flows WHERE id=? AND browser=?", id, await digest(browser)).toArray();
     if (!f || !cfg.installations.includes(f.owner)) return invalid();
-    if (path === "/done") return f.phrase ? page("done", f.phrase) : invalid();
+    if (path === "/done") return f.phrase ? page(drill ? "received" : "done", f.phrase) : invalid();
     if (path !== CALLBACK || f.code || params.get("state") !== f.state ||
         (params.has("iss") && params.get("iss") !== ISSUER)) return invalid();
     const code = params.get("code");
-    if (!params.has("error") && code && /^[!-~]{1,4096}$/.test(code) &&
+    if (!params.has("error") && code && (!drill || code === "drill-" + f.challenge) && /^[!-~]{1,4096}$/.test(code) &&
         this.db.exec("SELECT count(*) AS n FROM displayed").one().n < 4096) {
       for (let i = 0; i < 3; i++) {
         const word = crypto.getRandomValues(new Uint32Array(1))[0];

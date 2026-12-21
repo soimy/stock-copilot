@@ -56,6 +56,8 @@ class InvestorSettings(RouteKeys):
         if self.invites_sha256:
             keys.append(self.invites_sha256)
         if self.mobile:
+            if self.mobile.client_id == "stock-copilot-drill-v1":
+                raise ValueError("演练配置不能用于真实投资服务")
             keys.append(digest(self.mobile.secret))
         if len(set(keys)) != len(keys):
             raise ValueError("禁止复用传输凭证")

@@ -7,24 +7,31 @@ export function redirect(location) {
   return new Response(null, { status: 303, headers: { Location: location } });
 }
 
-export function authorize(config, flow, cookie) {
+export function authorize(config, flow, cookie, deny) {
   const query = new URLSearchParams({
     client_id: config.client_id, response_type: "code", redirect_uri: config.origin + CALLBACK,
     scope: "tools.read", resource: BROKER + "/mcp", state: flow.state,
     code_challenge: flow.challenge, code_challenge_method: "S256",
   });
-  const res = redirect(BROKER + "/oauth2/authorize?" + query);
+  const res = config.mode === "drill"
+    ? redirect(CALLBACK + "?state=" + flow.state + (deny ? "&error=access_denied" : "&code=drill-" + flow.challenge))
+    : redirect(BROKER + "/oauth2/authorize?" + query);
   res.headers.set("Set-Cookie", COOKIE + "=" + cookie + "; Max-Age=300; Path=/; Secure; HttpOnly; SameSite=Lax");
   return res;
 }
 
-// Only constant copy and the server-generated eight digits may be rendered here.
-export function page(view, digits) {
+// Values inserted into markup are validated base64url tickets or server-generated digits.
+export function page(view, value) {
   const [title, body, action] = {
+    trial: ["手机回调演练", "只测试这部手机能否完成回调。不登录同花顺，不读取或保存账本。",
+      '<form method="post"><button>模拟同意</button><button formaction="/open?ticket=' + value + '&amp;deny=1">模拟拒绝</button></form>'],
+    received: ["演练回调已到达", "在发起演练的设备上核对下方数字。没有发生真实授权。请勿发送到投资助理。",
+      '<p class="phrase">演练核对 ' + value + '</p>'],
+    refused: ["演练未完成", "已拒绝、链接失效或浏览器不匹配。没有发生真实授权。", ""],
     open: ["连接同花顺投资账本", "仅在你刚从微信发起授权时继续。下一步到同花顺官网登录，允许只读查询账户、持仓和交易流水。核对账户后才会保存，不会下单。",
       '<form method="post"><button>前往同花顺</button></form>'],
     done: ["回微信核对授权", "请长按复制下方整条指令，尽快发回原微信私聊。核对账户后才会保存账本。",
-      '<p class="phrase">核对授权 ' + digits + '</p>'],
+      '<p class="phrase">核对授权 ' + value + '</p>'],
     failed: ["授权未完成", "授权已取消、链接失效或浏览器不匹配。请回原微信私聊发「取消账本」，再重新发起授权。", ""],
   }[view];
   const nonce = crypto.randomUUID();
@@ -43,7 +50,7 @@ small{display:block;color:#526b64;line-height:1.55}
 <small>请勿转发此页。不要在聊天中提供密码、短信验证码或浏览器地址。</small></main></html>`, {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "Referrer-Policy": view === "open" ? "strict-origin" : "no-referrer",
+      "Referrer-Policy": view === "open" || view === "trial" ? "strict-origin" : "no-referrer",
       "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' ${BROKER}`,
     },
   });

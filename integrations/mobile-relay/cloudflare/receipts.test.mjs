@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { config, hash, keys, nonce, origin, runtime } from "./fixture.mjs";
+import { config, drill, hash, keys, nonce, origin, runtime } from "./fixture.mjs";
 
 function fixture(t, opts) {
   const mf = runtime(opts);
@@ -14,7 +14,7 @@ function fixture(t, opts) {
   });
   async function start() {
     const claim = nonce();
-    const data = { claim_sha256: hash(claim), state: nonce(), challenge: nonce(), client_id: config.client_id };
+    const data = { claim_sha256: hash(claim), state: nonce(), challenge: nonce(), client_id: (opts?.settings || config).client_id };
     const res = await api("/start", data);
     assert.equal(res.status, 200);
     const { ticket } = await res.json();
@@ -170,5 +170,37 @@ test("DO binding cannot invoke internal handlers via RPC", async t => {
   const ns = await mf.getDurableObjectNamespace("RECEIPTS", "pages");
   for (const name of ["api", "phone", "purge"]) {
     await assert.rejects(async () => ns.getByName("mobile-v1")[name](), /does not implement/);
+  }
+});
+
+test("drill cannot switch to live OAuth, handles both decisions, and never emits a real DM command", async t => {
+  const { send, api, start, open } = fixture(t, { settings: drill });
+  for (const deny of [false, true]) {
+    const f = await start();
+    const view = await (await send(f.url)).text();
+    assert.match(view, /模拟同意/);
+    assert.match(view, /模拟拒绝/);
+    assert.ok(!view.includes("前往同花顺"));
+    const decision = await open({ url: f.url + (deny ? "&deny=1" : "") });
+    const location = decision.headers.get("Location");
+    assert.match(location, /^\/broker\/oauth\/callback\?state=/);
+    const headers = { Cookie: decision.headers.get("Set-Cookie").split(";")[0] };
+    const result = await send(location, { headers });
+    const target = result.headers.get("Location");
+    assert.equal(target, deny ? "/failed" : "/done");
+    const page = await (await send(target, { headers })).text();
+    assert.doesNotMatch(page, /核对授权|取消账本/);
+    if (deny) {
+      assert.match(page, /演练未完成/);
+      assert.equal((await api("/cancel", f.receipt)).status, 404);
+    } else {
+      const phrase = page.match(/演练核对 ([0-9]{8})/)[1];
+      const res = await api("/collect", { ...f.receipt, phrase });
+      assert.deepEqual(await res.json(), { state: f.data.state, code: "drill-" + f.data.challenge });
+    }
+  }
+  assert.equal((await api("/start", { ...(await start()).data, client_id: "test-client" })).status, 409);
+  for (const bad of [{ ...config, mode: "drill" }, { ...drill, mode: "broker" }, { ...config, mode: undefined }]) {
+    assert.equal((await fixture(t, { settings: bad }).api("/start", {})).status, 503);
   }
 });

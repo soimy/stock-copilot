@@ -6,7 +6,8 @@ export const origin = "https://stock.nanoo.app";
 export const hash = value => createHash("sha256").update(value).digest("hex");
 export const nonce = () => randomBytes(32).toString("base64url");
 export const keys = ["s".repeat(43), "b".repeat(43)];
-export const config = { origin, client_id: "test-client", installations: keys.map(hash) };
+export const config = { origin, mode: "broker", client_id: "test-client", installations: keys.map(hash) };
+export const drill = { ...config, mode: "drill", client_id: "stock-copilot-drill-v1" };
 
 export function runtime({ persist, settings = config, source } = {}) {
   const shared = { compatibilityDate: "2026-12-01", modules: true };

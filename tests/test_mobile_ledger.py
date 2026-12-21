@@ -1,9 +1,10 @@
-"""Simulated Weixin, native MCP OAuth, two separate ASGI apps, no outside traffic."""
+"""Simulated Weixin, native MCP OAuth, isolated relay, no outside traffic."""
 
 import asyncio
 import base64
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -29,12 +30,21 @@ from test_openclaw import ORIGIN, investor_dm, investor_settings, key, login, rp
 
 @pytest.fixture
 def pilot(tmp_path, monkeypatch, request):
-    site = "https://consent.example.org"
+    cloudflare = os.environ.get("STOCK_TEST_CLOUDFLARE") == "1"
+    if cloudflare:
+        from cloudflare_relay import SITE, cloudflare_client
+        site = SITE
+    else:
+        site = "https://consent.example.org"
     secret = "s" * 43
     public = dict(origin=site, client_id="test-client")
     settings = InvestorSettings(**{**investor_settings().model_dump(),
         **getattr(request, "param", {}), "mobile": {**public, "secret": secret}})
-    service = relay.create_relay(relay.RelayConfig(**public, installations=[digest(secret)]))
+    if cloudflare:
+        relay_client = cloudflare_client()
+    else:
+        service = relay.create_relay(relay.RelayConfig(**public, installations=[digest(secret)]))
+        relay_client = TestClient(service, base_url=site, follow_redirects=False)
     case = SimpleNamespace(settings=settings, challenges={}, calls=[], exchanged=[], batch=sample_batch(), fault="",
                            users=tmp_path / "data" / "openclaw-investor" / "users")
 
@@ -106,7 +116,7 @@ def pilot(tmp_path, monkeypatch, request):
             time.sleep(0.01)
         pytest.fail("verification timed out")
 
-    with TestClient(service, base_url=site, follow_redirects=False) as browser, \
+    with relay_client as browser, \
             TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
         case.dm, case.phone, case.progress, case.client = dm, phone, progress, c
         case.token = login(c, send=investor_dm)[1]["access_token"]
@@ -396,3 +406,49 @@ def test_existing_owner_survives_invitation_rollout_and_invalid_admin(pilot):
         assert rpc(c, "bob", token).status_code == 401
         assert not admission(c, "alice", "管理员接入")
         assert {f: f.read_bytes() for f in p.users.glob("*/*") if f.is_file()} == before
+
+
+def test_drill_is_not_an_investor_config():
+    info = investor_settings().model_dump()
+    info["mobile"] = dict(origin="https://stock.nanoo.app", client_id="stock-copilot-drill-v1", secret="s"*43)
+    with pytest.raises(ValueError, match="演练配置"):
+        InvestorSettings(**info)
+
+
+@pytest.mark.skipif(os.environ.get("STOCK_TEST_CLOUDFLARE") != "1", reason="requires local workerd")
+def test_phone_drill(tmp_path, monkeypatch):
+    import runpy
+    from cloudflare_relay import ROOT, SITE, cloudflare_client
+
+    drill = runpy.run_path(str(ROOT / "drill.py"))
+    path = tmp_path / "test.key"
+    assert drill["installation"](path, True) == drill["installation"](path, False)
+    with pytest.raises(FileExistsError):
+        drill["installation"](path, True)
+    path.chmod(0o644)
+    with pytest.raises(ValueError):
+        drill["installation"](path, False)
+
+    with cloudflare_client("--drill") as phone:
+        config = mobile.MobileConfig(origin=SITE, client_id=drill["CLIENT"], secret="s"*43)
+
+        async def post(self, url, **body):
+            return phone.post(url, headers={"Authorization": "Bearer " + self.secret}, json=body)
+
+        def prompt(_):
+            link = lines[-1]
+            assert link.startswith(SITE + "/open?ticket=")
+            assert "模拟同意" in phone.get(link).text
+            step = phone.post(link + ("&deny=1" if deny else ""), headers={"Origin": SITE})
+            assert step.headers["location"].startswith(relay.CALLBACK + "?")
+            result = phone.get(step.headers["location"])
+            assert result.headers["location"] == ("/failed" if deny else "/done")
+            return "" if deny else re.search("演练核对 ([0-9]{8})", phone.get("/done").text)[1]
+
+        lines = []
+        monkeypatch.setattr(mobile.MobileConfig, "post", post)
+        monkeypatch.setattr(drill["getpass"], "getpass", prompt)
+        monkeypatch.setitem(drill["run"].__globals__, "print", lines.append)
+        for deny in [True, False]:
+            result = asyncio.run(drill["run"](config))
+            assert ("回执已失效" if deny else "演练通过") in result
