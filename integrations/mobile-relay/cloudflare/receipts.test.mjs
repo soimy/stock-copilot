@@ -3,7 +3,41 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { page } from "./phone.js";
 import { config, drill, hash, keys, nonce, origin, runtime } from "./fixture.mjs";
+
+test("only result pages offer copy, with a manual fallback and no automatic write", async () => {
+  for (const view of ["open", "trial", "failed", "refused"]) {
+    const response = page(view, nonce());
+    assert.doesNotMatch(response.headers.get("Content-Security-Policy"), /script-src/);
+    assert.doesNotMatch(await response.text(), /<script|id="copy"/);
+  }
+  for (const [view, expected] of [["done", "核对授权 00001234"], ["received", "00001234"]]) {
+    const response = page(view, "00001234");
+    const html = await response.text();
+    const [, id, script] = html.match(/<script nonce="([^"]+)">([\s\S]+?)<\/script>/);
+    assert.ok(response.headers.get("Content-Security-Policy").includes("script-src 'nonce-" + id + "'"));
+    assert.match(html, /id="copy" hidden/);
+    assert.match(html, /长按/);
+    const phrase = { textContent: html.match(/id="phrase">([^<]+)</)[1] };
+    const copy = { hidden: true }, status = {}, navigator = {};
+    const document = { getElementById: key => ({ copy, phrase })[key], querySelector: () => status };
+    runInNewContext(script, { document, navigator });
+    assert.equal(copy.hidden, true);
+    let copied;
+    navigator.clipboard = { writeText: async text => { copied = text; } };
+    runInNewContext(script, { document, navigator });
+    assert.equal(copy.hidden, false);
+    assert.equal(copied, undefined);
+    await copy.onclick();
+    assert.equal(copied, expected);
+    assert.equal(status.textContent, "已复制");
+    navigator.clipboard.writeText = async () => { throw Error("denied"); };
+    await copy.onclick();
+    assert.match(status.textContent, /长按/);
+  }
+});
 
 function fixture(t, opts) {
   const mf = runtime(opts);
@@ -194,7 +228,7 @@ test("drill cannot switch to live OAuth, handles both decisions, and never emits
       assert.match(page, /演练未完成/);
       assert.equal((await api("/cancel", f.receipt)).status, 404);
     } else {
-      const phrase = page.match(/演练核对 ([0-9]{8})/)[1];
+      const phrase = page.match(/id="phrase">([0-9]{8})</)[1];
       const res = await api("/collect", { ...f.receipt, phrase });
       assert.deepEqual(await res.json(), { state: f.data.state, code: "drill-" + f.data.challenge });
     }

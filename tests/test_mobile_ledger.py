@@ -443,7 +443,7 @@ def test_phone_drill(tmp_path, monkeypatch):
             assert step.headers["location"].startswith(relay.CALLBACK + "?")
             result = phone.get(step.headers["location"])
             assert result.headers["location"] == ("/failed" if deny else "/done")
-            return "" if deny else re.search("演练核对 ([0-9]{8})", phone.get("/done").text)[1]
+            return "" if deny else re.search('id="phrase">([0-9]{8})<', phone.get("/done").text)[1]
 
         lines = []
         monkeypatch.setattr(mobile.MobileConfig, "post", post)

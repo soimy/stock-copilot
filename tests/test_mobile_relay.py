@@ -53,6 +53,7 @@ def test_preview_browser_binding_and_single_claim(client):
         assert "前往同花顺" in page.text and "set-cookie" not in page.headers
         assert page.headers["cache-control"] == "no-store"
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+        assert "<script" not in page.text and "script-src" not in page.headers["content-security-policy"]
     assert c.post(url).status_code == 403
     assert c.post(url, headers={"Origin": SITE + ".invalid"}).status_code == 403
     jump = c.post(url, headers=ORIGIN)
@@ -80,7 +81,11 @@ def test_preview_browser_binding_and_single_claim(client):
     assert res.headers["referrer-policy"] == "no-referrer"
     failed(c.get(callback))
     assert "核对授权" not in c.get("/failed").text
-    page = c.get("/done").text
+    done = c.get("/done")
+    page = done.text
+    nonce = re.search(r'<script nonce="([^"]+)">', page)[1]
+    assert f"script-src 'nonce-{nonce}'" in done.headers["content-security-policy"]
+    assert "复制整条指令" in page and "长按" in page
     assert "private-code" not in page and data["state"] not in page
     receipt["phrase"] = re.search(r"核对授权 (\d{8})", page)[1]
     c.cookies.clear()
