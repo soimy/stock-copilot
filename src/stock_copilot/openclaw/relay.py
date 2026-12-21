@@ -18,8 +18,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Route
 
-from ..sync import oauth
-from .admission import digest
+from ..sync import authorization as oauth
+from . import digest
 
 CALLBACK = "/broker/oauth/callback"
 COOKIE = "__Host-stock-browser"

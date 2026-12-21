@@ -9,7 +9,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 from filelock import FileLock
@@ -19,10 +19,7 @@ from pydantic import BaseModel, Field
 
 from ..auth import save_private_json, workspace
 from ..config import private_dir
-
-ORIGIN = "https://tzzb.10jqka.com.cn"
-MCP_URL = ORIGIN + "/mcp"
-SCOPE = "tools.read"
+from .authorization import MCP_URL, ORIGIN, SCOPE, authorization_url
 
 
 class BrokerError(Exception):
@@ -80,25 +77,6 @@ def register_client(redirect: str) -> str:
             return cid
     except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         raise BrokerError("同花顺 OAuth 客户端注册失败，请检查网络并重试") from None
-
-
-def authorization_url(cid: str, redirect: str, state: str, challenge: str) -> str:
-    return (
-        ORIGIN
-        + "/oauth2/authorize?"
-        + urlencode(
-            {
-                "client_id": cid,
-                "response_type": "code",
-                "redirect_uri": redirect,
-                "scope": SCOPE,
-                "resource": MCP_URL,
-                "state": state,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            }
-        )
-    )
 
 
 def authorize() -> Grant:

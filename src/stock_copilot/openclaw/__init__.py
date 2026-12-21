@@ -1,1 +1,7 @@
-"""Opt-in OpenClaw integration. The pilot uses isolated, single-owner Gateways."""
+"""Opt-in OpenClaw integration."""
+
+import hashlib
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()

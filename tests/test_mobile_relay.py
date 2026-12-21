@@ -130,3 +130,37 @@ def test_relay_exposes_only_pinned_routes(client):
     payload, _, _ = start(client)
     assert client.post("/start", headers=AUTH, json={**payload, "redirect_uri":SITE}).status_code == 400
     assert client.post("/start", headers=AUTH, json={**payload, "client_id":"wrong"}).status_code == 409
+
+
+def test_managed_build_has_no_workspace_or_token_client(tmp_path):
+    import subprocess
+    import sys
+    from zipfile import ZipFile
+
+    bundle = tmp_path / "relay.zip"
+    subprocess.run([sys.executable, "integrations/mobile-relay/package.py", bundle], check=True)
+    with ZipFile(bundle) as archive:
+        assert set(archive.namelist()) == {
+            "requirements.txt", "LICENSE", "Dockerfile", "hosted.py",
+            "stock_copilot/__init__.py", "stock_copilot/openclaw/__init__.py",
+            "stock_copilot/openclaw/relay.py", "stock_copilot/sync/__init__.py",
+            "stock_copilot/sync/authorization.py"}
+        assert b"--hash=sha256:" in archive.read("requirements.txt")
+        archive.extractall(tmp_path)
+    # Run the actual container entry point without binding a socket or reading host secrets.
+    subprocess.run([sys.executable, "-I", "-c", """
+import json, runpy, sys, uvicorn
+from pathlib import Path
+from unittest.mock import patch
+from starlette.testclient import TestClient
+sys.path.insert(0, str(Path.cwd()))
+config = dict(origin='https://consent.example.org', client_id='test', installations=['a'*64])
+with patch.object(Path, 'read_bytes', return_value=json.dumps(config).encode()), patch.object(uvicorn, 'run') as run:
+    runpy.run_path('hosted.py', run_name='__main__')
+args, opts = run.call_args
+assert opts['workers'] == 1 and not opts['access_log'] and not opts['proxy_headers']
+assert 'stock_copilot.sync.oauth' not in sys.modules and 'stock_copilot.config' not in sys.modules
+with TestClient(args[0], base_url=config['origin']) as c:
+    assert c.post('/start').status_code == 401
+    assert c.post('/mcp').status_code == 404
+"""], cwd=tmp_path, check=True)

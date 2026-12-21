@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import secrets
 import sqlite3
 import time
@@ -18,10 +17,7 @@ from starlette.responses import JSONResponse
 
 from ..auth import AuthError
 from ..config import data_root, private_dir
-
-
-def digest(value: str) -> str:
-    return hashlib.sha256(value.encode()).hexdigest()
+from . import digest
 
 
 class Peer(BaseModel, extra="forbid", frozen=True):
