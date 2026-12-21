@@ -261,3 +261,23 @@ def test_resume_preserves_guard_latch_and_consumed_quotes(watch, monkeypatch):
     assert not store.scan()["events"]
     monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 9) for s in needs})
     assert not store.scan()["events"]
+
+
+@pytest.mark.parametrize("result", ["WAIT", "INVALIDATED", "INSUFFICIENT_DATA", "CONFIRMED"])
+def test_only_confirmation_fetches_source_but_all_results_check_risk(watch, monkeypatch, result):
+    store, clock = watch
+    e = review(watch)
+    clock[0] += timedelta(seconds=12)
+    requests = []
+    def fetch(needs):
+        requests.append(needs)
+        return {s: quote(clock[0], 9) for s in needs}
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    alert, = store.resolve(e["event_id"], 1, result, "合成证据")["events"]
+    assert alert["reason"] == "risk"
+    fields = {"quote.price"}
+    if result == "CONFIRMED":
+        fields.update({"bar.close", "bar.vwap", "minute.volume_5m_vs_prior"})
+    assert requests == [{e["symbol"]: fields}]
+    if result != "CONFIRMED":
+        assert not store.plans(e["plan_id"])["plans"][0]["missing"]

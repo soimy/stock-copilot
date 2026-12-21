@@ -15,10 +15,10 @@ def initial(plan, now):
             "step": 0, "seen": {}, "latched_guards": [], "pending": None}
 
 
-def needed(plan, progress, *, resolving=False):
+def needed(plan, progress, result=None):
     state = plan["states"][progress["state"]]
     rules = [edge["when"] for edge in plan.get("guards", []) + state.get("transitions", [])]
-    if resolving and progress.get("source"):
+    if result == "CONFIRMED" and progress.get("source"):
         rules.append(progress["source"]["when"])
     return set().union(*(fields(rule) for rule in rules))
 
@@ -102,7 +102,7 @@ def advance(plan, p, row, now, result=None):
 
     state = plan["states"][p["state"]]
     since = datetime.fromisoformat(p["entered_at"])
-    names = needed(plan, p, resolving=result is not None)
+    names = needed(plan, p, result)
     row, changed = _sample(p, row, now, feeds(names))
     missing = []
     for name in names:
@@ -113,12 +113,12 @@ def advance(plan, p, row, now, result=None):
         elif row[feed].get(key) is None:
             missing.append(name)
     p["missing"] = sorted(missing)
-    blocked = False
+    blocked = set()
     winner = None
     for i, guard in enumerate(plan.get("guards", [])):
         hit, evidence = check(guard["when"], row, now, datetime.fromisoformat(plan["valid_from"]))
         if hit is not False:
-            blocked = True
+            blocked.add(i)
         if hit is False and i in p["latched_guards"]:
             p["latched_guards"].remove(i)
         # Evaluate every release even if an earlier rule won this scan.
@@ -149,6 +149,9 @@ def advance(plan, p, row, now, result=None):
             hit = True
             if source:
                 hit, evidence = check(source["when"], row, now, datetime.fromisoformat(source["since"]))
+                # A guard can confirm its own non-notifying path, never an opportunity.
+                if "guard" in source and "notify" not in state["on_result"][result]:
+                    blocked.discard(source["guard"])
             if blocked or hit is None:
                 result = "INSUFFICIENT_DATA"
             elif not hit:
@@ -158,11 +161,9 @@ def advance(plan, p, row, now, result=None):
     for index, edge in enumerate(state.get("transitions", [])):
         condition = edge["when"]
         hit, evidence = check(condition, row, now, since)
-        if not hit:
+        if not hit or not _new_evidence(evidence, changed):
             continue
         if blocked and edge.get("notify") != "risk":
             continue
-        if not _new_evidence(evidence, changed):
-            return
         source = {"when": condition, "since": p["entered_at"], "state": p["state"], "index": index}
         return _move(plan, p, now, edge, evidence, source)

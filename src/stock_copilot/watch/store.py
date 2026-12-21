@@ -182,7 +182,7 @@ def events(after=0, limit=100):
                 "next_cursor": page[-1]["cursor"] if page else after}
 
 
-def _collect(rows, resolving=False):
+def _collect(rows, result=None):
     at = now()
     needs = {}
     if session_at(at) in LIVE:
@@ -190,7 +190,7 @@ def _collect(rows, resolving=False):
             plan, p = json.loads(r["plan"]), json.loads(r["progress"])
             if (p["status"] == "active" and datetime.fromisoformat(plan["valid_from"]) <= at
                     < datetime.fromisoformat(plan["valid_until"])):
-                needs.setdefault(plan["symbol"], set()).update(engine.needed(plan, p, resolving=resolving))
+                needs.setdefault(plan["symbol"], set()).update(engine.needed(plan, p, result))
     return market.fetch(needs) if needs else {}
 
 
@@ -290,7 +290,7 @@ def resolve(event_id, revision, result, rationale):
                 row, saved = _review(db, event_id, revision, result, rationale, now())
             if saved:
                 return saved
-            quotes = _collect([row], resolving=True)
+            quotes = _collect([row], result)
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 workspace()

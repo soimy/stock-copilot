@@ -40,7 +40,7 @@ def pending():
     assert e["type"] == "review.requested" and p["pending"] == e["event_id"]
     assert e["expires_at"] == "2026-12-21T10:06:05+08:00"
     assert needed(plan, p) == {"quote.price"}
-    assert "bar.close" in needed(plan, p, resolving=True)
+    assert "bar.close" in needed(plan, p, "CONFIRMED")
     return plan, p, when
 
 
@@ -296,3 +296,45 @@ def test_unrequested_shared_feeds_are_not_consumed_before_stage_entry():
     assert "minute" not in p["seen"]
     later = START + timedelta(seconds=30)
     assert advance(plan, p, dict(quote(later), minute=minute), later)["reason"] == "risk"
+
+
+def test_cached_transition_does_not_hide_risk_on_a_new_quote():
+    from stock_copilot.watch.engine import advance, initial
+    from stock_copilot.watch.rules import validate_plan
+    plan = validate_plan(dict(example(), guards=[], states={
+        "seek": {"transitions": [
+            {"when": {"gt": ["minute.vwap", 9]}, "to": "seek", "notify": "opportunity"},
+            {"when": {"lt": ["quote.price", 9]}, "to": "done", "notify": "risk"},
+        ]},
+        "done": {"terminal": True},
+    }))
+    p = initial(plan, START)
+    minute = {"vwap": 10, "fresh": True, "as_of": START.replace(second=0).isoformat()}
+    assert advance(plan, p, dict(quote(START), minute=minute), START)["reason"] == "opportunity"
+    later = START + timedelta(seconds=12)
+    event = advance(plan, p, dict(quote(later, 8), minute=minute), later)
+    assert event and event["reason"] == "risk"
+
+
+@pytest.mark.parametrize("price,notify,other,expected", [
+    (8, False, False, "done"), (10, False, False, "seek"),
+    (8, True, False, "cooldown"), (8, False, True, "cooldown"),
+    (None, False, False, "cooldown"),
+])
+def test_review_can_confirm_its_own_guard_without_bypassing_protection(price, notify, other, expected):
+    from stock_copilot.watch.engine import advance, initial
+    from stock_copilot.watch.rules import validate_plan
+    plan = example()
+    plan["guards"] = [{"when": {"lt": ["quote.price", 9]}, "to": "review"}]
+    if other:
+        plan["guards"].append({"when": {"lt": ["minute.vwap", 9]}, "to": "done", "notify": "risk"})
+    review = plan["states"]["review"]
+    review["on_result"]["WAIT"] = {"to": "seek"}
+    if not notify:
+        del review["on_result"]["CONFIRMED"]["notify"]
+    plan = validate_plan(plan)
+    p = initial(plan, START)
+    assert advance(plan, p, quote(START, 8), START)["type"] == "review.requested"
+    later = START + timedelta(seconds=12)
+    assert not advance(plan, p, quote(later, price) if price else {}, later, "CONFIRMED")
+    assert p["state"] == expected
