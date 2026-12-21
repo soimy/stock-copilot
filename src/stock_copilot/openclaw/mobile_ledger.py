@@ -97,9 +97,10 @@ def publish(flow, authorized):
 
 
 class MobileLedger:
-    """One pre-enrolled investor per ASGI service. Pending state stays on its event loop."""
+    """One instance per verified route. Pending state stays on the service event loop."""
 
-    def __init__(self, service):
+    def __init__(self, service, actor):
+        self.actor = actor
         self.service = service
         self.config = service.settings.mobile
         self.pending: Pending | None = None
@@ -126,7 +127,7 @@ class MobileLedger:
         row = db.execute(
             "SELECT uid,family,access FROM grants JOIN verified USING(actor,family) "
             "JOIN applications USING(actor) WHERE actor=? AND status='approved' "
-            "AND expires>unixepoch() AND deadline>unixepoch()", (self.service.actor,)).fetchone()
+            "AND expires>unixepoch() AND deadline>unixepoch()", (self.actor,)).fetchone()
         if row and (proof is None or (re.fullmatch(r"[a-f0-9]{64}", proof)
                                      and secrets.compare_digest(proof, row["access"]))):
             ws = self.service.workspace_for(row["uid"])

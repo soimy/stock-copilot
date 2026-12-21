@@ -140,12 +140,12 @@ def rpc(client, name, token, tool="copilot_status"):
              "params": {"name": tool, "arguments": {}}})
 
 
-def login(client, name="alice", send=bot):
+def login(client, name="alice", send=bot, *, bridge="wx", gateway_port=None):
     import re
     from urllib.parse import parse_qs, urlsplit
     from mcp.client.auth.oauth2 import PKCEParameters
 
-    redirect = "http://127.0.0.1:%s/oauth/mcp/callback" % (31941 if name == "alice" else 31961)
+    redirect = "http://127.0.0.1:%s/oauth/mcp/callback" % (gateway_port or (31941 if name == "alice" else 31961))
     registration = {"redirect_uris": [redirect], "token_endpoint_auth_method": "none",
                     "grant_types": ["authorization_code", "refresh_token"]}
     assert client.post("/register", json=registration).status_code == 401
@@ -168,7 +168,7 @@ def login(client, name="alice", send=bot):
     if send is not bot:
         location = client.get("/authorize", params=params, follow_redirects=False).headers["location"]
         assert client.get(location).status_code == 401
-        auth = {"Authorization": "Bearer " + key("wx"), "X-Stock-Attempt": started["connect"]}
+        auth = {"Authorization": "Bearer " + key(bridge), "X-Stock-Attempt": started["connect"]}
         assert client.post(location, headers={**auth,"Origin":ORIGIN}).status_code == 401
         assert client.post(location, headers={**auth,"X-Stock-Attempt":"other"}).status_code == 403
         text = client.post(location, headers=auth).json()["text"]

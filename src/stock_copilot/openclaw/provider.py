@@ -55,9 +55,12 @@ class Provider(Admission):
         self.resource = origin + "/mcp"
         with self.db() as db:
             db.executescript(_SCHEMA)
+        self.bind_peers()
+
+    def bind_peers(self):
         # A changed Gateway, credential or issuer invalidates all outstanding grants.
         with self.db() as db:
-            active = {p.name: digest(origin + p.model_dump_json()) for p in settings.peers}
+            active = {p.name: digest(self.origin + p.model_dump_json()) for p in self.settings.peers}
             before = dict(db.execute("SELECT actor,fingerprint FROM bindings"))
             for name in active.keys() | before.keys():
                 if before.get(name) != active.get(name):

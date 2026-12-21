@@ -10,7 +10,6 @@ from starlette.responses import JSONResponse
 
 from .admission import digest
 
-_CONSENT = "weixin-lab-v1"
 _ID = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.@-]{1,128}$")]
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS wx_admin(
@@ -53,7 +52,7 @@ class Poll(BaseModel, extra="forbid"):
 _EVENT = TypeAdapter(Annotated[Scan | Message | Poll, Field(discriminator="kind")])
 
 
-def _actor(account_hash, sender_hash):
+def weixin_actor(account_hash, sender_hash):
     return "wx:" + digest(account_hash + sender_hash)
 
 
@@ -63,10 +62,14 @@ def _notice(db, ref, recipient, status, text):
 
 
 class WeixinInvites:
+    consent = "weixin-lab-v1"
+    approved_text = "已通过。还需本人单独连接助理，尚未授权账本。"
+    disclosure = "本地试点。将向邀请人提交开通申请，审批不授予账本访问权。"
+
     def __init__(self, admission, config):
         self.admission = admission
         self.config = config
-        self.owner = _actor(config.admin_account_sha256, config.admin_sender_sha256)
+        self.owner = weixin_actor(config.admin_account_sha256, config.admin_sender_sha256)
         with admission.db() as db:
             db.executescript(_SCHEMA)
 
@@ -80,13 +83,19 @@ class WeixinInvites:
             event = _EVENT.validate_json(await request.body())
         except ValueError:
             return JSONResponse({}, 400)
-        return JSONResponse(await run_in_threadpool(self.handle, event))
+        result = await run_in_threadpool(self.handle, event)
+        if actor := result.pop("disabled", None):
+            await self.disabled(actor)
+        return JSONResponse(result)
+
+    async def disabled(self, actor):
+        pass  # The lab has no mobile authorization in flight.
 
     def handle(self, event):
         now = int(time.time())
         with self.admission.db() as db:
             db.execute("UPDATE applications SET status='expired' WHERE consent=? AND status='pending' "
-                       "AND created<=?", (_CONSENT, now - 86400))
+                       "AND created<=?", (self.consent, now - 86400))
             if isinstance(event, Poll):
                 if event.ack:
                     db.execute("DELETE FROM wx_notices WHERE delivery=? AND ref IN "
@@ -99,7 +108,7 @@ class WeixinInvites:
                 return {"notices": [dict(r) for r in rows]}
 
             account, sender = digest(event.account), digest(event.sender)
-            actor = _actor(account, sender)
+            actor = weixin_actor(account, sender)
             if isinstance(event, Scan):
                 invite = db.execute("SELECT ref FROM wx_invites WHERE session_hash=? AND owner=? AND expires>?",
                                     (digest(event.session), self.owner, now)).fetchone()
@@ -174,19 +183,25 @@ class WeixinInvites:
                 return {"text": "核对词不符，未开通。请与原联系人核实。"}
             verb = "拒绝"
         status = actions[verb]
-        if not self.admission.decide(db, self.owner, ref, status, _CONSENT):
+        if not self.admission.decide(db, self.owner, ref, status, self.consent):
             return {"text": "未变更申请。"}
         _notice(db, ref, row["actor"], status, self.result(ref, status))
-        return {"text": f"申请 {ref} 已{verb}。"}
+        result = {"text": f"申请 {ref} 已{verb}。"}
+        if status == "disabled":
+            db.execute("DELETE FROM grants WHERE actor=?", (row["actor"],))
+            db.execute("DELETE FROM consent WHERE actor=?", (row["actor"],))
+            db.execute("DELETE FROM verified WHERE actor=?", (row["actor"],))
+            result["disabled"] = row["actor"]
+        return result
 
     @staticmethod
     def prompt(ref):
         return (f"微信申请 {ref} 待核验。请在原好友聊天核对，回复「通过 {ref} 核对词」"
                 f"或「拒绝 {ref}」。不认识请拒绝。")
 
-    @staticmethod
-    def result(ref, status):
-        result = {"approved": "已通过。还需本人单独连接助理，尚未授权账本。",
+    @classmethod
+    def result(cls, ref, status):
+        result = {"approved": cls.approved_text,
                   "rejected": "未通过。", "disabled": "已停用。"}.get(status, "已结束，请重新获取邀请。")
         return f"申请 {ref} {result}"
 
@@ -209,14 +224,13 @@ class WeixinInvites:
             return "邀请已过期，请重新获取邀请。"
         if words == ["申请"]:
             db.execute("UPDATE wx_invites SET explained=1 WHERE ref=?", (ref,))
-            return ("本地试点。将向邀请人提交开通申请，审批不授予账本访问权。"
-                    "请勿发送密码或验证码。同意请发「确认申请」。")
+            return self.disclosure + "请勿发送密码或验证码。同意请发「确认申请」。"
         if not row["explained"] or words != ["确认申请"]:
             return "请发「申请」阅读说明。"
         phrase = secrets.token_hex(4)
         db.execute("UPDATE wx_invites SET phrase=? WHERE ref=?", (digest(phrase), ref))
         db.execute("INSERT INTO applications(ref,actor,status,created,consent) VALUES(?,?,'pending',?,?)",
-                   (ref, actor, now, _CONSENT))
+                   (ref, actor, now, self.consent))
         _notice(db, ref, self.owner, "pending", self.prompt(ref))
         return (f"申请 {ref} 已提交。核对词 {phrase}，请通过原好友聊天告知邀请人，"
                 f"勿发到群聊。可发「进度」或「撤回 {ref}」。")

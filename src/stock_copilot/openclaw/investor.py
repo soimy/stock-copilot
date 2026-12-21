@@ -1,4 +1,4 @@
-"""Single pre-enrolled Weixin investor. No lab, administrator or personal data access."""
+"""Weixin owner and independently approved investors. No personal or lab fallback."""
 
 import os
 import secrets
@@ -14,35 +14,64 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ..auth import AuthError, workspace
-from .admission import Peer, digest
+from .admission import Peer, WeixinSettings, digest
 from .mobile_ledger import VERBS, MobileConfig, MobileLedger, ledger_status
 from .provider import Provider
 from .server import oauth_app
-from .weixin import Message
+from .weixin import Message, WeixinInvites, weixin_actor
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
-class InvestorSettings(BaseModel, extra="forbid", frozen=True):
+class FriendPeer(Peer):
+    name: str = Field(pattern=r"^wx:[a-f0-9]{64}$")
+
+
+class RouteKeys(BaseModel, extra="forbid", frozen=True):
     account_sha256: Hash
     sender_sha256: Hash
     bridge_sha256: Hash = Field(repr=False)
     transport_sha256: Hash = Field(repr=False)
+
+    @property
+    def actor(self):
+        return weixin_actor(self.account_sha256, self.sender_sha256)
+
+
+class InvestorSettings(RouteKeys):
+    invites_sha256: Hash | None = Field(default=None, repr=False)
+    friends: tuple[RouteKeys, ...] = Field(default=(), max_length=31)
     gateway_port: int = Field(ge=1024, le=65535)
     mobile: MobileConfig | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def separate_keys(self):
-        if self.bridge_sha256 == self.transport_sha256 or (
-                self.mobile and digest(self.mobile.secret) in {self.bridge_sha256, self.transport_sha256}):
+        routes = (self, *self.friends)
+        if self.friends and not self.invites_sha256:
+            raise ValueError("好友路由必须启用独立审批")
+        if (len({r.account_sha256 for r in routes}) != len(routes) or
+                len({r.sender_sha256 for r in routes}) != len(routes)):
+            raise ValueError("禁止重复登记机器人或发件人")
+        keys = [k for r in routes for k in (r.bridge_sha256, r.transport_sha256)]
+        if self.invites_sha256:
+            keys.append(self.invites_sha256)
+        if self.mobile:
+            keys.append(digest(self.mobile.secret))
+        if len(set(keys)) != len(keys):
             raise ValueError("禁止复用传输凭证")
         return self
 
     @property
+    def actor(self):
+        # Preserve the original owner's actor, workspace and OAuth binding fingerprint.
+        return "wx-" + digest(self.account_sha256 + self.sender_sha256)[:28]
+
+    @property
     def peers(self):
-        name = "wx-" + digest(self.account_sha256 + self.sender_sha256)[:28]
-        return [Peer(name=name, role="user", bot_sha256=self.bridge_sha256,
-                     transport_sha256=self.transport_sha256, gateway_port=self.gateway_port)]
+        return [(Peer if route is self else FriendPeer)(
+            name=route.actor, role="user", bot_sha256=route.bridge_sha256,
+            transport_sha256=route.transport_sha256, gateway_port=self.gateway_port)
+            for route in (self, *self.friends)]
 
     @classmethod
     def load(cls, filename):
@@ -58,31 +87,53 @@ class InvestorSettings(BaseModel, extra="forbid", frozen=True):
             raise AuthError("无法读取微信投资用户配置") from None
 
 
+class InvestorInvites(WeixinInvites):
+    consent = "weixin-friend-v1"
+    approved_text = "已通过。请在原私聊发「投资接入」，已连接可发「初始化进度」。"
+    disclosure = ("将向邀请人提交申请。批准后仍须本人连接助理，另行授权同花顺只读查询。"
+                  "核对本人账户并确认后才保存授权和账本。可撤回申请或解绑助理。")
+
+    async def disabled(self, actor):
+        if ledger := self.admission.ledgers.get(actor):
+            await ledger.cancel()
+
+
 class Investor(Provider):
     directory = "openclaw-investor"
     notice = ("将原微信私聊连接到独立投资工作区，允许助理只读访问该用户的投资账本和投资记忆。"
               "初始化只向微信返回脱敏核验信息。同花顺另行授权。不会下单。")
 
-    def __init__(self, settings, origin):
-        super().__init__(settings, origin)
-        self.actor = settings.peers[0].name
-        self.ledger = MobileLedger(self)
-        # Only the local operator can provision a user. No chat command can grant admission.
+    def bind_peers(self):
+        settings = self.settings
+        self.routes = (settings, *settings.friends)
+        self.ledgers = {route.actor: MobileLedger(self, route.actor) for route in self.routes}
+        self.invites = None
+        if settings.invites_sha256:
+            self.invites = InvestorInvites(self, WeixinSettings(
+                bridge_sha256=settings.invites_sha256, admin_account_sha256=settings.account_sha256,
+                admin_sender_sha256=settings.sender_sha256))
+        # Provision only the original owner. A friend's transport alone grants no consent.
+        actor = settings.actor
         with self.db() as db:
+            if self.invites and db.execute("SELECT 1 FROM wx_admin WHERE owner<>?",
+                                           (self.invites.owner,)).fetchone():
+                raise AuthError("管理员变更，停止好友接入")
             db.execute("""INSERT INTO applications(ref,actor,status,created,consent,reviewer,uid)
                 SELECT ?,?,'approved',?,'weixin-investor-v1','local-operator',?
                 WHERE NOT EXISTS (SELECT 1 FROM applications WHERE actor=?)""",
-                       (secrets.token_hex(6), self.actor, int(time.time()), secrets.token_hex(16), self.actor))
+                       (secrets.token_hex(6), actor, int(time.time()), secrets.token_hex(16), actor))
+        super().bind_peers()
 
     def trusted(self, request):
         auth = request.headers.getlist("authorization")
-        return ("origin" not in request.headers and len(auth) == 1 and auth[0].startswith("Bearer ")
-                and len(auth[0][7:]) >= 32 and secrets.compare_digest(
-                    digest(auth[0][7:]), self.settings.bridge_sha256))
+        if ("origin" not in request.headers and len(auth) == 1 and auth[0].startswith("Bearer ")
+                and len(auth[0][7:]) >= 32):
+            key = digest(auth[0][7:])
+            return next((r for r in self.routes if secrets.compare_digest(key, r.bridge_sha256)), None)
 
     async def consent(self, request):
         # Only the original, in-flight DM handler receives the native authorization redirect.
-        if request.method != "POST" or not self.trusted(request):
+        if request.method != "POST" or not (route := self.trusted(request)):
             return JSONResponse({}, 401)
         flow = digest(request.query_params.get("flow", ""))
         attempt = digest(request.headers.get("x-stock-attempt", ""))
@@ -91,55 +142,59 @@ class Investor(Provider):
             changed = db.execute(
                 "UPDATE consent SET phrase=? WHERE actor=? AND flow=? AND browser=? AND phrase IS NULL "
                 "AND client IS NOT NULL AND code IS NULL AND expires>unixepoch()",
-                (phrase, self.actor, flow, attempt)).rowcount
+                (phrase, route.actor, flow, attempt)).rowcount
         if not changed:
             return JSONResponse({}, 403)
         return JSONResponse({"text": f"{self.notice}\n5 分钟内发「确认连接 {phrase}」，或发「取消连接」。"})
 
     async def direct(self, request):
-        if not self.trusted(request):
+        route = self.trusted(request)
+        if not route:
+            if self.invites:
+                return await self.invites.endpoint(request)
             return JSONResponse({}, 401)
         try:
             message = Message.model_validate_json(await request.body())
         except ValueError:
             return JSONResponse({}, 400)
-        if (digest(message.account) != self.settings.account_sha256 or
-                digest(message.sender) != self.settings.sender_sha256):
+        if (digest(message.account) != route.account_sha256 or
+                digest(message.sender) != route.sender_sha256):
             return JSONResponse({}, 403)
-        result = await run_in_threadpool(self.receive, message)
+        ledger = self.ledgers[route.actor]
+        result = await run_in_threadpool(self.receive, route.actor, message)
         if "ledger" in result:
             proofs = request.headers.getlist("x-stock-access-sha256")
             proof = proofs[0] if len(proofs) == 1 else ""
-            result = {"text": await self.ledger.command(*result["ledger"], proof)}
+            result = {"text": await ledger.command(*result["ledger"], proof)}
         if result.pop("unlinked", False):
-            await self.ledger.cancel()
+            await ledger.cancel()
         return JSONResponse(result)
 
-    def receive(self, message):
+    def receive(self, actor, message):
         now = int(time.time())
         with self.db() as db:
             row = db.execute("SELECT * FROM applications WHERE actor=? AND status='approved'",
-                             (self.actor,)).fetchone()
+                             (actor,)).fetchone()
             if not row or abs(now - message.timestamp) > 60:
                 return {"text": "用户未开通或消息已过期。"}
             if not db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,'direct',NULL)",
-                              (self.actor, digest(message.event), now)).rowcount:
+                              (actor, digest(message.event), now)).rowcount:
                 return {"text": "消息已处理，请发「初始化进度」。"}
             verb, _, ref = message.text.strip().partition(" ")
             if verb == "投资接入" and not ref:
                 self.approved(db, row, "连接", "", now)
                 attempt = secrets.token_urlsafe(32)
-                db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), self.actor))
+                db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), actor))
                 return {"connect": attempt}
             if verb in VERBS:
                 return {"ledger": (verb, ref.strip())}
             if verb == "确认连接":
                 grant = db.execute("SELECT * FROM consent WHERE actor=? AND phrase=? AND expires>? "
                                    "AND client IS NOT NULL AND code IS NULL AND confirmed=0",
-                                   (self.actor, ref.strip(), now)).fetchone()
+                                   (actor, ref.strip(), now)).fetchone()
                 if not grant:
                     return {"text": "确认无效或已过期，请重新发「投资接入」。"}
-                db.execute("UPDATE consent SET confirmed=1 WHERE actor=?", (self.actor,))
+                db.execute("UPDATE consent SET confirmed=1 WHERE actor=?", (actor,))
                 return {"callback": self.callback_url(db, grant)}
             if verb in {"取消连接", "解绑", "确认解绑"}:
                 kind, _, text = self.approved(db, row, verb, ref.strip(), now)

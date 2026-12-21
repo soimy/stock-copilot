@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import httpx2
 import pytest
@@ -23,18 +24,18 @@ from stock_copilot.openclaw import relay
 from stock_copilot.openclaw.admission import digest
 from stock_copilot.openclaw.investor import InvestorSettings, create_investor_app
 from stock_copilot.openclaw.ledger import sample_batch
-from test_openclaw import ORIGIN, investor_dm, investor_settings, login, rpc
+from test_openclaw import ORIGIN, investor_dm, investor_settings, key, login, rpc
 
 
 @pytest.fixture
-def pilot(tmp_path, monkeypatch):
+def pilot(tmp_path, monkeypatch, request):
     site = "https://consent.example.org"
     secret = "s" * 43
     public = dict(origin=site, client_id="test-client")
-    settings = InvestorSettings(**investor_settings().model_dump(exclude={"mobile"}),
-                                mobile={**public, "secret": secret})
+    settings = InvestorSettings(**{**investor_settings().model_dump(),
+        **getattr(request, "param", {}), "mobile": {**public, "secret": secret}})
     service = relay.create_relay(relay.RelayConfig(**public, installations=[digest(secret)]))
-    case = SimpleNamespace(calls=[], exchanged=[], batch=sample_batch(), fault="",
+    case = SimpleNamespace(settings=settings, challenges={}, calls=[], exchanged=[], batch=sample_batch(), fault="",
                            users=tmp_path / "data" / "openclaw-investor" / "users")
 
     def outbound(req):
@@ -56,13 +57,18 @@ def pilot(tmp_path, monkeypatch):
     def exchange(client_id, **params):
         case.exchanged.append(client_id)
         assert client_id == public["client_id"] and params["grant_type"] == "authorization_code"
-        assert params["redirect_uri"] == site + relay.CALLBACK and params["code"] == "broker-code"
+        assert params["redirect_uri"] == site + relay.CALLBACK and params["code"] in case.challenges
         challenge = hashlib.sha256(params["code_verifier"].encode()).digest()
-        assert base64.urlsafe_b64encode(challenge).decode().rstrip("=") == case.challenge
-        return dict(access_token="private-token", refresh_token="refresh", expires_at=time.time()+600,
+        assert base64.urlsafe_b64encode(challenge).decode().rstrip("=") == case.challenges[params["code"]]
+        token = "private-token" if params["code"] == "broker-code" else "other-token"
+        return dict(access_token=token, refresh_token="refresh", expires_at=time.time()+600,
                     client_id=client_id)
 
     async def fetch(token):
+        if token == "other-token":
+            batch = sample_batch()
+            batch.accounts.pop()
+            return batch
         assert token == "private-token"
         if case.fault == "slow":
             case.running.set()
@@ -81,20 +87,20 @@ def pilot(tmp_path, monkeypatch):
     def dm(text, **extra):
         return investor_dm(c, "alice", text, token=case.token, **extra)
 
-    def phone():
-        message = dm("授权账本")
+    def phone(send=dm, code="broker-code"):
+        message = send("授权账本")
         assert "5 分钟" in message and secret not in message
         url = message.splitlines()[-1]
         assert url.startswith(site + "/open?ticket=") and "state" not in url
         jump = browser.post(url, headers={"Origin":site})
         params = parse_qs(urlsplit(jump.headers["location"]).query)
-        case.challenge = params["code_challenge"][0]
-        res = browser.get(relay.CALLBACK, params={"state":params["state"][0], "code":"broker-code"})
+        case.challenges[code] = params["code_challenge"][0]
+        res = browser.get(relay.CALLBACK, params={"state":params["state"][0], "code":code})
         return re.search(r"核对授权 [0-9]{8}", browser.get(res.headers["location"]).text)[0]
 
-    def progress():
+    def progress(send=dm):
         for _ in range(100):
-            result = dm("初始化进度")
+            result = send("初始化进度")
             if result != mobile.CHECKING:
                 return result
             time.sleep(0.01)
@@ -253,3 +259,140 @@ def test_expiry_during_staging_blocks_publication(pilot, monkeypatch, expired):
     monkeypatch.setattr(LedgerDatabase, "save_batch", expire_after_save)
     assert "未完成" in pilot.dm(confirm)
     assert not list(pilot.users.iterdir())
+
+
+FRIEND = dict(account_sha256=digest("bob-bot"), sender_sha256=digest("bob"),
+              bridge_sha256=digest(key("bob-wx")), transport_sha256=digest(key("bob-transport")))
+INVITES = dict(invites_sha256=digest(key("invites")), friends=[FRIEND])
+
+
+def test_investor_routes_must_be_independent():
+    owner = investor_settings()
+    assert InvestorSettings(**{**owner.model_dump(), **INVITES}).peers[0] == owner.peers[0]
+    for bad in (dict(invites_sha256=None), dict(invites_sha256=owner.bridge_sha256),
+                dict(friends=[FRIEND, FRIEND]),
+                dict(friends=[{**FRIEND, "account_sha256": owner.account_sha256}]),
+                dict(friends=[{**FRIEND, "sender_sha256": owner.sender_sha256}]),
+                dict(friends=[{**FRIEND, "bridge_sha256": owner.transport_sha256}])):
+        with pytest.raises(ValueError):
+            InvestorSettings(**{**owner.model_dump(), **INVITES, **bad})
+
+
+def admission(c, who, text):
+    return c.post("/weixin", headers={"Authorization": "Bearer " + key("invites")}, json=dict(
+        kind="direct", account="one-bot" if who == "alice" else "bob-bot", sender=who,
+        event=str(uuid4()), timestamp=int(time.time()), text=text)).json()
+
+
+def friend_dm(c, who, text, token=None, **extra):
+    headers = {"Authorization": "Bearer " + key("bob-wx")}
+    if token:
+        headers["X-Stock-Access-SHA256"] = digest(token)
+    res = c.post("/weixin", headers=headers, json=dict(
+        kind="direct", account="bob-bot", sender=who, timestamp=int(time.time()),
+        event=extra.get("event", str(uuid4())), text="投资接入" if text == "连接" else text))
+    if who != "bob":
+        assert res.status_code == 403
+        return ""
+    assert res.status_code == 200
+    return res.json().get("text") or res.json()
+
+
+def approve_friend(c):
+    assert "未开通" in friend_dm(c, "bob", "投资接入")
+    assert "已接入" in admission(c, "alice", "管理员接入")["text"]
+    session = admission(c, "alice", "邀请")["start"]["session"]
+    scan = dict(kind="bound", account="bob-bot", sender="bob", session=session)
+    auth = {"Authorization": "Bearer " + key("invites")}
+    assert c.post("/weixin", headers=auth, json=scan).json()["bound"]
+    assert not c.post("/weixin", headers=auth, json=scan).json()["bound"]
+    assert "本人连接" in admission(c, "bob", "申请")["text"]
+    submitted = admission(c, "bob", "确认申请")["text"]
+    ref, word = re.search(r"申请 (\w+) 已提交。核对词 (\w+)", submitted).groups()
+    assert "未开通" in friend_dm(c, "bob", "投资接入")
+    assert "不符" in admission(c, "alice", f"通过 {ref} wrong")["text"]
+    assert "已通过" in admission(c, "alice", f"通过 {ref} {word}")["text"]
+    result = admission(c, "bob", "进度")["text"]
+    assert "已通过" in result and "初始化进度" in result and "账本" not in result
+    assert "投资接入" in friend_dm(c, "bob", "授权账本")
+    _, grant = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
+    return ref, grant["access_token"]
+
+
+@pytest.mark.parametrize("pilot", [INVITES], indirect=True)
+@pytest.mark.parametrize("end", ["save", "disable", "restart"])
+def test_interleaved_approved_weixin_investors(pilot, end):
+    p, c = pilot, pilot.client
+    ref, token = approve_friend(c)
+    assert rpc(c, "alice", token).status_code == rpc(c, "bob", p.token).status_code == 401
+    assert rpc(c, "bob", token).status_code == 200
+    assert "投资接入" in friend_dm(c, "bob", "授权账本", p.token)
+    assert "投资接入" in investor_dm(c, "alice", "授权账本", token=token)
+
+    def friend(text, **extra):
+        return friend_dm(c, "bob", text, token, **extra)
+
+    a, b = p.phone(), p.phone(friend, "friend-code")
+    assert "核验" in p.dm(b, event="same")
+    assert "核验" in friend(a, event="same")
+    assert "不匹配" in p.progress() and "不匹配" in p.progress(friend)
+    assert not p.exchanged and not p.users.exists()
+    assert "核验" in friend(b) and "核验" in p.dm(a)
+    first, second = p.progress(), p.progress(friend)
+    assert "2 个账户" in first and "1 个账户" in second
+    mine, other = (re.search(r"确认账本 [a-f0-9]{12}", page)[0] for page in (first, second))
+    assert "无效" in friend(mine) and "无效" in p.dm(other) and not p.users.exists()
+    if end == "disable":
+        assert "已停用" in admission(c, "alice", "停用 " + ref)["text"]
+        assert "未开通" in friend(other) and rpc(c, "bob", token).status_code == 401
+        assert "已核验并保存" in p.dm(mine)
+        assert len(list(p.users.iterdir())) == 1
+    elif end == "save":
+        with ThreadPoolExecutor(2) as pool:
+            results = [pool.submit(p.dm, mine), pool.submit(friend, other)]
+            assert all("已核验并保存" in result.result() for result in results)
+        with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
+            rows = dict(db.execute("SELECT actor,uid FROM applications WHERE status='approved'"))
+        assert len(set(rows.values())) == 2
+        assert "账本" not in admission(c, "bob", "进度")["text"]
+        notices = c.post("/weixin", headers={"Authorization": "Bearer " + key("invites")},
+                         json={"kind": "poll"}).json()["notices"]
+        assert len(notices) == 1 and "账本" not in notices[0]["body"]
+        for actor, expected, count in [(p.settings.actor, "private-token", 2),
+                                       (p.settings.friends[0].actor, "other-token", 1)]:
+            root = p.users / rows[actor]
+            assert json.loads((root / "tzzb.json").read_bytes())["access_token"] == expected
+            saved = LedgerDatabase(root / "portfolio_ledger.db")
+            assert saved.get_summary_counts(p.batch.snapshot_date)["account_snapshots"] == count
+    with TestClient(create_investor_app(p.settings, 31940), base_url=ORIGIN) as fresh:
+        assert rpc(fresh, "alice", p.token).status_code == 200
+        assert rpc(fresh, "bob", token).status_code == (401 if end == "disable" else 200)
+        if end == "restart":
+            assert "无效" in friend_dm(fresh, "bob", other, token)
+            assert "无效" in investor_dm(fresh, "alice", mine, token=p.token)
+            assert not p.users.exists()
+
+
+def test_existing_owner_survives_invitation_rollout_and_invalid_admin(pilot):
+    p = pilot
+    p.dm(p.phone())
+    action = re.search(r"确认账本 [0-9a-f]{12}", p.progress())[0]
+    assert "已核验并保存" in p.dm(action)
+    before = {f: f.read_bytes() for f in p.users.glob("*/*") if f.is_file()}
+    assert len(before) >= 2
+    settings = InvestorSettings(**{**p.settings.model_dump(), **INVITES})
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+        assert "已保存首批" in investor_dm(c, "alice", "初始化进度", token=p.token)
+        ref, token = approve_friend(c)
+        assert rpc(c, "bob", token).status_code == 200
+        link = friend_dm(c, "bob", "授权账本", token)
+        assert "/open?ticket=" in link
+        assert "已停用" in admission(c, "alice", "停用 " + ref)["text"]
+        assert p.calls[-1] == "/cancel"
+    with pytest.raises(AuthError):
+        create_investor_app(settings.model_copy(update={"sender_sha256": digest("other")}), 31940)
+    with TestClient(create_investor_app(p.settings, 31940), base_url=ORIGIN) as c:
+        assert rpc(c, "alice", p.token).status_code == 200
+        assert rpc(c, "bob", token).status_code == 401
+        assert not admission(c, "alice", "管理员接入")
+        assert {f: f.read_bytes() for f in p.users.glob("*/*") if f.is_file()} == before
