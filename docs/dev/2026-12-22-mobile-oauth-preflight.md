@@ -1,13 +1,13 @@
 # 2026-12-22 微信同花顺真实授权前核查
 
-**一名预登记用户已在原微信私聊完成真实公网回调、换票和只读范围验证。** 这次没有查询或保存账本。已恢复原投资服务和 `ffca5eb` 演练站点，好友入口仍关闭。
+**一名预登记用户已在原微信私聊完成公网只读授权和首次保存。** 上午仅核对回调、换票和只读范围，下午经本人同意在全新的独立测试工作区接入账本。已恢复原投资服务和 `ffca5eb` 演练站点，好友入口仍关闭。
 
 ## 核查结果
 
 | 项目 | 本次证据 | 目前结论和待确认项 |
 | --- | --- | --- |
 | 同花顺授权服务器 | 匿名读取[授权元数据](https://tzzb.10jqka.com.cn/.well-known/oauth-authorization-server)返回 200。声明授权码、刷新、S256、动态注册、公共客户端认证方式 `none`。 | 已按用户许可仅注册一次，回执确认唯一回调 `https://stock.nanoo.app/broker/oauth/callback`，见下文。复用已登记的客户端，不要重新注册。 |
-| 资源和范围 | [根路径资源元数据](https://tzzb.10jqka.com.cn/.well-known/oauth-protected-resource)返回 200，资源标识为站点根地址，未列出范围。带 `/mcp` 后缀的发现路径返回 404。当前客户端使用 `/mcp` 和 `tools.read`，与上次[本人私网联调](2026-12-21-mobile-ledger-consent.md)一致。 | 本轮新客户端以 `/mcp` 为资源换票成功，令牌响应明确返回 `tools.read`。未调用资源端点验证实际数据访问。 |
+| 资源和范围 | [根路径资源元数据](https://tzzb.10jqka.com.cn/.well-known/oauth-protected-resource)返回 200，资源标识为站点根地址，未列出范围。带 `/mcp` 后缀的发现路径返回 404。当前客户端使用 `/mcp` 和 `tools.read`，与上次[本人私网联调](2026-12-21-mobile-ledger-consent.md)一致。 | 上午以 `/mcp` 为资源换票，令牌响应明确返回 `tools.read`。下午复用同一公共客户端重新授权并成功读取首批账本。 |
 | 部署 | 自定义域名有效，只有生产 Pages 绑定原 SQLite Durable Object。Worker 无公开子域、预览 URL、已启用的可观测日志、Logpush 或尾随消费者。网关和原配置核对一致。当日网关日志按固定格式查找，未命中完整票据、核对指令或含参回调地址。 | 不能据此断言平台、微信或浏览器不保留记录。[Pages 实时日志](https://developers.cloudflare.com/pages/functions/debugging-and-logging/)和 [Worker 日志](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)需分别核对，关闭调试采集。 |
 | 网络错误上报 | 不带凭证访问入口、回调与失败页，均返回 `no-store`、`no-referrer`，也有 Cloudflare 的 `NEL` 和 `Report-To`。成功采样为 0，策略有效期 7 天。当前账户未找到根域或子域的可管理 Zone。 | [NEL 报告](https://developers.cloudflare.com/network-error-logging/)可包含 URL。已记录风险，本阶段暂不处理。 |
 | 超额与存储 | 生产、预览均已从 `fail_open=true` 切到 `false`。[Pages 免费请求](https://developers.cloudflare.com/pages/functions/pricing/)与 Workers 共享额度，[DO 请求与 SQLite 写入](https://developers.cloudflare.com/durable-objects/platform/pricing/)另计。DO 保留短时密文，5 分钟过期不等于物理清除，[SQLite 恢复历史](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/)最长可回溯 30 天。 | 已回读两环境 [Fail closed](https://developers.cloudflare.com/pages/functions/routing/) 和旧版本可用性。确认平台前置流量防护。未在公网压测或耗尽配额。 |
@@ -50,6 +50,14 @@
 3. 更新临时 Worker 后，用户重新发起，确认原微信收到「授权验证通过，同花顺已确认只读权限」。[验证分支](../../src/stock_copilot/openclaw/mobile_ledger.py)须匹配原请求人、回执和状态，使用本机 PKCE 校验值换票，[权限检查](../../src/stock_copilot/sync/oauth.py)仅在明确返回 `tools.read` 时给出该成功提示。依据为用户反馈及对应代码路径，核查记录不含微信私聊记录、回调参数或令牌。未记录当次手机网络类型。
 4. 当日 11:28（北京时间）恢复原投资服务、演练 Worker 和演练入口。回读确认原网关配置、插件、启动定义、绑定和两环境超额策略保持一致。已移除临时服务、恢复任务及本机临时凭证文件。原演练凭证已通过创建、取消、模拟拒绝、同意、领取和重放拒绝复测。没有请求撤销同花顺侧授权。
 
-本地 Python 全量 128 项、Cloudflare 互通 33 项、Worker 与微信演练 12 项、OpenClaw 11 项通过。已有工作区的防覆盖测试使用合成数据。真实验证不调用账本查询和保存，也不留存换得的令牌。
+本地 Python 全量 128 项、Cloudflare 互通 33 项、Worker 与微信演练 12 项、OpenClaw 11 项通过。已有工作区的防覆盖测试使用合成数据。上午的验证未查询或保存账本，也未留存换得的令牌。
 
-后续仍需单独验证真实拒绝、隔离身份首次查询与保存、两名用户的准入及跨工作区隔离。保留原账本，勿重新注册公网客户端。
+## 独立测试账本首次保存
+
+1. **范围**　本人选择用原微信私聊和全新测试目录。版本 `bc31606` 复用原请求人身份和绑定，[临时投资服务](../cloudflare-mobile.md#独立测试账本)仅允许本人，微信与 MCP 都指向 `trial-users/<uid>`。切换前确认测试目录不存在。暂停演练超过 5 分钟，启用临时安装凭证和定时恢复任务。北京时间 17:43 核实公网授权页、同花顺跳转参数及取消后测试票据失效，再切换本机投资服务。
+2. **本人核对**　本人发「授权账本」，在手机上完成同花顺授权并把核对指令发回原私聊。[投资服务](../../src/stock_copilot/openclaw/mobile_ledger.py)主动领取回执、换票，用[适配器](../../src/stock_copilot/sync/tzzb_adapter.py)只读查询账户、持仓及当日流水。待确认批次留在内存。用户报告收到「已核验并保存」，对应代码要求原私聊发回本批确认指令，保存前复核会话和有效期。没有收集账号、持仓明细或核对指令作为验收记录。
+3. **读回与恢复**　确认前未见测试目录。切回前后均核实测试凭证和快照库独立且权限为 `0600`，SQLite 只读检查通过，状态为 `complete` 且存在账户快照。日常凭证和数据库的文件标识、大小、权限与修改时间未变，未读取日常账本内容。17:47 恢复原投资服务、演练 Worker 和微信演练入口，核对绑定、启动配置、插件和公网版本，移除临时恢复任务及本机临时安装密钥文件。模拟拒绝、同意、领取和拒绝重放复测通过。保留独立测试账本和凭证，未撤销同花顺侧授权。
+
+**SQLite 复查**　此次测试库按普通只读方式连同 WAL 读取正常。仅以 `immutable=1` 打开主文件时看不到快照表，请保留整个目录，勿单独搬动主库或删除配套文件。合成测试复现了改名时暂存库连接仍可用。后续修复 `35728fa` 保留事务提交与回滚，并在退出时关闭连接。新增测试验证移动前所有暂存连接都已关闭，移动后单独主库可读。Python 全量 132 项、本地 Cloudflare 互通 37 项通过。修复未重新部署到日常服务，未改写已保存的测试库。
+
+本次未记录手机网络类型，未验证持续同步、券商数据时效或同花顺令牌刷新。真实拒绝、两名获批微信用户分别使用蜂窝网络完成接入及跨用户隔离仍待验收。
