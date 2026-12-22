@@ -170,6 +170,18 @@ Agent 按需用 `pulse` 查询即时盘面，用 `memory_query`、`dossier` 和 
 2. 先用最新行情检查全局风险。若风险命中，按防守规则跳转并关闭旧复核。对 `CONFIRMED` 复查上述行情条件，条件已消失则走 `WAIT` 分支，防守或确认数据不足则走 `INSUFFICIENT_DATA` 分支。防守规则本身触发的复核，在该规则仍成立、其他防守规则均明确解除时，可沿不发通知的 `CONFIRMED` 出口继续。防守期间始终禁止机会通知。其他三种复核结果只需取防守规则所需的行情。
 3. 复核出口中，只有通过上述校验的 `CONFIRMED` 可以发出机会通知。建计划时拒绝其他结果分支上的通知动作。风险提醒由独立行情规则产生。宿主只根据 `notify.requested` 转发，避免直接发送复核意见后又收到同一提醒。
 
+**复核回执。** 成功回传时，`resolution` 记录提交结果 `submitted_result`、实际分支 `effective_result`、处理时间 `resolved_at`、到达阶段 `next_state` 和缺失字段 `missing`。原事件的 `evidence` 保留首次触发依据，`resolution.evidence` 给出来源规则的复查证据。未复查或没有可用证据时后者为空或省略。
+
+| `resolution.reason` | 实际处理 |
+| --- | --- |
+| `null` | 按提交结果执行，是否产生通知仍由出口决定。 |
+| `condition_not_met` | 来源规则已不成立，走 `WAIT`。 |
+| `condition_unknown` | 来源规则无法判断，走 `INSUFFICIENT_DATA`。 |
+| `guard_blocked` | 防守条件仍成立或无法确认已解除，走 `INSUFFICIENT_DATA`。 |
+| `guard_preempted` | 防守规则抢先跳转，未执行复核分支，`effective_result` 为 `null`。 |
+
+防守干预时，`resolution.guards` 列出相关规则的零起始索引 `index`、命中状态 `matched`（未知为 `null`）和证据。回执随原复核请求保存，重复回传返回同一响应。重新查询原游标可见回执，不追加事件，不返回 `rationale`，不改变 JSONL 或 Webhook 正文。旧记录不推断实际结果。
+
 ### 三种接收方式，一份事件记录
 
 - **JSONL**。每行一条事件，标准输出只含 JSON。持续运行时按游标读取事件表，包括由另一进程 `resolve` 产生的事件。首次启动默认从启动时的最新游标开始，重启可指定 `--after` 补取。宿主成功处理后保存游标。

@@ -166,6 +166,8 @@ stock-copilot watchlist run --interval 30
 - `notify.requested` 交由宿主通知用户，明确风险可直接转发。
 - `review.requested` 才唤起模型，参考 `question`、`evidence` 和原策略按需补查 `pulse`、`dossier`、记忆和快讯。用 `watchlist resolve --stdin` 回传 `{"event_id":"<事件ID>","revision":1,"result":"WAIT","rationale":"等待进一步确认"}`。结果可选 `CONFIRMED`、`WAIT`、`INVALIDATED` 或 `INSUFFICIENT_DATA`。等待期间继续检查风险。仅依据有效通知事件提醒用户。
 
+**复核追溯。** `resolve` 和 `events` 中已处理的复核请求都可查看 `resolution`。对照 `submitted_result` 与 `effective_result`，用 `reason`、`evidence`、`missing` 和 `guards` 核实改判原因。例如价格离开区间后，提交的 `CONFIRMED` 可能按 `WAIT` 执行。若防守规则抢先跳转，实际复核结果为 `null`。旧记录没有此字段。
+
 ### 可选的 HTTP Webhook
 
 由运行方在**实际保存账本的工作区根目录**创建 `watch-webhook.json`，仅限文件所有者读写（权限 0600）。默认不发送。远程模式配置在服务器对应用户目录，CLI 和 MCP 参数均不能指定收件地址或密钥。不要把配置提交到仓库。

@@ -58,6 +58,11 @@ def test_resolve_idempotency_pagination_and_replay(watch):
     result = store.resolve(*args)
     assert store.resolve(*args) == result
     assert result["events"][0]["reason"] == "opportunity"
+    audit = result["resolution"]
+    assert audit["submitted_result"] == audit["effective_result"] == "CONFIRMED"
+    assert audit["reason"] is None and audit["next_state"] == "done"
+    assert audit["evidence"] == e["evidence"]
+    assert "resolution" not in result["events"][0]
     with pytest.raises(ValueError):
         store.resolve(e["event_id"], 1, "WAIT", "no")
     page = store.events(0, 1)
@@ -67,6 +72,81 @@ def test_resolve_idempotency_pagination_and_replay(watch):
     assert not page["has_more"] and page["events"][0]["active"]
     clock[0] += timedelta(minutes=3)
     assert not store.events(e["cursor"])["events"][0]["active"]
+
+
+def test_confirmation_rechecks_price_and_keeps_the_original_decision(watch, monkeypatch):
+    store, clock = watch
+    plan = example()
+    plan["states"]["seek"]["transitions"][0]["to"] = "review"
+    del plan["states"]["confirm"]
+    store.put("price", plan)
+    e, = store.scan()["events"]
+    clock[0] += timedelta(seconds=12)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 10.3) for s in needs})
+    args = e["event_id"], 1, "CONFIRMED", "合成复核意见"
+    result = store.resolve(*args)
+    assert not result["events"]
+    audit = result["resolution"]
+    assert audit["submitted_result"] == "CONFIRMED" and audit["effective_result"] == "WAIT"
+    assert audit["reason"] == "condition_not_met" and audit["next_state"] == "cooldown"
+    assert audit["resolved_at"] == clock[0].isoformat() and not audit["missing"]
+    assert audit["evidence"] == [{"field": "quote.price", "value": 10.3,
+                                  "as_of": clock[0].isoformat(), "required": [9.8, 10.1]}]
+    clock[0] += timedelta(minutes=5)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: pytest.fail("unexpected replay fetch"))
+    assert store.resolve(*args) == result
+    history, = store.events()["events"]
+    assert history["resolution"] == audit and history["evidence"] == e["evidence"]
+    assert args[-1] not in str(history) and not history["active"]
+
+
+@pytest.mark.parametrize("missing,reason", [
+    ("minute", "condition_unknown"), ("quote", "guard_blocked"),
+])
+def test_incomplete_recheck_explains_which_data_blocked_confirmation(watch, monkeypatch, missing, reason):
+    store, clock = watch
+    e = review(watch)
+    row = observed(clock[0])
+    del row[missing]
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: row for s in needs})
+    audit = store.resolve(e["event_id"], 1, "CONFIRMED", "ok")["resolution"]
+    assert audit["effective_result"] == "INSUFFICIENT_DATA" and audit["reason"] == reason
+    assert any(name.startswith(missing + ".") for name in audit["missing"])
+    if missing == "quote":
+        assert audit["guards"] == [{"index": 0, "matched": None, "evidence": []}]
+
+
+def test_legacy_resolution_replays_without_inferring_a_result(watch):
+    store, clock = watch
+    e = review(watch)
+    args = e["event_id"], 1, "WAIT", "ok"
+    answer = store.resolve(*args)
+    assert answer.pop("resolution")["effective_result"] == "WAIT"
+    with store._db() as db, db:
+        db.execute("UPDATE watch_events SET resolution=json_remove(resolution,'$.response.resolution')")
+    assert store.resolve(*args) == answer
+    assert "resolution" not in store.events()["events"][0]
+
+
+def test_clock_rollback_during_review_leaves_request_retryable(watch, monkeypatch):
+    store, clock = watch
+    store.put("one", dict(example(), initial="review", valid_from=START.isoformat()))
+    e, = store.scan()["events"]
+    args = e["event_id"], 1, "WAIT", "ok"
+    original = store.market.fetch
+
+    def rollback(needs):
+        clock[0] -= timedelta(seconds=1)
+        return original(needs)
+
+    monkeypatch.setattr(store.market, "fetch", rollback)
+    with pytest.raises(ValueError, match="复核已失效"):
+        store.resolve(*args)
+    pending, = store.events()["events"]
+    assert pending["active"] and "resolution" not in pending
+    clock[0] = START
+    monkeypatch.setattr(store.market, "fetch", original)
+    assert store.resolve(*args)["resolution"]["effective_result"] == "WAIT"
 
 
 def test_expiry_and_cancel_disallow_old_reviews(watch):
@@ -273,7 +353,12 @@ def test_only_confirmation_fetches_source_but_all_results_check_risk(watch, monk
         requests.append(needs)
         return {s: quote(clock[0], 9) for s in needs}
     monkeypatch.setattr(store.market, "fetch", fetch)
-    alert, = store.resolve(e["event_id"], 1, result, "合成证据")["events"]
+    response = store.resolve(e["event_id"], 1, result, "合成证据")
+    alert, = response["events"]
+    audit = response["resolution"]
+    assert audit["submitted_result"] == result and audit["effective_result"] is None
+    assert audit["reason"] == "guard_preempted" and audit["next_state"] == "done"
+    assert audit["guards"] == [{"index": 0, "matched": True, "evidence": alert["evidence"]}]
     assert alert["reason"] == "risk"
     fields = {"quote.price"}
     if result == "CONFIRMED":

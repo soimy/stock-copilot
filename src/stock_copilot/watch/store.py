@@ -177,7 +177,14 @@ def events(after=0, limit=100):
         rows = db.execute("SELECT * FROM watch_events WHERE cursor>? ORDER BY cursor LIMIT ?",
                           (after, limit + 1)).fetchall()
         at = now()
-        page = [_read_event(r, at) for r in rows[:limit]]
+        page = []
+        for row in rows[:limit]:
+            event = _read_event(row, at)
+            if row["resolution"]:
+                response = json.loads(row["resolution"])["response"]
+                if "resolution" in response:
+                    event["resolution"] = response["resolution"]
+            page.append(event)
         return {"events": page, "has_more": len(rows) > limit,
                 "next_cursor": page[-1]["cursor"] if page else after}
 
@@ -198,12 +205,12 @@ def _collect(rows, result=None):
     return market.fetch(needs) if needs else {}
 
 
-def _apply(db, row, quotes, at, result=None):
+def _apply(db, row, quotes, at, resolution=None):
     pid = row["plan_id"]
     plan, p = row["plan"], row["progress"]
     pending = p["pending"]
-    event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, result)
-    if result is None and p["status"] != "expired":
+    event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, resolution)
+    if resolution is None and p["status"] != "expired":
         p["last_error"] = "部分行情不可用" if p.get("missing") else None
         if not p["last_error"]:
             p["last_scan"] = at.isoformat()
@@ -217,7 +224,7 @@ def _apply(db, row, quotes, at, result=None):
         return []
     if pending and pending != p["pending"]:
         db.execute("UPDATE watch_events SET closed=? WHERE event_id=?",
-                   ("resolved" if result else "superseded", pending))
+                   ("resolved" if resolution is not None else "superseded", pending))
     if not event:
         return []
     event.update(plan_id=pid, revision=row["revision"])
@@ -291,7 +298,7 @@ def _review(db, event_id, revision, result, rationale, at):
         return None, saved["response"]
     current = _snapshot(_get(db, row["plan_id"], revision))
     if (not event["active"] or current["progress"]["pending"] != event_id
-            or session_at(at) not in LIVE):
+            or at < datetime.fromisoformat(event["occurred_at"]) or session_at(at) not in LIVE):
         raise WatchError("复核已失效")
     return current, None
 
@@ -316,10 +323,13 @@ def resolve(event_id, revision, result, rationale):
                 _, saved = _review(db, event_id, revision, result, rationale, at)
                 if saved:
                     return saved
-                emitted = _apply(db, row, quotes, at, result)
+                resolution = {"submitted_result": result, "resolved_at": at.isoformat()}
+                emitted = _apply(db, row, quotes, at, resolution)
                 if emitted is None:
                     continue
-                response = {"status": "resolved", "events": emitted}
+                p = row["progress"]
+                resolution.update(next_state=p["state"], missing=p["missing"])
+                response = {"status": "resolved", "events": emitted, "resolution": resolution}
                 record = _json({"result": result, "rationale": rationale, "response": response})
                 db.execute("UPDATE watch_events SET resolution=? WHERE event_id=?", (record, event_id))
             webhook.schedule()

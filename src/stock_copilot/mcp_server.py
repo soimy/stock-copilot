@@ -234,12 +234,12 @@ def copilot_scan_watchlist() -> dict[str, Any]:
     return _watch_call(watch.scan)
 
 
-@mcp.tool(description="只读补取游标之后的盯盘事件，每页 1 至 100 条。仅 active 为真的事件仍需处理。")
+@mcp.tool(description="只读补取游标之后的盯盘事件，每页 1 至 100 条。仅 active 为真的事件仍需处理。已复核事件可含 resolution。")
 def copilot_get_watch_events(after: StrictInt = 0, limit: StrictInt = 100) -> dict[str, Any]:
     return _watch_call(watch.events, after, limit)
 
 
-@mcp.tool(description="回传待复核事件的结果和简短依据。仅按返回的 notify.requested 事件通知用户。")
+@mcp.tool(description="回传复核结果和简短依据。resolution 给出实际结果和改判原因。仅按有效的 notify.requested 通知用户。")
 def copilot_resolve_watch_review(
     event_id: str, revision: StrictInt,
     result: Literal["CONFIRMED", "WAIT", "INSUFFICIENT_DATA", "INVALIDATED"], rationale: str,

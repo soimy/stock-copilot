@@ -48,7 +48,7 @@ def test_risk_preempts_review_and_no_duplicate():
     from stock_copilot.watch.engine import advance
     plan, p, now = pending()
     later = now + timedelta(seconds=15)
-    event = advance(plan, p, quote(later, 9.58), later, "CONFIRMED")
+    event = advance(plan, p, quote(later, 9.58), later, {"submitted_result": "CONFIRMED"})
     assert event["reason"] == "risk" and p["status"] == "completed" and not p["pending"]
     assert not advance(plan, p, quote(later, 9.58), later)
 
@@ -59,7 +59,7 @@ def test_confirm_reuses_source_window(result, expected):
     from stock_copilot.watch.engine import advance
     plan, p, now = pending()
     later = now + timedelta(seconds=10)
-    event = advance(plan, p, observed(later), later, result)
+    event = advance(plan, p, observed(later), later, {"submitted_result": result})
     if expected:
         assert event["reason"] == expected
     else:
@@ -77,7 +77,7 @@ def test_confirmation_is_rechecked_and_held_on_missing_or_changed_evidence():
             row["minute"]["volume_5m_vs_prior"] = 0.5
         else:
             row[missing]["fresh"] = False
-        assert not advance(plan, p, row, when, "CONFIRMED")
+        assert not advance(plan, p, row, when, {"submitted_result": "CONFIRMED"})
         assert p["state"] == "cooldown"
 
 
@@ -145,9 +145,9 @@ def test_review_chain_keeps_original_condition_and_deadline():
     plan["states"]["second"] = plan["states"]["review"]
     plan["states"]["review"] = {**plan["states"]["review"],
                                 "on_result": {"CONFIRMED": {"to": "second"}}}
-    e = advance(plan, p, observed(now), now, "CONFIRMED")
+    e = advance(plan, p, observed(now), now, {"submitted_result": "CONFIRMED"})
     assert e["state"] == "second" and p["source"]["state"] == "confirm"
-    assert not advance(plan, p, quote(now), now, "CONFIRMED")
+    assert not advance(plan, p, quote(now), now, {"submitted_result": "CONFIRMED"})
     assert p["state"] == "cooldown"
 
 
@@ -221,7 +221,7 @@ def test_timed_out_review_chain_keeps_evidence():
     later = now + timedelta(seconds=121)
     request = advance(plan, p, quote(later), later)
     assert request["state"] == "second" and request["evidence"][0]["value"] == 2
-    assert not advance(plan, p, quote(later), later, "CONFIRMED")
+    assert not advance(plan, p, quote(later), later, {"submitted_result": "CONFIRMED"})
     assert p["state"] == "cooldown"
 
 
@@ -336,5 +336,8 @@ def test_review_can_confirm_its_own_guard_without_bypassing_protection(price, no
     p = initial(plan, START)
     assert advance(plan, p, quote(START, 8), START)["type"] == "review.requested"
     later = START + timedelta(seconds=12)
-    assert not advance(plan, p, quote(later, price) if price else {}, later, "CONFIRMED")
+    resolution = {"submitted_result": "CONFIRMED"}
+    assert not advance(plan, p, quote(later, price) if price else {}, later, resolution)
+    if notify:
+        assert resolution["reason"] == "guard_blocked" and resolution["guards"][0]["matched"]
     assert p["state"] == expected

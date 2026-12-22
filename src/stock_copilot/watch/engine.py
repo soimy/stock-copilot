@@ -90,8 +90,8 @@ def _new_evidence(evidence, changed):
     return not inputs or bool(changed.intersection(inputs))
 
 
-def advance(plan, p, row, now, result=None):
-    """Update progress in place. Storage validates the identity of any review result."""
+def advance(plan, p, row, now, resolution=None):
+    """Update progress and any validated review resolution in place."""
     if p["status"] != "active" or now < datetime.fromisoformat(plan["valid_from"]):
         return
     if now >= datetime.fromisoformat(plan["valid_until"]):
@@ -102,6 +102,7 @@ def advance(plan, p, row, now, result=None):
 
     state = plan["states"][p["state"]]
     since = datetime.fromisoformat(p["entered_at"])
+    result = resolution["submitted_result"] if resolution is not None else None
     names = needed(plan, p, result)
     row, changed = _sample(p, row, now, feeds(names))
     missing = []
@@ -113,12 +114,12 @@ def advance(plan, p, row, now, result=None):
         elif row[feed].get(key) is None:
             missing.append(name)
     p["missing"] = sorted(missing)
-    blocked = set()
+    blocked = {}
     winner = None
     for i, guard in enumerate(plan.get("guards", [])):
         hit, evidence = check(guard["when"], row, now, datetime.fromisoformat(plan["valid_from"]))
         if hit is not False:
-            blocked.add(i)
+            blocked[i] = {"index": i, "matched": hit, "evidence": evidence}
         if hit is False and i in p["latched_guards"]:
             p["latched_guards"].remove(i)
         # Evaluate every release even if an earlier rule won this scan.
@@ -126,6 +127,8 @@ def advance(plan, p, row, now, result=None):
             p["latched_guards"].append(i)
             source = {"when": guard["when"], "since": plan["valid_from"], "state": p["state"], "guard": i}
             winner = guard, evidence, source
+            if resolution is not None:
+                resolution.update(effective_result=None, reason="guard_preempted", guards=[blocked[i]])
     if winner:
         return _move(plan, p, now, *winner)
 
@@ -145,17 +148,22 @@ def advance(plan, p, row, now, result=None):
             return
         source = p.get("source")
         evidence = []
+        reason = None
         if result == "CONFIRMED":
             hit = True
             if source:
                 hit, evidence = check(source["when"], row, now, datetime.fromisoformat(source["since"]))
                 # A guard can confirm its own non-notifying path, never an opportunity.
                 if "guard" in source and "notify" not in state["on_result"][result]:
-                    blocked.discard(source["guard"])
+                    blocked.pop(source["guard"], None)
             if blocked or hit is None:
                 result = "INSUFFICIENT_DATA"
+                reason = "guard_blocked" if blocked else "condition_unknown"
+                if blocked:
+                    resolution["guards"] = list(blocked.values())
             elif not hit:
-                result = "WAIT"
+                result, reason = "WAIT", "condition_not_met"
+        resolution.update(effective_result=result, reason=reason, evidence=evidence)
         return _move(plan, p, now, state["on_result"][result], evidence, source)
 
     for index, edge in enumerate(state.get("transitions", [])):

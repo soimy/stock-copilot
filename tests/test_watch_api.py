@@ -59,6 +59,8 @@ def test_cli_lifecycle_and_review(command, remote, sdk_remote, monkeypatch):
     assert alert["reason"] == "opportunity"
     history = command("events", "--limit", "1")
     assert history["has_more"] and not history["events"][0]["active"]
+    assert history["events"][0]["resolution"] == answer["resolution"]
+    assert answer["resolution"]["effective_result"] == "CONFIRMED"
     page = command("events", "--after", str(history["next_cursor"]))
     assert page["events"] == [dict(alert, active=True, inactive_reason=None)]
     assert command("cancel", "--plan-id", pid, "--revision", "2")["status"] == "cancelled"
@@ -86,7 +88,13 @@ def test_stdio_sdk_rejects_overrides_and_shares_personal_workspace(monkeypatch, 
             invalid = dict(plan_id=created["plan_id"], revision=True, action="pause")
             assert (await session.call_tool("copilot_control_watch_plan", invalid)).is_error
             result = await session.call_tool("copilot_scan_watchlist", {})
-            assert result.structured_content["events"][0]["type"] == "review.requested"
+            event, = result.structured_content["events"]
+            assert event["type"] == "review.requested"
+            answer = await session.call_tool("copilot_resolve_watch_review", {
+                "event_id": event["event_id"], "revision": 1, "result": "WAIT", "rationale": "ok"})
+            history = await session.call_tool("copilot_get_watch_events", {})
+            audit = history.structured_content["events"][0]["resolution"]
+            assert audit == answer.structured_content["resolution"] and audit["effective_result"] == "WAIT"
 
     @asynccontextmanager
     async def streams():
