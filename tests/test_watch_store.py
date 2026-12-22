@@ -178,6 +178,7 @@ def test_unheld_shared_symbol_scan_and_cross_workspace(watch, monkeypatch):
         store.resolve(e["event_id"], 1, "CONFIRMED", "too late")
     with local_workspace(Credentials(KeyStore().issue()["api_key"])):
         assert not store.events()["events"] and not store.plans()["plans"]
+        assert store.plans()["scan_stats"] is None
         with pytest.raises(ValueError):
             store.control(e["plan_id"], 1, "pause")
         with pytest.raises(ValueError):
@@ -209,7 +210,77 @@ def test_non_trading_and_outside_validity_skip_fetch(watch, monkeypatch):
         clock[0] = START.replace(hour=hour)
         assert store.scan()["events"] == []
     assert store.plans()["plans"][0]["status"] == "expired"
+    assert store.plans()["scan_stats"] is None
 
+
+def test_scan_stats_count_committed_checks_by_day_and_revision(watch, monkeypatch):
+    store, clock = watch
+    plan = dict(example(), valid_until="2026-12-22T14:57:00+08:00")
+    pid = store.put("one", plan)["plan_id"]
+    store.put("two", plan)
+    assert store.plans()["scan_stats"] is None
+    ticks = iter([1, 1.125, 2, 2.375, 3, 3.25])
+    monkeypatch.setattr(store, "monotonic", lambda: next(ticks))
+    first = store.scan()
+    assert (first["duration_ms"], first["missing_plans"]) == (125, 0)
+    store.control(pid, 1, "pause")
+    clock[0] += timedelta(seconds=30)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: {} for s in needs})
+    second = store.scan()
+    assert (second["duration_ms"], second["scanned"], second["missing_plans"]) == (375, 1, 1)
+    store.control(pid, 1, "resume")
+    data = store.plans(pid)
+    assert data["scan_stats"] == {
+        "day": "2026-12-21", "rounds": 2, "plan_checks": 3, "missing_checks": 1,
+        "missing_rate_pct": 33.33, "avg_duration_ms": 250, "max_duration_ms": 375,
+        "last_duration_ms": 375, "last_scan_at": clock[0].isoformat(),
+    }
+    assert data["plans"][0]["scan_count"] == 1
+    store.put("changed", plan, pid, 1)
+    assert store.plans(pid)["plans"][0]["scan_count"] == 0
+    clock[0] += timedelta(days=1)
+    assert store.plans()["scan_stats"] is None
+    store.scan()
+    stats = store.plans()["scan_stats"]
+    assert (stats["rounds"], stats["plan_checks"], stats["missing_rate_pct"]) == (1, 2, 100)
+    item, = store.plans(pid)["plans"]
+    assert item["scan_count"] == item["missing_scan_count"] == 1 and item["last_scan"] is None
+
+
+@pytest.mark.parametrize("delay", [1, 13 * 3600])
+def test_empty_retry_does_not_move_scan_into_lunch_or_the_next_day(watch, monkeypatch, delay):
+    store, clock = watch
+    before_lunch = START.replace(hour=11, minute=29, second=59)
+    clock[0] = before_lunch
+    store.put("one", example())
+    pid = store.put("two", example())["plan_id"]
+
+    def replace_then_delay(needs):
+        if "600001.SH" in needs:
+            store.put("changed", dict(example(), symbol="600002.SH"), pid, 1)
+        else:
+            clock[0] += timedelta(seconds=delay)
+        return {s: quote(clock[0], 12) for s in needs}
+
+    monkeypatch.setattr(store.market, "fetch", replace_then_delay)
+    assert store.scan()["scanned"] == 1
+    if clock[0].date() != before_lunch.date():
+        assert store.plans()["scan_stats"] is None
+    clock[0] = before_lunch
+    assert store.plans()["scan_stats"]["last_scan_at"] == before_lunch.isoformat()
+
+
+def test_older_check_cannot_overwrite_latest_time_and_duration(watch, monkeypatch):
+    store, clock = watch
+    store.put("one", example())
+    ticks = iter([1, 1.125, 2, 2.375])
+    monkeypatch.setattr(store, "monotonic", lambda: next(ticks))
+    store.scan()
+    clock[0] -= timedelta(seconds=1)
+    store.scan()
+    stats = store.plans()["scan_stats"]
+    assert stats["last_scan_at"] == START.isoformat() and stats["last_duration_ms"] == 125
+    assert stats["rounds"] == 2 and stats["max_duration_ms"] == 375
 
 
 def test_100_quiet_scans_do_no_extra_work(watch, monkeypatch):
@@ -418,5 +489,7 @@ def test_replacement_can_start_while_another_symbol_is_being_fetched(watch, monk
     result = store.scan()
     assert requests == [["600001.SH"], ["600002.SH"]]
     assert result["scanned"] == 2 and not result["conflicts"]
+    stats = store.plans()["scan_stats"]
+    assert (stats["rounds"], stats["plan_checks"]) == (1, 2)
     event, = result["events"]
     assert (event["plan_id"], event["revision"], event["reason"]) == (pid, 2, "risk")

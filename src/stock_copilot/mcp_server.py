@@ -217,7 +217,7 @@ def copilot_put_watch_plan(
     return _watch_call(watch.put, request_id, plan, plan_id, revision)
 
 
-@mcp.tool(description="列出当前工作区盯盘计划、阶段、最近扫描情况和待复核事件，可按计划 ID 筛选。")
+@mcp.tool(description="按需筛选盯盘计划，查看阶段、累计检查次数、待复核事件。scan_stats 始终汇总整个工作区北京时间当日的扫描轮次、耗时和缺失率。")
 def copilot_list_watch_plans(plan_id: str | None = None) -> dict[str, Any]:
     return _watch_call(watch.plans, plan_id)
 
@@ -229,7 +229,7 @@ def copilot_control_watch_plan(
     return _watch_call(watch.control, plan_id, revision, action)
 
 
-@mcp.tool(description="扫描一次并保存进度。review.requested 需复核，notify.requested 由宿主转达。已配置 Webhook 时会投递事件，按 event_id 去重。")
+@mcp.tool(description="扫描一次并保存进度，返回耗时毫秒和行情缺失的计划数。review.requested 需复核，notify.requested 由宿主转达。已配置 Webhook 时会投递事件，按 event_id 去重。")
 def copilot_scan_watchlist() -> dict[str, Any]:
     return _watch_call(watch.scan)
 
