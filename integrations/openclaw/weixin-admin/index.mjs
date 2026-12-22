@@ -5,6 +5,7 @@ import {isAbsolute} from "node:path";
 import {createWeixinInvites, verifiedDirect} from "../weixin.mjs";
 import {acceptedContact, investorCommand, investorReply} from "./investor.mjs";
 import {createPhoneDrill, drillCommand} from "./drill.mjs";
+import {createOnboarding, onboardingCommand} from "./onboarding.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 // Pasted browser URLs must never be forwarded to the model or a bridge.
@@ -12,7 +13,7 @@ const sensitiveUrl = /(?:\/broker\/oauth\/callback|\/open\?ticket=|[?&#](?:acces
 const approvalText = /核对词|(?:通过|拒绝|停用|撤回|申请号)[\s:：「“]*[a-f0-9]{12}|[a-f0-9]{12}[^a-f0-9]+[a-f0-9]{8}/iu;
 const sensitiveText = /(?:核对授权|确认账本|账户不符|确认解绑|确认连接)[\s:：「“]*[0-9a-f]{4,}|同花顺 · 快照|项持仓 · 券商更新|^(?:核对授权|确认账本|账户不符|确认解绑|确认连接)/iu;
 const sensitive = text => approvalText.test(text) || sensitiveText.test(text) || /核对演练|演练核对/u.test(text);
-const enabled = new Set(["管理员接入", "管理员状态", "待处理"]);
+const enabled = new Set(["管理员接入", "管理员状态", "待处理", "如何邀请"]);
 // Keep approval codes out of chat even if the user mistypes the reference or spacing.
 const reserved = /^(邀请|重发|取消邀请|通过|拒绝|停用)(?:$|.*[a-f0-9]{8})/isu;
 
@@ -45,11 +46,12 @@ export default {
   name: "Stock-Copilot Weixin administrator",
   register(api) {
     const rehearse = createPhoneDrill();
+    const onboard = createOnboarding();
     api.on("reply_dispatch", async (event, host) => {
       const ctx = event.ctx;
       if (ctx.Provider !== "openclaw-weixin") return;
       const body = typeof ctx.Body === "string" ? ctx.Body.trim() : "";
-      const investor = investorCommand.test(body);
+      const investor = investorCommand.test(body) || onboardingCommand.test(body);
       const drill = drillCommand.test(body);
       const reply = text => {
         const queuedFinal = event.sendPolicy === "allow" && host.dispatcher.sendFinalReply({text});
@@ -68,6 +70,7 @@ export default {
         // The pilot is opt-in for the original investor pair only, never friend routes.
         const file = load(investor || drill ? api.pluginConfig.investorFile : api.pluginConfig.bridgeFile);
         const known = route(file, investor, ctx);
+        if (onboardingCommand.test(body) && !file.contacts) return;
         if ((known || (investor && file.contacts)) &&
             !event.inboundAudio && !ctx.MediaPath && !ctx.MediaUrl && !ctx.ReplyToId &&
             !ctx.ReplyToBody && !ctx.ReplyToQuoteText && !ctx.ReplyToIsQuote &&
@@ -81,8 +84,25 @@ export default {
             text = "仅限已添加股票助理的微信好友。";
           } else if (drill) {
             text = await rehearse(ctx, config, load(api.pluginConfig.investorFile + ".drill.json"));
+          } else if (investor && file.contacts) {
+            if (Math.abs(ctx.Timestamp-Date.now()) > 60000) return reply("消息已过期，请重新发送。");
+            const request = command => investorReply({...ctx,Body:command}, config, host.cfg, true);
+            const deliver = async (message, live) => {
+              const adapter = await api.runtime.channel.outbound.loadAdapter("openclaw-weixin");
+              const latest = load(api.pluginConfig.investorFile);
+              if (!latest.contacts || !live()) return false;
+              const destination = route(latest, true, ctx) ?? await acceptedContact(ctx, latest, api.runtime);
+              if (!live() || destination?.secret !== config.secret || destination.name !== config.name) return false;
+              const sent = await adapter.sendText({cfg:host.cfg, accountId:ctx.AccountId, to:ctx.From, text:message});
+              return sent?.channel === "openclaw-weixin" && !!sent.messageId;
+            };
+            text = await onboard(ctx, config, request, deliver);
+            if (text === undefined) return {handled:true,queuedFinal:false,counts:host.dispatcher.getQueuedCounts()};
           } else if (investor) {
             text = await investorReply(ctx, config, host.cfg);
+          } else if ((body === "邀请" || body === "如何邀请") && api.pluginConfig.investorFile &&
+                     load(api.pluginConfig.investorFile).contacts) {
+            text = "同意好友添加股票助理后，请对方在自己的助理私聊发「授权账本」。无需再发邀请码或审批。";
           } else if (enabled.has(body) || (config.investorApprovals === true && decision.test(body))) {
             if (config.investorApprovals === true) {
               const owner = load(api.pluginConfig.investorFile);

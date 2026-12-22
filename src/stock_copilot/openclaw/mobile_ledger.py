@@ -55,7 +55,7 @@ class Pending:
     message: str = ""
 
 
-def summary(flow):
+def summary(flow, guided=False):
     batch = flow.batch
     lines = [f"同花顺 · 快照 {batch.snapshot_date} · 共 {len(batch.accounts)} 个账户"]
     for i, snap in enumerate(batch.accounts, 1):
@@ -71,6 +71,9 @@ def summary(flow):
         lines.append(f"{kind}账户 {i}{suffix} · {count} 项持仓 · 券商更新 {stamp}")
     if not position_freshness(flow.report)["positions_recent"]:
         lines.append("券商时间滞后或未知，不能当作当前持仓。")
+    if guided:
+        lines.append("以上全是你的账户吗？\n回复「确认」保存只读授权和账本。不确定请回复「取消」。")
+        return {"text": "\n".join(lines), "action": flow.action}
     lines.append("全部是你的账户吗？确认后才保存只读授权和账本。\n只发一行，不确定请选「账户不符」。")
     lines.extend([f"确认账本 {flow.action}", f"账户不符 {flow.action}"])
     return "\n".join(lines)
@@ -142,7 +145,7 @@ class MobileLedger:
             return self.session(db) == (flow.ws, flow.family) and (
                 self.config.verify_only or not os.path.lexists(flow.ws.root))
 
-    async def start(self, ws, family):
+    async def start(self, ws, family, guided=False):
         flow = self.pending = Pending(ws, family, time.monotonic() + 300)
         asyncio.get_running_loop().call_later(300, self.drop, flow.state)
         try:
@@ -156,11 +159,18 @@ class MobileLedger:
         except (httpx2.HTTPError, TimeoutError, KeyError, TypeError, ValueError):
             self.drop(flow.state)
             return "暂时无法创建手机授权，请稍后重发「授权账本」。"
+        if guided and not self.config.verify_only:
+            return {"phone": True, "text": (
+                "点链接，用刚才同步账本的同花顺账号授权，只选只读权限。\n"
+                "完成后点「复制整条指令」，回这里粘贴发送。请在 5 分钟内确认账户。\n"
+                "请勿转发链接或发送短信验证码。可回复「取消」。\n"
+                f"{self.config.origin}/open?ticket={flow.ticket}")}
         if self.config.verify_only:
-            return ("本次仅验证真实授权，不查询或保存账本。\n"
+            text = ("本次仅验证真实授权，不查询或保存账本。\n"
                     "5 分钟内点链接，在同花顺确认只读权限。复制整条指令回这里发送。\n"
                     "勿转发或发送短信验证码。可发「取消账本」。\n"
                     f"{self.config.origin}/open?ticket={flow.ticket}")
+            return {"phone": True, "text": text.replace("「取消账本」", "「取消」")} if guided else text
         return ("点下方链接，只在同花顺官网登录。完成后复制整条指令，回这里发送。\n"
                 "请在 5 分钟内确认账户。勿转发链接或发送短信验证码。可发「取消账本」。\n"
                 f"{self.config.origin}/open?ticket={flow.ticket}")
@@ -218,7 +228,7 @@ class MobileLedger:
         finally:
             flow.job = None
 
-    async def command(self, verb, ref, proof):
+    async def command(self, verb, ref, proof, guided=False):
         with self.service.db() as db:
             session = self.session(db, proof)
             if not session:
@@ -239,7 +249,7 @@ class MobileLedger:
                 return "独立投资工作区已连接。" + ledger_status(ws, self.config)
             if verb in {"确认账本", "账户不符"}:
                 if not flow or not flow.action or ref != flow.action:
-                    return "本次确认无效或已过期，请发「账本进度」。"
+                    return "本次确认无效或已过期。请重新发「授权账本」。"
                 self.drop(flow.state)
                 if verb == "账户不符":
                     return "已丢弃本次授权和快照，请核对同花顺登录身份后再发「授权账本」。"
@@ -248,13 +258,13 @@ class MobileLedger:
                         return RETRY
                     publish(flow, lambda: self.session(db, proof) == session)
                 except Exception:
-                    return "首次保存未完成，未替换已有数据。请发「账本进度」。"
+                    return "首次保存未完成，未替换已有数据。请重新发「授权账本」。"
                 return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。快照不代表最新持仓。"
         if verb == "取消账本" and not ref:
             await self.cancel()
             return "已取消本次接入，未保存账本。同花顺侧的授权请在官方页面管理。"
         if verb == "授权账本" and not ref and (not flow or (flow.message and not flow.ticket)):
-            return await self.start(ws, family)
+            return await self.start(ws, family, guided)
         if not flow:
             if verb == "核对授权":
                 return RETRY
@@ -262,19 +272,22 @@ class MobileLedger:
         if self.config.verify_only and not flow.ticket and verb == "核对授权":
             return "本次验证已结束。发「账本进度」查看结果。"
         if flow.job:
-            return self.checking()
+            return "正在读取账本，完成后会通知你。" if guided else self.checking()
         if flow.action:
-            return summary(flow)
+            return summary(flow, guided)
         if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):
             flow.message = ""
             flow.job = asyncio.create_task(self.verify(flow, ref))
             # A slow check keeps running. Recheck the original DM's access before showing accounts.
-            done, _ = await asyncio.wait({flow.job}, timeout=2)
+            # The guided Weixin sender waits in the background, off the incoming message loop.
+            done, _ = await asyncio.wait({flow.job}, timeout=None if guided else 2)
             if not done:
                 return self.checking()
             if self.pending is not flow:
-                return "本次授权已结束。请发「账本进度」。"
-            return await self.command("账本进度", "", proof)
+                return "本次授权已结束。请重新发「授权账本」。"
+            return await self.command("账本进度", "", proof, guided)
+        if guided and flow.ticket:
+            return {"phone": True, "text": flow.message or "请使用刚才的链接，授权后复制整条指令发回这里。"}
         return flow.message or "请打开刚才的链接，授权后复制整条指令发回这里。重试请先发「取消账本」，再发「授权账本」。"
 
     def checking(self):

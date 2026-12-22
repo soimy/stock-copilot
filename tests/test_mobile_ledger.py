@@ -669,3 +669,52 @@ def test_contacts_cannot_replace_old_approval_routes(pilot):
     with pytest.raises(AuthError):
         create_investor_app(changed, 31940)
     assert rpc(pilot.client, "bob", token).status_code == 200
+
+
+def guided(p, text):
+    return p.client.post("/weixin", headers={"Authorization": "Bearer " + key("wx"),
+        "X-Stock-Access-SHA256": digest(p.token), "X-Stock-Guided":"1"}, json=dict(
+        kind="direct", account="one-bot", sender="alice", text=text,
+        timestamp=int(time.time()), event=str(uuid4()))).json()
+
+
+@pytest.mark.parametrize("decision", ["confirm", "cancel", "interrupt"])
+def test_guided_delivery_keeps_actions_out_of_weixin(pilot, decision):
+    p = pilot
+    assert guided(p, "准备好了") == {"connected": True}
+    assert not p.calls
+    phrase = p.phone(lambda text: guided(p, text)["text"])
+    if decision == "interrupt":
+        p.fault = "slow"
+        p.running, p.stopped = threading.Event(), threading.Event()
+        with ThreadPoolExecutor() as pool:
+            result = pool.submit(guided, p, phrase)
+            assert p.running.wait(2)
+            assert "已取消" in guided(p, "取消账本")["text"]
+            assert "action" not in result.result(timeout=2)
+        assert p.stopped.wait(2) and not p.users.exists()
+        return
+    reply = guided(p, phrase)
+    assert reply["action"] not in reply["text"] and "账本进度" not in reply["text"]
+    assert "「确认」" in reply["text"] and "「取消」" in reply["text"]
+    assert not p.users.exists()
+    assert "无效" in guided(p, "确认账本 bad")["text"]
+    if decision == "confirm":
+        assert "已核验并保存" in guided(p, "确认账本 " + reply["action"])["text"]
+    else:
+        assert "已取消" in guided(p, "取消账本")["text"]
+        assert "无效" in guided(p, "确认账本 " + reply["action"])["text"]
+        assert not p.users.exists()
+
+
+@pytest.mark.parametrize("pilot", ["verify"], indirect=True)
+def test_guided_verification_still_returns_phone_step(pilot, monkeypatch):
+    monkeypatch.setattr(mobile.oauth, "verify_code_scope", lambda *args: True)
+    def begin(text):
+        reply = guided(pilot, text)
+        assert reply["phone"] and "不查询或保存" in reply["text"]
+        return reply["text"]
+
+    reply = guided(pilot, pilot.phone(begin))
+    assert "验证通过" in reply["text"] and "账本进度" not in reply["text"]
+    assert "action" not in reply and not pilot.users.exists()

@@ -1,0 +1,106 @@
+// The phone proof is pasted whole. Connection and batch identifiers stay in this gateway.
+export const onboardingCommand = /^(?:账本授权|准备好了|确认|取消)$/u;
+const welcome = `先在手机上准备好账本。已经同步过？直接回复「准备好了」。
+1. 在应用商店搜索「投资账本」，认准同花顺出品，安装并登录。
+2. 点「添加账户」，选券商，按提示添加自己的股票账户。
+3. 在「资产」打开每个股票账户，点右上角「…」→「同步」，核对更新时间。
+完成后回这里发「准备好了」。不要把密码或短信验证码发给我。`;
+const retry = "本次接入未完成，请重新发「授权账本」。";
+const waiting = "正在读取账本，完成后我会在这里通知你。可回复「取消」。";
+const start = /^(?:投资接入|授权账本|账本授权|继续初始化)$/u;
+
+export function createOnboarding() {
+  const sessions = new Map();
+  return async function receive(ctx, pin, request, deliver) {
+    const key = JSON.stringify([ctx.AccountId, ctx.From, pin.name]);
+    const body = ctx.Body.trim();
+    let current = sessions.get(key);
+    if (current && current.until <= Date.now()) {
+      sessions.delete(key);
+      current = undefined;
+    }
+    const clear = () => { if (sessions.get(key) === current) sessions.delete(key); };
+    const live = () => sessions.get(key) === current && Date.now() < current.until;
+    const set = (step, action, until=Date.now()+300000) => {
+      current = {step, action, until, after: Date.now()};
+      sessions.set(key, current);
+    };
+    if (/^(?:解绑|确认解绑 )/.test(body)) {
+      clear();
+      return request(body);
+    }
+    if (current?.step === "busy") return "正在处理，请稍候。";
+    if (body === "取消" || body === "取消账本" || body === "取消连接") {
+      clear();
+      if (!current) return "当前没有可取消的接入。";
+      if (current.step === "prepare") return "已取消。";
+      const response = await request(current.step === "connect" ? "取消连接" : "取消账本");
+      return response.text ?? response;
+    }
+    if (current?.step === "sync") return waiting;
+    if (body === "确认") {
+      if (!current?.action || ctx.Timestamp <= current.after) return "当前没有可确认的内容。请先查看最新消息。";
+      const connect = current.step === "connect";
+      const command = (connect ? "确认连接 " : "确认账本 ") + current.action;
+      set("busy");
+      try {
+        const result = await request(command);
+        if (!live()) return retry;
+        if (connect && result.phone) set("phone");
+        else clear();
+        return result.text ?? result;
+      } catch {
+        clear();
+        return "未能核实结果。请重新发「授权账本」，已有账本不会被覆盖。";
+      }
+    }
+    if (current?.action) return "请核对上一条消息，单独回复「确认」或「取消」。";
+    if (current?.step === "phone") {
+      if (!/^核对授权 [0-9]{8}$/u.test(body)) return "请用刚才的链接授权，复制整条指令发回这里，或回复「取消」。";
+      set("sync", null, current.until);
+      const job = current;
+      void (async () => {
+        try {
+          const result = await request(body);
+          if (!live()) return;
+          const text = result.text ?? result;
+          if (typeof text !== "string" || /确认账本 [a-f0-9]{12}/u.test(text)) throw Error("Invalid result");
+          if (!await deliver(text, live)) throw Error("Not delivered");
+          if (!live()) return;
+          if (/^[a-f0-9]{12}$/.test(result.action ?? "")) set("card", result.action, job.until);
+          else if (result.phone) set("phone", null, job.until);
+          else clear();
+        } catch {
+          if (live()) await deliver(retry, live).catch(() => {});
+        } finally {
+          if (sessions.get(key) === job) set("undelivered", null, job.until);
+        }
+      })();
+      return waiting;
+    }
+    if (start.test(body) || body === "准备好了" && !current) {
+      set("prepare", null, Date.now()+86400000);
+      return welcome;
+    }
+    if (body !== "准备好了" || current?.step !== "prepare") return retry;
+    set("busy");
+    try {
+      const result = await request("准备好了");
+      if (!live()) return retry;
+      if (/^[a-f0-9]{8}$/.test(result.connectAction ?? "")) {
+        if (!await deliver(result.text, live) || !live()) {
+          clear();
+          return retry;
+        }
+        set("connect", result.connectAction);
+        return;
+      }
+      if (result.phone) set("phone");
+      else clear();
+      return result.text ?? result;
+    } catch {
+      clear();
+      return retry;
+    }
+  };
+}

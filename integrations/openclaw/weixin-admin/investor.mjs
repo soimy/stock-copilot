@@ -5,9 +5,9 @@ import {pathToFileURL} from "node:url";
 const ledgerCommand = /^(?:初始化进度|继续初始化|账本进度|授权账本|核对授权 [0-9]{8}|(?:确认账本|账户不符) [a-f0-9]{12}|取消账本)$/u;
 export const investorCommand = new RegExp(ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
 
-async function post(url, headers, data) {
+async function post(url, headers, data, timeout=10000) {
   const response = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json", ...headers},
-    body:JSON.stringify(data), redirect:"error", signal:AbortSignal.timeout(10000)});
+    body:JSON.stringify(data), redirect:"error", signal:AbortSignal.timeout(timeout)});
   if (!response.ok) throw Error("Investor service unavailable");
   return response.json();
 }
@@ -36,7 +36,7 @@ export async function acceptedContact(ctx, file, runtime) {
   if (match) return {port,gatewayPort,identityModule,oauthModule,secret:match.secret,name:match.name};
 }
 
-export async function investorReply(ctx, pin, cfg) {
+export async function investorReply(ctx, pin, cfg, guided=false) {
   const name = pin.name ?? "stock-investor", server = cfg.mcp?.servers?.[name];
   const origin = "http://127.0.0.1:" + pin.port;
   const redirectUrl = "http://127.0.0.1:" + pin.gatewayPort + "/oauth/mcp/callback";
@@ -50,6 +50,7 @@ export async function investorReply(ctx, pin, cfg) {
   const command = {kind:"direct", account:ctx.AccountId, sender:ctx.From, event:ctx.MessageSidFull,
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
+  if (guided) bridge["X-Stock-Guided"]="1";
   const ledger = ledgerCommand.test(command.text);
   const result = ledger ? {} : await post(origin + "/weixin", bridge, command);
   if (result.text) return result.text;
@@ -72,7 +73,9 @@ export async function investorReply(ctx, pin, cfg) {
       if (![302,303,307].includes(response.status) || next.origin !== origin || next.username ||
           next.password || next.hash || next.pathname !== "/consent" ||
           !/^\?flow=[A-Za-z0-9_-]{43}$/.test(next.search)) throw Error("Invalid consent");
-      return (await post(next.href, {...bridge,"X-Stock-Attempt":result.connect}, {})).text;
+      const consent = await post(next.href, {...bridge,"X-Stock-Attempt":result.connect}, {});
+      if (guided && !consent.connectAction) throw Error("Unsupported consent");
+      return guided ? consent : consent.text;
     }
   }
   if (result.callback) {
@@ -95,7 +98,14 @@ export async function investorReply(ctx, pin, cfg) {
       params:{name:"copilot_status",arguments:{}}});
   const status = rsp.result?.structuredContent;
   if (!status?.connected || status.mode !== "server" || status.environment !== "weixin") throw Error("Not verified");
-  if (!ledger) return status.text;
+  if (!ledger) {
+    if (!guided || !(result.callback || result.connected || result.connect)) return status.text;
+    // Starting the phone flow is a second, idempotent operation on this same verified DM.
+    command.event = createHash("sha256").update("mobile:"+command.event).digest("hex");
+    command.text = "授权账本";
+  }
   const access = createHash("sha256").update(token).digest("hex");
-  return (await post(origin + "/weixin", {...bridge, "X-Stock-Access-SHA256":access}, command)).text;
+  const reply = await post(origin + "/weixin", {...bridge, "X-Stock-Access-SHA256":access}, command,
+    guided && command.text.startsWith("核对授权 ") ? 120000 : 10000);
+  return guided ? reply : reply.text;
 }

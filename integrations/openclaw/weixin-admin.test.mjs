@@ -243,6 +243,10 @@ test("two verified routes use distinct bridges and requester tokens, only owner 
   }
   assert.match(await call("one","Alice","好的",{ReplyToBody:"通过：012345abcdef deadbeef"}),/请勿转发/);
   assert.match(await call("one","Alice","好的",{ReplyToBody:decision}),/请勿转发/);
+  write(investorFile,{...pin,contacts:{}});
+  assert.match(await call("one","Alice","如何邀请"),/无需再发邀请码/);
+  assert.match(await call("one","Alice","邀请"),/授权账本/);
+  write(investorFile,pin);
   write(bridgeFile,{...admin,port:31942});
   assert.match(await call("one","Alice",decision),/暂不可用/);
   servers[name].enabled=false;
@@ -286,4 +290,143 @@ test("only an exact paired or explicitly allowed contact gets its own channel", 
   file.contacts.channels.push({...file.contacts.channels[0]});
   assert.equal(await check("Bob"),undefined);
   assert.equal(fetch.mock.callCount(),2);
+});
+
+test("guided connection and asynchronous save are scoped to one original DM", async t => {
+  const dir=mkdtempSync(join(tmpdir(),"stock-guided-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,"investor.json"), mod=join(dir,"api.mjs");
+  const hash=v=>createHash("sha256").update(v).digest("hex");
+  const gateway="http://127.0.0.1:31941", origin="http://127.0.0.1:31940";
+  const redirect=gateway+"/oauth/mcp/callback";
+  const params=new URLSearchParams({redirect_uri:redirect,resource:origin+"/mcp",code_challenge_method:"S256"});
+  writeFileSync(mod,`
+    export const loadWeixinAccount=()=>({token:"s",userId:"Bob"});
+    export const requesterMcpOAuthIdentity=()=>({principal:"requester"});
+    export const startMcpOAuthAuthorization=()=>({status:"redirect",authorizationUrl:"${origin}/authorize?${params}"});
+    export const resolveMcpOAuthAccessToken=()=>"bob-token";
+  `);
+  const name="stock-investor-1",secret="b".repeat(40);
+  writeFileSync(file,JSON.stringify({accountHash:hash("admin"),senderHash:hash("Alice"),secret:"a".repeat(40),
+    port:31940,gatewayPort:31941,identityModule:mod,oauthModule:mod,
+    contacts:{secret:"x".repeat(40),accountsModule:mod,channels:[{name,secret}]}}),{mode:0o600});
+  const cfg={gateway:{bind:"loopback",publicOrigin:gateway},session:{dmScope:"per-account-channel-peer"},
+    mcp:{servers:{[name]:{url:origin+"/mcp",auth:"oauth",oauth:{identity:"per-requester"},
+      headers:{"X-Stock-Transport":"y".repeat(40)}}}}};
+  const result=Promise.withResolvers(),sent=Promise.withResolvers(),commands=[];
+  let hook,i=0,consent;
+  const channel="openclaw-weixin";
+  plugin.register({pluginConfig:{investorFile:file},on(_,fn){hook=fn;},runtime:{channel:{
+    pairing:{readAllowFromStore:async()=>[]},
+    outbound:{loadAdapter:async id=>({async sendText({to,accountId,text}){
+      assert.deepEqual([id,to,accountId],[channel,"Bob","bot"]);
+      if (text.includes("连接请回复")) consent=text;
+      else sent.resolve(text);
+      return {channel,messageId:"sent"};
+    }})}
+  }}});
+  t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    const path=new URL(url).pathname;
+    if (path==="/weixin/contact") return Response.json({bridge:hash(secret)});
+    if (path==="/authorize") return Response.redirect(origin+"/consent?flow="+"x".repeat(43),302);
+    if (path==="/consent") return Response.json({text:"连接请回复「确认」",connectAction:"12345678"});
+    if (path==="/oauth/mcp/callback") return new Response("ok");
+    if (path==="/mcp") return Response.json({result:{structuredContent:{mode:"server",connected:true,environment:"weixin"}}});
+    assert.equal(opts.headers.Authorization,"Bearer "+secret);
+    assert.equal(opts.headers["X-Stock-Guided"],"1");
+    const {text}=JSON.parse(opts.body);
+    commands.push(text);
+    if (text==="准备好了") return Response.json({connect:"attempt"});
+    if (text==="确认连接 12345678") return Response.json({callback:redirect+"?code=test&state=s&iss="+encodeURIComponent(origin)});
+    if (text==="授权账本") return Response.json({text:"同花顺链接",phone:true});
+    if (text==="核对授权 12345678") return result.promise;
+    assert.equal(text,"确认账本 123456789abc");
+    return Response.json({text:"已保存"});
+  });
+  async function send(Body,extra={}) {
+    const ctx={AccountId:"bot",From:"Bob",To:"Bob",OriginatingTo:"Bob",ChatType:"direct",Provider:channel,
+      OriginatingChannel:channel,SessionKey:"agent:stock-copilot:"+channel+":bot:direct:bob",Body,
+      Timestamp:Date.now()+100, MessageSidFull:String(++i),...extra};
+    let answer;
+    await hook({ctx,sendPolicy:"allow"},{cfg,dispatcher:{
+      sendFinalReply({text}){answer=text;return true;},getQueuedCounts(){return {final:1};}}});
+    if (answer) assert.doesNotMatch(answer,/账本进度|12345678/);
+    return answer;
+  }
+  assert.match(await send("账本授权"),/添加账户.*\n.*同步/);
+  assert.deepEqual(commands,[]);
+  assert.equal(await send("准备好了"),undefined);
+  assert.equal(consent,"连接请回复「确认」");
+  assert.match(await send("确认"),/同花顺/);
+  assert.match(await send("核对授权 12345678"),/通知/);
+  assert.match(await send("确认"),/通知/);
+  result.resolve(Response.json({text:"是你的账户吗？",action:"123456789abc"}));
+  assert.equal(await sent.promise,"是你的账户吗？");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(await send("确认",{Timestamp:Date.now()-1000}),/没有可确认/);
+  assert.match(await send("确认",{ReplyToId:"old"}),/仅限/);
+  assert.match(await send("确认"),/已保存/);
+  assert.match(await send("确认"),/没有可确认/);
+  assert.deepEqual(commands,["准备好了","确认连接 12345678","授权账本","核对授权 12345678","确认账本 123456789abc"]);
+});
+
+test("cancel, stale delivery and missing acknowledgement never arm confirmation", async () => {
+  const {createOnboarding} = await import("./weixin-admin/onboarding.mjs");
+  for (const mode of ["cancel","lost"]) {
+    const handle=createOnboarding(), sync=Promise.withResolvers();
+    const calls=[],sent=[];
+    const send=Body=>handle({Body,From:"Bob",AccountId:"bot",Timestamp:Date.now()+100}, {name:"one"},
+      async text=>{
+        calls.push(text);
+        if (text==="准备好了") return {phone:true,text:"link"};
+        if (text==="取消账本") return {text:"已取消"};
+        return sync.promise;
+      }, async text=>{sent.push(text);return false;});
+    await send("授权账本");
+    await send("准备好了");
+    await send("核对授权 12345678");
+    if (mode==="cancel") assert.equal(await send("取消"),"已取消");
+    sync.resolve({action:"123456789abc",text:"card"});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.match(await send("确认"),/没有可确认/);
+    if (mode==="lost") {
+      assert.equal(await send("取消"),"已取消");
+      assert.equal(calls.at(-1),"取消账本");
+    }
+    assert.deepEqual(sent, mode==="cancel"?[]:["card","本次接入未完成，请重新发「授权账本」。"]);
+    assert.ok(!calls.some(text=>text.startsWith("确认账本")));
+  }
+});
+
+test("a failed connection prompt and unlink during a pending send cannot arm consent", async () => {
+  const {createOnboarding}=await import("./weixin-admin/onboarding.mjs");
+  for (const step of ["connect","解绑","确认解绑 123456789abc"]) {
+    const handle=createOnboarding(), entered=Promise.withResolvers(), release=Promise.withResolvers();
+    const calls=[], sent=[];
+    const send=Body=>handle({Body,From:"Bob",AccountId:"bot",Timestamp:Date.now()+100},{name:"one"},
+      async text=>{
+        calls.push(text);
+        if (text==="准备好了") return step==="connect" ? {connectAction:"12345678",text:"consent"} : {phone:true,text:"link"};
+        if (text.startsWith("核对授权")) return {action:"123456789abc",text:"private"};
+        return "解绑提示";
+      },async (text,live)=>{
+        if (step==="connect") return false;
+        entered.resolve();
+        await release.promise;
+        if (live()) sent.push(text);
+        return true;
+      });
+    await send("授权账本");
+    await send("准备好了");
+    if (step!=="connect") {
+      await send("核对授权 12345678");
+      await entered.promise;
+      await send(step);
+      release.resolve();
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    assert.match(await send("确认"),/没有可确认/);
+    assert.deepEqual(sent,[]);
+    assert.ok(!calls.some(text=>/^确认(账本|连接)/.test(text)));
+  }
 });

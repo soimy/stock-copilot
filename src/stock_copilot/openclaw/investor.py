@@ -229,6 +229,9 @@ class Investor(Provider):
                 (phrase, route.actor, flow, attempt)).rowcount
         if not changed:
             return JSONResponse({}, 403)
+        if request.headers.get("x-stock-guided") == "1":
+            return JSONResponse({"text": self.notice + "\n同意连接请在 5 分钟内回复「确认」，或回复「取消」。",
+                                 "connectAction": phrase})
         return JSONResponse({"text": f"{self.notice}\n可发「取消连接」。同意请在 5 分钟内单独发送最后一行。\n确认连接 {phrase}"})
 
     async def direct(self, request):
@@ -249,8 +252,12 @@ class Investor(Provider):
         if "ledger" in result:
             proofs = request.headers.getlist("x-stock-access-sha256")
             proof = proofs[0] if len(proofs) == 1 else ""
-            result = {"text": self.ledger_text(await ledger.command(*result["ledger"], proof))}
-        if result.pop("unlinked", False):
+            guided = request.headers.get("x-stock-guided") == "1"
+            reply = await ledger.command(*result["ledger"], proof, guided)
+            result = reply if isinstance(reply, dict) else {"text": reply}
+            result["text"] = self.ledger_text(result["text"])
+        if result.pop("unlinked", False) or (
+                message.text.strip() == "准备好了" and ("connect" in result or result.get("connected"))):
             await ledger.cancel()
         return JSONResponse(result)
 
@@ -263,8 +270,13 @@ class Investor(Provider):
                 return {"text": "用户未开通或消息已过期。"}
             if not db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,'direct',NULL)",
                               (actor, digest(message.event), now)).rowcount:
-                return {"text": "消息已处理，请发「账本进度」。"}
+                return {"text": "消息已处理，无需重复发送。"}
             verb, _, ref = message.text.strip().partition(" ")
+            if verb == "准备好了" and not ref:
+                if db.execute("SELECT 1 FROM grants JOIN verified USING(actor,family) "
+                              "WHERE actor=? AND deadline>unixepoch()", (actor,)).fetchone():
+                    return {"connected": True}
+                verb = "投资接入"
             if verb == "投资接入" and not ref:
                 self.approved(db, row, "连接", "", now)
                 attempt = secrets.token_urlsafe(32)
