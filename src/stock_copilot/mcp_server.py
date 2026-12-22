@@ -201,9 +201,9 @@ def _watch_call(fn, *args):
 
 
 @mcp.tool(description=(
-    "仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。"
+    "仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。经授权可单独建立持续防守计划，计划之间互不拦截。"
     "plan 必填 symbol、valid_from 和 valid_until（带时区 ISO 时间）、initial（初始阶段名）、states（阶段名到对象）。"
-    '行情阶段示例 {"transitions":[{"when":{"lte":["quote.price",9.6]},"to":"end","notify":"risk"}]}，'
+    '单次风险示例（持续防守应在风险解除后跳回观察）{"transitions":[{"when":{"lte":["quote.price",9.6]},"to":"end","notify":"risk"}]}，'
     '结束阶段 {"terminal":true}。可选 guards 为优先跳转数组。阶段可设 timeout={"seconds":120,"to":"end"}。'
     "复核阶段须有 question、timeout 和 on_result，后者把 CONFIRMED、WAIT、INVALIDATED、INSUFFICIENT_DATA "
     "各映射为含 to 的跳转，仅 CONFIRMED 可附 notify=opportunity。"
@@ -217,29 +217,29 @@ def copilot_put_watch_plan(
     return _watch_call(watch.put, request_id, plan, plan_id, revision)
 
 
-@mcp.tool(description="列出当前工作区盯盘计划、阶段、最近扫描情况和待复核事件，可按计划 ID 筛选。")
+@mcp.tool(description="按需筛选盯盘计划，查看阶段、累计检查次数、待复核事件。scan_stats 始终汇总整个工作区北京时间当日的扫描轮次、耗时和缺失率。")
 def copilot_list_watch_plans(plan_id: str | None = None) -> dict[str, Any]:
     return _watch_call(watch.plans, plan_id)
 
 
-@mcp.tool(description="暂停、从初始阶段恢复或取消指定版本的盯盘计划。")
+@mcp.tool(description="按授权暂停、恢复或取消指定版本。暂停会关闭未处理事件并停止该计划的防守，需持续防守时先核实独立风险计划。恢复从初始阶段开始。")
 def copilot_control_watch_plan(
     plan_id: str, revision: StrictInt, action: Literal["pause", "resume", "cancel"],
 ) -> dict[str, Any]:
     return _watch_call(watch.control, plan_id, revision, action)
 
 
-@mcp.tool(description="扫描一次并保存进度。review.requested 需复核，notify.requested 由宿主转达。已配置 Webhook 时会投递事件，按 event_id 去重。")
+@mcp.tool(description="扫描一次并保存进度，返回耗时毫秒和行情缺失的计划数。review.requested 需复核，notify.requested 由宿主转达。已配置 Webhook 时会投递事件，按 event_id 去重。")
 def copilot_scan_watchlist() -> dict[str, Any]:
     return _watch_call(watch.scan)
 
 
-@mcp.tool(description="只读补取游标之后的盯盘事件，每页 1 至 100 条。仅 active 为真的事件仍需处理。")
+@mcp.tool(description="只读补取游标之后的盯盘事件，每页 1 至 100 条。仅 active 为真的事件仍需处理。已复核事件可含 resolution。")
 def copilot_get_watch_events(after: StrictInt = 0, limit: StrictInt = 100) -> dict[str, Any]:
     return _watch_call(watch.events, after, limit)
 
 
-@mcp.tool(description="回传待复核事件的结果和简短依据。仅按返回的 notify.requested 事件通知用户。")
+@mcp.tool(description="回传复核结果和简短依据。等行情用 WAIT，只等用户决定时可按授权暂停短期计划。resolution 给出实际结果和改判原因。仅按有效的 notify.requested 通知用户。")
 def copilot_resolve_watch_review(
     event_id: str, revision: StrictInt,
     result: Literal["CONFIRMED", "WAIT", "INSUFFICIENT_DATA", "INVALIDATED"], rationale: str,

@@ -72,7 +72,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `trades --start YYYY-MM-DD --end YYYY-MM-DD` | `copilot_get_trades` | 只读查询区间买卖流水，`--local` 仅查已保存日期 |
 | `watch --once` | `copilot_get_alerts` | 扫描最近持仓的行情条件 |
 | `watchlist put --stdin` | `copilot_put_watch_plan` | 按明确要求创建或替换多阶段计划 |
-| `watchlist list [--plan-id ID]` | `copilot_list_watch_plans` | 检查阶段、上次成功扫描、行情时刻和回调故障 |
+| `watchlist list [--plan-id ID]` | `copilot_list_watch_plans` | 检查阶段、行情时刻、回调故障和当日扫描统计 |
 | `watchlist pause/resume/cancel --plan-id ID --revision N` | `copilot_control_watch_plan` | 暂停、恢复或取消指定版本 |
 | `watchlist run --once` | `copilot_scan_watchlist` | 推进当前工作区所有生效计划一次 |
 | `watchlist events --after 0 --limit 100` | `copilot_get_watch_events` | 按游标补取事件，检查 active |
@@ -125,7 +125,7 @@ stock-copilot review --symbol 600001.SH --limit 100
 
 仅在用户要求时启用。每个计划观察一个代码，可以观察未持仓标的，也可为同一代码建立多个计划。保存逻辑卡、决策或 `WATCHING` 标签不会开启监控。宿主负责调度和用户通知，工具只处理行情与结构化事件，不下单、不调用模型、不自动同步账本。
 
-下面的价格和代码仅用于演示。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
+下面用合成数据演示独立风险计划。首次观测到价格不高于阈值时提醒一次，观测到回升至阈值上方后才重新启用提醒。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
 
 ```sh
 stock-copilot status
@@ -139,9 +139,11 @@ stock-copilot watchlist put --stdin <<'JSON'
     "initial": "observe",
     "states": {
       "observe": {"transitions": [
-        {"when": {"lte": ["quote.price", 9.60]}, "to": "end", "notify": "risk"}
+        {"when": {"lte": ["quote.price", 9.60]}, "to": "recovery", "notify": "risk"}
       ]},
-      "end": {"terminal": true}
+      "recovery": {"transitions": [
+        {"when": {"gt": ["quote.price", 9.60]}, "to": "observe"}
+      ]}
     }
   }
 }
@@ -150,7 +152,13 @@ stock-copilot watchlist list
 stock-copilot watchlist run --interval 30
 ```
 
+**等待行情与等待用户。** 等行情进一步确认时回传 `WAIT`。若防守规则未抢先跳转，工具执行该计划的 `WAIT` 分支。若只差用户决定，按授权暂停短期计划，避免冷却后反复唤起 Agent。暂停会关闭该计划的待复核和待通知事件，也会停止它的防守检查。用户决定继续时用 `resume` 从初始阶段重新观察，保留已消费的行情和尚未解除的全局 `guards` 触发记录。上例的 `recovery` 属于普通阶段，暂停后恢复会回到 `observe`。
+
+**保持风险提醒。** 需要持续防守时，经用户同意为风险规则单独建立计划。暂停或替换短期计划前，核对独立计划的有效期、运行状态和最近成功扫描。各计划互不干预，同一阈值指定一份计划发风险通知。短期计划可用相同条件的无通知 `guards` 阻止机会信号，宿主转发机会前仍须核对相关风险。
+
 **运行与恢复。** 最后一条命令在前台持续扫描，最短间隔 12 秒。无事件时标准输出静默，有事件时每行输出一条 JSON。默认从启动时的最新游标开始。宿主保存已处理的连续游标，重启时加 `--after 41` 从下一条补取。也可定时调用单次扫描，使用 `events` 读取其他进程产生的事件，按 `has_more` 和 `next_cursor` 分页。宿主停止调度后无新扫描，检查 `last_scan`、`missing`、`last_error` 和 `delivery_error`。两次采样之间的短暂触及可能漏掉。日历未知时暂停判断。单次扫描返回 `session=CALENDAR_UNKNOWN`，前台循环在每次进入该状态时向标准错误输出一次诊断，标准输出仍只包含 JSONL 事件。
+
+**运行统计。** `watchlist run --once` 返回本轮耗时 `duration_ms`、检查的计划数 `scanned` 及其中缺少行情的计划数 `missing_plans`。用 `watchlist list` 查看北京时间当天的工作区汇总 `scan_stats`。例如一轮检查三份计划，其中一份缺行情，计一轮、三次检查，缺失率为 33.33%。即使用 `--plan-id` 筛选，汇总仍覆盖整个工作区。每份计划另有当前版本的累计检查次数 `scan_count` 和缺失次数 `missing_scan_count`，升级前的次数不回填。
 
 **规则。** [完整多阶段示例和接口契约](docs/superpowers/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
 
@@ -165,6 +173,8 @@ stock-copilot watchlist run --interval 30
 
 - `notify.requested` 交由宿主通知用户，明确风险可直接转发。
 - `review.requested` 才唤起模型，参考 `question`、`evidence` 和原策略按需补查 `pulse`、`dossier`、记忆和快讯。用 `watchlist resolve --stdin` 回传 `{"event_id":"<事件ID>","revision":1,"result":"WAIT","rationale":"等待进一步确认"}`。结果可选 `CONFIRMED`、`WAIT`、`INVALIDATED` 或 `INSUFFICIENT_DATA`。等待期间继续检查风险。仅依据有效通知事件提醒用户。
+
+**复核追溯。** `resolve` 和 `events` 中已处理的复核请求都可查看 `resolution`。对照 `submitted_result` 与 `effective_result`，用 `reason`、`evidence`、`missing` 和 `guards` 核实改判原因。例如价格离开区间后，提交的 `CONFIRMED` 可能按 `WAIT` 执行。若防守规则抢先跳转，实际复核结果为 `null`。旧记录没有此字段。
 
 ### 可选的 HTTP Webhook
 

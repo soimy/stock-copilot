@@ -4,6 +4,7 @@ import json
 from contextlib import closing, contextmanager
 from datetime import datetime
 from secrets import token_hex
+from time import monotonic
 
 from ..auth import workspace
 from ..ledger_db import LedgerDatabase
@@ -16,6 +17,10 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_plans(
     plan_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, seq INTEGER NOT NULL,
     plan TEXT NOT NULL, progress TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watch_scan_stats(
+    day TEXT PRIMARY KEY, rounds INTEGER NOT NULL, plan_checks INTEGER NOT NULL,
+    missing_checks INTEGER NOT NULL, total_ms REAL NOT NULL, max_duration_ms REAL NOT NULL,
+    last_duration_ms REAL NOT NULL, last_scan_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS watch_requests(
     request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS watch_events(
@@ -71,6 +76,7 @@ def _view(pid, revision, plan, p):
         status = "expired"
     return {"plan_id": pid, "revision": revision, "plan": plan, "status": status, "delivery_error": None,
             "state": p["state"], "entered_at": p["entered_at"], "last_scan": p.get("last_scan"),
+            "scan_count": p.get("scan_count", 0), "missing_scan_count": p.get("missing_scan_count", 0),
             "as_of": p["seen"], "missing": p.get("missing", []), "last_error": p.get("last_error"),
             "pending": p["pending"] if p.get("deadline", "") > at.isoformat() else None}
 
@@ -91,7 +97,13 @@ def plans(plan_id=None):
                                  (now().isoformat(),)))
         for item in items:
             item["delivery_error"] = errors.get(item["plan_id"])
-        return {"plans": items, "latest_cursor": _latest(db)}
+        stats = db.execute("""
+            SELECT day, rounds, plan_checks, missing_checks, last_scan_at, last_duration_ms,
+                   max_duration_ms, ROUND(total_ms / rounds, 2) AS avg_duration_ms,
+                   ROUND(100.0 * missing_checks / plan_checks, 2) AS missing_rate_pct
+            FROM watch_scan_stats WHERE day=?
+        """, (now().date().isoformat(),)).fetchone()
+        return {"plans": items, "latest_cursor": _latest(db), "scan_stats": dict(stats) if stats else None}
 
 
 def _close(db, pid, reason):
@@ -177,7 +189,14 @@ def events(after=0, limit=100):
         rows = db.execute("SELECT * FROM watch_events WHERE cursor>? ORDER BY cursor LIMIT ?",
                           (after, limit + 1)).fetchall()
         at = now()
-        page = [_read_event(r, at) for r in rows[:limit]]
+        page = []
+        for row in rows[:limit]:
+            event = _read_event(row, at)
+            if row["resolution"]:
+                response = json.loads(row["resolution"])["response"]
+                if "resolution" in response:
+                    event["resolution"] = response["resolution"]
+            page.append(event)
         return {"events": page, "has_more": len(rows) > limit,
                 "next_cursor": page[-1]["cursor"] if page else after}
 
@@ -198,13 +217,15 @@ def _collect(rows, result=None):
     return market.fetch(needs) if needs else {}
 
 
-def _apply(db, row, quotes, at, result=None):
+def _apply(db, row, quotes, at, resolution=None):
     pid = row["plan_id"]
     plan, p = row["plan"], row["progress"]
     pending = p["pending"]
-    event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, result)
-    if result is None and p["status"] != "expired":
-        p["last_error"] = "部分行情不可用" if p.get("missing") else None
+    event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, resolution)
+    if resolution is None and p["status"] != "expired":
+        p["scan_count"] = p.get("scan_count", 0) + 1
+        p["missing_scan_count"] = p.get("missing_scan_count", 0) + bool(p["missing"])
+        p["last_error"] = "部分行情不可用" if p["missing"] else None
         if not p["last_error"]:
             p["last_scan"] = at.isoformat()
     # Every lifecycle change increments seq. A stale snapshot must not touch events.
@@ -217,7 +238,7 @@ def _apply(db, row, quotes, at, result=None):
         return []
     if pending and pending != p["pending"]:
         db.execute("UPDATE watch_events SET closed=? WHERE event_id=?",
-                   ("resolved" if result else "superseded", pending))
+                   ("resolved" if resolution is not None else "superseded", pending))
     if not event:
         return []
     event.update(plan_id=pid, revision=row["revision"])
@@ -230,12 +251,27 @@ def _apply(db, row, quotes, at, result=None):
     return [dict(event, cursor=cursor)]
 
 
+def _record_scan(db, at, scanned, missing, duration):
+    db.execute("""
+        INSERT INTO watch_scan_stats VALUES(?,1,?,?,?,?,?,?)
+        ON CONFLICT(day) DO UPDATE SET
+            rounds=rounds+1, plan_checks=plan_checks+excluded.plan_checks,
+            missing_checks=missing_checks+excluded.missing_checks, total_ms=total_ms+excluded.total_ms,
+            max_duration_ms=MAX(max_duration_ms,excluded.max_duration_ms),
+            last_duration_ms=CASE WHEN excluded.last_scan_at >= last_scan_at
+                                  THEN excluded.last_duration_ms ELSE last_duration_ms END,
+            last_scan_at=MAX(last_scan_at,excluded.last_scan_at)
+    """, (at.date().isoformat(), scanned, missing, duration, duration, duration, at.isoformat()))
+
+
 def scan():
+    started = monotonic()
     with _db() as db:
         rows = [_snapshot(r) for r in db.execute(
             "SELECT * FROM watch_plans WHERE json_extract(progress,'$.status')='active'")]
         emitted = []
-        scanned = 0
+        scanned = missing = 0
+        last_checked_at = None
         for attempt in range(2):
             quotes = _collect(rows)
             recheck = {}
@@ -256,7 +292,9 @@ def scan():
                         recheck[row["plan_id"]] = row["seq"]
                         continue
                     if not expired:
+                        last_checked_at = at
                         scanned += 1
+                        missing += bool(row["progress"]["missing"])
                     emitted.extend(events)
                 conflicts = []
                 if recheck:
@@ -264,8 +302,11 @@ def scan():
                         SELECT p.* FROM json_each(?) AS old JOIN watch_plans p ON p.plan_id=old.key
                         WHERE p.seq<>old.value AND json_extract(p.progress,'$.status')='active'
                     """, (_json(recheck),))]
-            if not conflicts:
-                break
+                if not conflicts or attempt:
+                    duration = round((monotonic() - started) * 1000, 2)
+                    if last_checked_at is not None:
+                        _record_scan(db, last_checked_at, scanned, missing, duration)
+                    break
             rows = conflicts
         # Another writer may have invalidated the first pass while we retried a conflict.
         if attempt:
@@ -274,6 +315,7 @@ def scan():
                                       (e["cursor"],)).fetchone()]
         webhook.schedule()
         return {"events": emitted, "session": session, "scanned": scanned,
+                "duration_ms": duration, "missing_plans": missing,
                 "conflicts": len(conflicts), "latest_cursor": _latest(db)}
 
 
@@ -291,7 +333,7 @@ def _review(db, event_id, revision, result, rationale, at):
         return None, saved["response"]
     current = _snapshot(_get(db, row["plan_id"], revision))
     if (not event["active"] or current["progress"]["pending"] != event_id
-            or session_at(at) not in LIVE):
+            or at < datetime.fromisoformat(event["occurred_at"]) or session_at(at) not in LIVE):
         raise WatchError("复核已失效")
     return current, None
 
@@ -316,10 +358,13 @@ def resolve(event_id, revision, result, rationale):
                 _, saved = _review(db, event_id, revision, result, rationale, at)
                 if saved:
                     return saved
-                emitted = _apply(db, row, quotes, at, result)
+                resolution = {"submitted_result": result, "resolved_at": at.isoformat()}
+                emitted = _apply(db, row, quotes, at, resolution)
                 if emitted is None:
                     continue
-                response = {"status": "resolved", "events": emitted}
+                p = row["progress"]
+                resolution.update(next_state=p["state"], missing=p["missing"])
+                response = {"status": "resolved", "events": emitted, "resolution": resolution}
                 record = _json({"result": result, "rationale": rationale, "response": response})
                 db.execute("UPDATE watch_events SET resolution=? WHERE event_id=?", (record, event_id))
             webhook.schedule()
