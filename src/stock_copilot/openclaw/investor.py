@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ..auth import AuthError, workspace
+from . import weixin_memory
 from .admission import Peer, WeixinSettings, digest
 from .mobile_ledger import VERBS, MobileConfig, MobileLedger, ledger_status
 from .provider import Provider
@@ -146,6 +147,8 @@ class Investor(Provider):
                        (secrets.token_hex(6), actor, int(time.time()), secrets.token_hex(16), actor))
         if settings.contacts:
             with self.db() as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS wx_memory(
+                    actor TEXT PRIMARY KEY, family TEXT, epoch TEXT, expires INTEGER, enabled INTEGER)""")
                 db.execute("""CREATE TABLE IF NOT EXISTS wx_contacts(
                     actor TEXT PRIMARY KEY, account TEXT, sender TEXT UNIQUE, bridge TEXT UNIQUE, transport TEXT UNIQUE)""")
                 if db.execute("""SELECT 1 FROM applications LEFT JOIN wx_contacts USING(actor)
@@ -180,6 +183,19 @@ class Investor(Provider):
         except ValueError:
             return JSONResponse({}, 400)
         account, sender = digest(source.account), digest(source.sender)
+        if request.query_params:
+            if request.url.query != "lookup=memory":
+                return JSONResponse({}, 400)
+            route = next((r for r in self.routes if (r.account_sha256, r.sender_sha256) == (account, sender)), None)
+            if route:
+                with self.db() as db:
+                    grant = db.execute("""SELECT epoch FROM wx_memory JOIN grants USING(actor,family)
+                        JOIN verified USING(actor,family) JOIN applications USING(actor)
+                        WHERE actor=? AND enabled=1 AND status='approved' AND deadline>unixepoch()""",
+                        (route.actor,)).fetchone()
+                    if grant:
+                        return JSONResponse({"bridge": route.bridge_sha256, "epoch": grant["epoch"]})
+            return JSONResponse({})
         actor = weixin_actor(account, sender)
         if sender == self.settings.sender_sha256:
             return JSONResponse({}, 403)
@@ -230,7 +246,9 @@ class Investor(Provider):
         if not changed:
             return JSONResponse({}, 403)
         if request.headers.get("x-stock-guided") == "1":
-            return JSONResponse({"text": self.notice + "\n同意连接请在 5 分钟内回复「确认」，或回复「取消」。",
+            notice = ("要连接 Stock-Copilot 的独立工作区吗？投资记忆和同花顺只读账本分别征求同意，不会下单。"
+                      if self.settings.contacts else self.notice)
+            return JSONResponse({"text": notice + "\n同意连接请在 5 分钟内回复「确认」，或回复「取消」。",
                                  "connectAction": phrase})
         return JSONResponse({"text": f"{self.notice}\n可发「取消连接」。同意请在 5 分钟内单独发送最后一行。\n确认连接 {phrase}"})
 
@@ -248,10 +266,10 @@ class Investor(Provider):
                 digest(message.sender) != route.sender_sha256):
             return JSONResponse({}, 403)
         ledger = self.ledgers[route.actor]
-        result = await run_in_threadpool(self.receive, route.actor, message)
+        proofs = request.headers.getlist("x-stock-access-sha256")
+        proof = proofs[0] if len(proofs) == 1 else ""
+        result = await run_in_threadpool(self.receive, route.actor, message, proof)
         if "ledger" in result:
-            proofs = request.headers.getlist("x-stock-access-sha256")
-            proof = proofs[0] if len(proofs) == 1 else ""
             guided = request.headers.get("x-stock-guided") == "1"
             reply = await ledger.command(*result["ledger"], proof, guided)
             result = reply if isinstance(reply, dict) else {"text": reply}
@@ -261,7 +279,7 @@ class Investor(Provider):
             await ledger.cancel()
         return JSONResponse(result)
 
-    def receive(self, actor, message):
+    def receive(self, actor, message, proof=""):
         now = int(time.time())
         with self.db() as db:
             row = db.execute("SELECT * FROM applications WHERE actor=? AND status='approved'",
@@ -282,6 +300,8 @@ class Investor(Provider):
                 attempt = secrets.token_urlsafe(32)
                 db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), actor))
                 return {"connect": attempt}
+            if self.settings.contacts and verb in weixin_memory.VERBS:
+                return weixin_memory.command(self, db, actor, proof, verb, ref.strip(), message.event, now)
             if verb in VERBS:
                 return {"ledger": (verb, ref.strip())}
             if verb == "确认连接":

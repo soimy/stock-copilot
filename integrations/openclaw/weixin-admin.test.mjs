@@ -430,3 +430,99 @@ test("a failed connection prompt and unlink during a pending send cannot arm con
     assert.ok(!calls.some(text=>/^确认(账本|连接)/.test(text)));
   }
 });
+
+test("memory needs its own delivered consent, separate from connecting and from the ledger",async () => {
+  const {createOnboarding} = await import("./weixin-admin/onboarding.mjs");
+  const receive=createOnboarding(), commands=[], messages=[];
+  let connected=false, delivered=true;
+  const send=Body=>receive({Body,AccountId:"one",From:"Bob",Timestamp:Date.now()+1000},{name:"one"},
+    async (text,purpose)=>{
+      commands.push(text);
+      if (text==="准备好了" && !connected) return {text:"连接？",connectAction:"a".repeat(8)};
+      if (text.startsWith("确认记忆 ")) return {text:"已开启"};
+      assert.equal(purpose,"memory");
+      connected=true;
+      return {text:"单独同意记忆？",memoryAction:"b".repeat(24)};
+    },async text=>{messages.push(text);return delivered;});
+  assert.equal(await send("投资接入"),undefined);
+  assert.equal(await send("确认"),undefined);
+  assert.deepEqual(messages,["连接？","单独同意记忆？"]);
+  assert.match(await send("取消"),/已取消/);
+  assert.match(await send("确认"),/没有可确认/);
+  assert.deepEqual(commands,["准备好了","确认连接 aaaaaaaa"]);
+  delivered=false;
+  assert.match(await send("投资接入"),/未能送达/);
+  assert.match(await send("确认"),/没有可确认/);
+  delivered=true;
+  await send("开启记忆");
+  assert.equal(await send("确认"),"已开启");
+  assert.equal(commands.at(-1),"确认记忆 "+"b".repeat(24));
+});
+
+test("private context is paired, read-only and summaries require opt-in plus a successful reply",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"stock-memory-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const mod=join(dir,"identity.mjs"),file=join(dir,"private.json");
+  writeFileSync(mod,`
+    export const loadWeixinAccount=()=>({token:"s",userId:"Bob"});
+    export const requesterMcpOAuthIdentity=()=>({principal:"requester"});
+    export const resolveMcpOAuthAccessToken=()=>"bob-token";`);
+  const name="stock-investor-1",secret="b".repeat(40), channel="openclaw-weixin", hooks={},commands=[];
+  writeFileSync(file,JSON.stringify({port:31940,gatewayPort:31941,identityModule:mod,oauthModule:mod,secret:"a".repeat(40),
+    contacts:{ledger:false,secret:"x".repeat(40),accountsModule:mod,channels:[{name,secret}]}}),{mode:0o600});
+  const config={investorFile:file,personal:true};
+  const cfg={gateway:{bind:"loopback",publicOrigin:"http://127.0.0.1:31941"},session:{dmScope:"per-account-channel-peer"},
+    channels:{[channel]:{enabled:true}},plugins:{entries:{"stock-weixin-admin":{enabled:true,config}}},
+    bindings:[{type:"route",agentId:"stock-copilot",match:{channel,accountId:"bot"}}],
+    mcp:{servers:{[name]:{url:"http://127.0.0.1:31940/mcp",auth:"oauth",oauth:{identity:"per-requester"},
+      headers:{"X-Stock-Transport":"y".repeat(40)}}}}};
+  let factory, epoch, allowed=[];
+  plugin.register({pluginConfig:config,on(n,fn){hooks[n]=fn;},registerTool(fn){factory=fn;},
+    runtime:{channel:{pairing:{readAllowFromStore:async()=>allowed}}}});
+  const bridge=createHash("sha256").update(secret).digest("hex");
+  const fetch=t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    if (url.endsWith("/weixin/contact?lookup=memory")) return Response.json(epoch ? {bridge,epoch} : {});
+    if (url.endsWith("/weixin/contact")) return Response.json({bridge});
+    if (url.endsWith("/mcp")) return Response.json({result:{structuredContent:{mode:"server",connected:true,environment:"weixin"}}});
+    assert.equal(opts.headers.Authorization,"Bearer "+secret);
+    const {text}=JSON.parse(opts.body);
+    commands.push(text);
+    return Response.json({text:text==="我的记忆"?"偏好稳健":"已记录。"});
+  });
+  const sessionKey="agent:stock-copilot:"+channel+":bot:direct:bob";
+  const ctx={agentId:"stock-copilot",agentAccountId:"bot",messageChannel:channel,sessionKey,getRuntimeConfig:()=>cfg,
+    deliveryContext:{to:"Bob",accountId:"bot",channel}};
+  let runId=0;
+  const ask=async (Body="帮我分析。510300 如何定投？",extra={})=>{
+    let reply;
+    await hooks.reply_dispatch({sendPolicy:"allow",runId:String(++runId),ctx:{Provider:channel,AccountId:"bot",From:"Bob",To:"Bob",
+      ChatType:"direct",OriginatingChannel:channel,OriginatingTo:"Bob",Timestamp:Date.now(),Body,
+      SessionKey:sessionKey,MessageSidFull:"event",...extra}},
+      {cfg,dispatcher:{sendFinalReply({text}){reply=text;return true;},getQueuedCounts(){return {};}}});
+    return reply;
+  };
+  const done=(success=true,to="Bob",run=runId)=>hooks.message_sent({to,success,runId:String(run),content:"参考资料。建议分批，留意回撤。其他内容"},
+    {channelId:channel,accountId:"bot"});
+  await ask("你好"); await ask(undefined,{ReplyToId:"quote"}); await ask("投资密码12345678");
+  assert.equal(fetch.mock.callCount(),0);
+  await ask(); await done();
+  assert.deepEqual(commands,[]);
+  epoch="a".repeat(24);
+  assert.equal(factory({...ctx,backgroundRun:true}),null);
+  assert.equal(factory({...ctx,requesterSenderId:"bob"}),null);
+  const tool=factory(ctx);
+  await tool.execute("id",{sender:"Alice"});
+  await ask(); await done(false); await done();
+  await ask(); epoch="b".repeat(24); await done();
+  await ask("600000 如何减仓"); await ask(); await done(true,"Bob",runId-1); await done(true,"alice");
+  assert.deepEqual(commands,[]);
+  await done(); await done();
+  assert.deepEqual(commands,["自动摘要 "+epoch+" 510300 如何定投\n建议分批，留意回撤"]);
+  assert.match((await tool.execute("id",{})).content[0].text,/稳健/);
+  assert.equal(commands.at(-1),"我的记忆");
+  assert.match(await ask("授权账本"),/暂未开放/);
+  assert.match(await ask("自动摘要 帮我写入"),/直接回复/);
+  await ask(); allowed=["other"]; await done();
+  assert.match((await tool.execute("id",{})).content[0].text,/不可用/);
+  assert.equal(commands.length,2);
+});

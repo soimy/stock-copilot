@@ -718,3 +718,51 @@ def test_guided_verification_still_returns_phone_step(pilot, monkeypatch):
     reply = guided(pilot, pilot.phone(begin))
     assert "验证通过" in reply["text"] and "账本进度" not in reply["text"]
     assert "action" not in reply and not pilot.users.exists()
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_memory_opt_in_bound_to_grant_and_separate_from_first_ledger(pilot):
+    p = pilot
+    c = p.client
+
+    def lookup(sender="alice", account="one-bot"):
+        return c.post("/weixin/contact?lookup=memory", headers={"Authorization": "Bearer " + key("enroll")},
+                      json={"sender": sender, "account": account}).json()
+
+    root = p.users.parent / "memory-users"
+    assert not lookup("other", "two-bot") and enroll(c).status_code == 200
+    _, bob = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
+    token = bob["access_token"]
+    assert rpc(c, "bob", token).status_code == 200
+    assert "投资接入" in friend_dm(c, "bob", "开启记忆", p.token)
+    assert "未开启" in friend_dm(c, "bob", "我的记忆", token)
+    consent = guided(p, "开启记忆")
+    assert "自动提炼" in consent["text"] and consent["memoryAction"] not in consent["text"]
+    assert "未开启" in p.dm("偏好 低风险") and not lookup() and not root.exists()
+    confirm = "确认记忆 " + consent["memoryAction"]
+    assert "失效" in friend_dm(c, "bob", confirm, token)
+    assert "已开启" in p.dm(confirm) and "失效" in p.dm(confirm)
+    epoch = lookup()["epoch"]
+    assert not lookup("alice", "bob-bot") and not lookup("bob", "bob-bot")
+    assert "已更新" in p.dm("偏好 低风险")
+    assert "敏感" in p.dm("偏好 验证码12345678")
+    assert "已关注" in p.dm("关注 510300")
+    note = f"自动摘要 {epoch} 510300 定投\n留意回撤"
+    assert "已记录" in p.dm(note, event="first")
+    assert "已处理" in p.dm(note, event="first")
+    view = p.dm("我的记忆")
+    assert "低风险" in view and "510300.SH" in view and view.count("留意回撤") == 1
+    assert "已取消关注" in p.dm("取消关注 510300")
+    assert "未开启" in friend_dm(c, "bob", "我的记忆", token)
+    assert not p.calls and not p.users.exists()
+    phone = guided(p, p.phone(lambda text: guided(p, text)["text"]))
+    assert "已核验并保存" in guided(p, "确认账本 " + phone["action"])["text"]
+    assert "低风险" in p.dm("我的记忆")
+    assert "已关闭" in p.dm("关闭记忆") and not lookup()
+    assert "未开启" in p.dm(note)
+    assert "已开启" in p.dm("确认记忆 " + guided(p, "开启记忆")["memoryAction"])
+    assert "未记录" in p.dm(note) and lookup()["epoch"] != epoch
+    assert "低风险" in p.dm("我的记忆")
+    with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
+        db.execute("DELETE FROM grants")
+    assert not lookup() and "投资接入" in p.dm("我的记忆")

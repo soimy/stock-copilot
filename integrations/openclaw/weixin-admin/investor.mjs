@@ -4,7 +4,8 @@ import {pathToFileURL} from "node:url";
 import {pairedSender} from "../weixin.mjs";
 
 const ledgerCommand = /^(?:初始化进度|继续初始化|账本进度|授权账本|核对授权 [0-9]{8}|(?:确认账本|账户不符) [a-f0-9]{12}|取消账本)$/u;
-export const investorCommand = new RegExp(ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
+export const memoryCommand = /^(?:开启记忆|我的记忆|关闭记忆|(?:偏好|关注|取消关注)(?: .*)?)$/u;
+export const investorCommand = new RegExp(memoryCommand.source + "|" + ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
 
 async function post(url, headers, data, timeout=10000) {
   const response = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json", ...headers},
@@ -14,7 +15,7 @@ async function post(url, headers, data, timeout=10000) {
 }
 
 // The channel accepts some legacy accounts without a sender list. Never enroll those implicitly.
-export async function acceptedContact(ctx, file, runtime) {
+export async function acceptedContact(ctx, file, runtime, lookup="") {
   const {contacts, port, gatewayPort, identityModule, oauthModule} = file;
   const {AccountId:account, From:sender} = ctx;
   if (!contacts || file.friends?.length || !Number.isInteger(port) ||
@@ -25,13 +26,15 @@ export async function acceptedContact(ctx, file, runtime) {
       slots.some(r => !/^stock-investor-[a-z0-9-]+$/.test(r.name) || typeof r.secret !== "string" || r.secret.length < 32) ||
       new Set(slots.map(r => r.name)).size !== slots.length ||
       new Set([file.secret,contacts.secret,...slots.map(r => r.secret)]).size !== slots.length + 2) return;
-  const {bridge} = await post("http://127.0.0.1:"+port+"/weixin/contact",
-    {Authorization:"Bearer "+contacts.secret}, {account,sender});
-  const match = slots.find(r => createHash("sha256").update(r.secret).digest("hex") === bridge);
-  if (match) return {port,gatewayPort,identityModule,oauthModule,secret:match.secret,name:match.name};
+  const {bridge,epoch} = await post("http://127.0.0.1:"+port+"/weixin/contact"+(lookup ? "?lookup="+lookup : ""),
+    {Authorization:"Bearer "+contacts.secret}, {account,sender}, lookup ? 1500 : 10000);
+  if (lookup === "memory" && !/^[0-9a-f]{24}$/.test(epoch ?? "")) return;
+  const routes = lookup ? [...slots, {secret:file.secret,name:"stock-investor"}] : slots;
+  const match = routes.find(r => createHash("sha256").update(r.secret).digest("hex") === bridge);
+  if (match) return {port,gatewayPort,identityModule,oauthModule,secret:match.secret,name:match.name,...(lookup ? {epoch} : {})};
 }
 
-export async function investorReply(ctx, pin, cfg, guided=false) {
+export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger") {
   const name = pin.name ?? "stock-investor", server = cfg.mcp?.servers?.[name];
   const origin = "http://127.0.0.1:" + pin.port;
   const redirectUrl = "http://127.0.0.1:" + pin.gatewayPort + "/oauth/mcp/callback";
@@ -46,8 +49,9 @@ export async function investorReply(ctx, pin, cfg, guided=false) {
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
   if (guided) bridge["X-Stock-Guided"]="1";
-  const ledger = ledgerCommand.test(command.text);
-  const result = ledger ? {} : await post(origin + "/weixin", bridge, command);
+  const protectedCommand = ledgerCommand.test(command.text) || memoryCommand.test(command.text) ||
+    /^(?:确认记忆|自动摘要) /.test(command.text);
+  const result = protectedCommand ? {} : await post(origin + "/weixin", bridge, command);
   if (result.text) return result.text;
   // Pinned OpenClaw distribution exports. Never fall back to the shared operator identity.
   const {requesterMcpOAuthIdentity} = await import(pathToFileURL(pin.identityModule).href);
@@ -93,11 +97,11 @@ export async function investorReply(ctx, pin, cfg, guided=false) {
       params:{name:"copilot_status",arguments:{}}});
   const status = rsp.result?.structuredContent;
   if (!status?.connected || status.mode !== "server" || status.environment !== "weixin") throw Error("Not verified");
-  if (!ledger) {
+  if (!protectedCommand) {
     if (!guided || !(result.callback || result.connected || result.connect)) return status.text;
     // Starting the phone flow is a second, idempotent operation on this same verified DM.
     command.event = createHash("sha256").update("mobile:"+command.event).digest("hex");
-    command.text = "授权账本";
+    command.text = purpose === "memory" ? "开启记忆" : "授权账本";
   }
   const access = createHash("sha256").update(token).digest("hex");
   const reply = await post(origin + "/weixin", {...bridge, "X-Stock-Access-SHA256":access}, command,

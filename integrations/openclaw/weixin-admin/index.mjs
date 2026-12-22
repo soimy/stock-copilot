@@ -2,8 +2,9 @@
 import {createHash} from "node:crypto";
 import {readFileSync, lstatSync} from "node:fs";
 import {isAbsolute} from "node:path";
-import {createWeixinInvites, verifiedDirect} from "../weixin.mjs";
-import {acceptedContact, investorCommand, investorReply} from "./investor.mjs";
+import {createWeixinInvites, pairedSender, verifiedDirect} from "../weixin.mjs";
+import {acceptedContact, investorCommand, investorReply, memoryCommand} from "./investor.mjs";
+import {registerPersonal} from "./personal.mjs";
 import {createPhoneDrill, drillCommand} from "./drill.mjs";
 import {createOnboarding, onboardingCommand} from "./onboarding.mjs";
 
@@ -45,6 +46,8 @@ export default {
   id: "stock-weixin-admin",
   name: "Stock-Copilot Weixin administrator",
   register(api) {
+    const personal = api.pluginConfig?.personal === true &&
+      registerPersonal(api, () => load(api.pluginConfig.investorFile));
     const rehearse = createPhoneDrill();
     const onboard = createOnboarding();
     api.on("reply_dispatch", async (event, host) => {
@@ -53,10 +56,17 @@ export default {
       const body = typeof ctx.Body === "string" ? ctx.Body.trim() : "";
       const investor = investorCommand.test(body) || onboardingCommand.test(body);
       const drill = drillCommand.test(body);
+      const plain = !event.inboundAudio && !ctx.MediaPath && !ctx.MediaUrl && !ctx.ReplyToId &&
+        !ctx.ReplyToBody && !ctx.ReplyToQuoteText && !ctx.ReplyToIsQuote &&
+        !ctx.ForwardedFrom && event.sendPolicy === "allow";
+      const ordinary = !investor && !drill && !enabled.has(body) && !reserved.test(body);
+      const internal = /^(?:自动摘要|确认记忆)/u.test(body);
+      if (personal) await personal(ctx,host.cfg,event.runId,ordinary && plain && !internal && !sensitiveUrl.test(body) && !sensitive(body));
       const reply = text => {
         const queuedFinal = event.sendPolicy === "allow" && host.dispatcher.sendFinalReply({text});
         return {handled: true, queuedFinal, counts: host.dispatcher.getQueuedCounts()};
       };
+      if (internal) return reply("请在原私聊直接回复「确认」或「取消」。");
       const quoted = [ctx.ReplyToBody, ctx.ReplyToQuoteText].filter(t => typeof t === "string");
       if ([body, ...quoted].some(t => sensitiveUrl.test(t)))
         return reply("请勿发送浏览器地址。点助理发来的链接，完成后从结果页复制整条指令，发回原私聊。");
@@ -64,7 +74,7 @@ export default {
         return reply("请勿单发数字或短信验证码。请从结果页复制整条指令，发回原私聊。查日期请写明问题。");
       if ((!investor && !drill && !reserved.test(body) && sensitive(body)) || quoted.some(sensitive))
         return reply("请勿转发核验内容。如需确认，请在原私聊单独发送完整指令，不要引用其他消息。");
-      if (!investor && !drill && !enabled.has(body) && !reserved.test(body)) return;
+      if (ordinary) return;
       let text = "仅限已登记的微信私聊。";
       try {
         // The pilot is opt-in for the original investor pair only, never friend routes.
@@ -72,10 +82,10 @@ export default {
         const known = route(file, investor, ctx);
         if (onboardingCommand.test(body) && !file.contacts) return;
         if ((known || (investor && file.contacts)) &&
-            !event.inboundAudio && !ctx.MediaPath && !ctx.MediaUrl && !ctx.ReplyToId &&
-            !ctx.ReplyToBody && !ctx.ReplyToQuoteText && !ctx.ReplyToIsQuote &&
-            !ctx.ForwardedFrom && event.sendPolicy === "allow" &&
+            plain &&
             host.cfg.session?.dmScope === "per-account-channel-peer" && host.cfg.gateway?.bind === "loopback") {
+          if (personal && known && investor && !await pairedSender(ctx.AccountId,ctx.From,file.contacts?.accountsModule,api.runtime))
+            return reply("无法验证原微信私聊。");
           const config = known ?? (verifiedDirect(ctx) && Math.abs(ctx.Timestamp-Date.now()) <= 60000 &&
             await acceptedContact(ctx, file, api.runtime));
           if (!verifiedDirect(ctx)) {
@@ -86,7 +96,10 @@ export default {
             text = await rehearse(ctx, config, load(api.pluginConfig.investorFile + ".drill.json"));
           } else if (investor && file.contacts) {
             if (Math.abs(ctx.Timestamp-Date.now()) > 60000) return reply("消息已过期，请重新发送。");
-            const request = command => investorReply({...ctx,Body:command}, config, host.cfg, true);
+            if (!personal && memoryCommand.test(body)) return reply("投资记忆暂未开放。");
+            if (file.contacts.ledger === false && /^(?:授权账本|账本授权|准备好了|继续初始化|核对授权)/u.test(body))
+              return reply("同花顺账本暂未开放。可直接查行情，或发「投资接入」开启投资记忆。");
+            const request = (command,purpose) => investorReply({...ctx,Body:command}, config, host.cfg, true, purpose);
             const deliver = async (message, live) => {
               const adapter = await api.runtime.channel.outbound.loadAdapter("openclaw-weixin");
               const latest = load(api.pluginConfig.investorFile);
@@ -96,13 +109,14 @@ export default {
               const sent = await adapter.sendText({cfg:host.cfg, accountId:ctx.AccountId, to:ctx.From, text:message});
               return sent?.channel === "openclaw-weixin" && !!sent.messageId;
             };
-            text = await onboard(ctx, config, request, deliver);
+            text = await onboard(!personal && body === "投资接入" ? {...ctx,Body:"授权账本"} : ctx, config, request, deliver);
             if (text === undefined) return {handled:true,queuedFinal:false,counts:host.dispatcher.getQueuedCounts()};
           } else if (investor) {
             text = await investorReply(ctx, config, host.cfg);
           } else if ((body === "邀请" || body === "如何邀请") && api.pluginConfig.investorFile &&
                      load(api.pluginConfig.investorFile).contacts) {
-            text = "同意好友添加股票助理后，请对方在自己的助理私聊发「授权账本」。无需再发邀请码或审批。";
+            text = "同意好友添加股票助理后，可直接查行情。无需再发邀请码或审批。" +
+              (personal ? "发「投资接入」可开启个人记忆。" : "账本接入请发「授权账本」。");
           } else if (enabled.has(body) || (config.investorApprovals === true && decision.test(body))) {
             if (config.investorApprovals === true) {
               const owner = load(api.pluginConfig.investorFile);
