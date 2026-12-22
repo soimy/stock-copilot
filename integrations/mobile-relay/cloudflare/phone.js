@@ -23,10 +23,10 @@ export function authorize(config, flow, cookie, deny) {
 // Values inserted into markup are validated base64url tickets or server-generated digits.
 export function page(view, value) {
   const [title, body, form = ""] = {
-    trial: ["手机回调演练", "仅测试手机连接，不登录同花顺，不读取账本。",
+    trial: ["微信授权演练", "仅测试微信授权流程，不登录同花顺，不读取账本。",
       '<form method="post"><button>模拟同意</button><button formaction="/open?ticket=' + value + '&amp;deny=1">模拟拒绝</button></form>'],
-    received: ["演练核对数字", "只在发起演练的设备输入这 8 位数字。不要发到微信。"],
-    refused: ["演练未完成", "未进行真实授权。请在发起演练的设备上按回车。"],
+    received: ["回微信完成演练", "复制下方指令，回刚才的助理私聊粘贴发送。"],
+    refused: ["演练未完成", "已拒绝或链接失效。回刚才的助理私聊发「取消演练」，再发「授权演练」可重试。"],
     open: ["连接同花顺账本", "请仅在刚发送「授权账本」后继续。只读查询账户、持仓和当日流水，不会下单。回微信确认后才保存。",
       '<form method="post"><button>前往同花顺</button></form>'],
     done: ["回微信发送核对指令", "复制下方指令，回原微信私聊粘贴发送。核对账户后才保存。"],
@@ -35,8 +35,8 @@ export function page(view, value) {
   const nonce = crypto.randomUUID();
   const result = view === "done" || view === "received";
   const action = result ? `
-<p id="phrase">${view === "done" ? "核对授权 " : ""}${value}</p>
-<button id="copy" hidden>${view === "done" ? "复制整条指令" : "复制 8 位数字"}</button>
+<p id="phrase">${view === "done" ? "核对授权 " : "核对演练 "}${value}</p>
+<button id="copy" hidden>复制整条指令</button>
 <small role="status">长按上方整行，选择「复制」。</small>
 <script nonce="${nonce}">
 const button = document.getElementById("copy");

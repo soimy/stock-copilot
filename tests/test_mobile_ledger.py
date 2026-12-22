@@ -446,40 +446,27 @@ def test_drill_is_not_an_investor_config():
         InvestorSettings(**info)
 
 
-@pytest.mark.skipif(os.environ.get("STOCK_TEST_CLOUDFLARE") != "1", reason="requires local workerd")
-def test_phone_drill(tmp_path, monkeypatch):
+def test_drill_key_is_private(tmp_path, monkeypatch, capsys):
     import runpy
-    from cloudflare_relay import ROOT, SITE, cloudflare_client
+    import sys
+    from cloudflare_relay import ROOT
 
     drill = runpy.run_path(str(ROOT / "drill.py"))
-    path = tmp_path / "test.key"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".stock-nano-drill.key"
     assert drill["installation"](path, True) == drill["installation"](path, False)
+    original = tmp_path / "investor.json"
+    original.write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["drill.py", "weixin", "--investor-file", str(original)])
+    drill["main"]()
+    pilot = tmp_path / "investor.json.drill.json"
+    assert json.loads(pilot.read_bytes()) == {"drillKey": path.read_text()}
+    assert pilot.stat().st_mode & 0o777 == 0o600 and original.read_text() == "{}"
+    with pytest.raises(SystemExit):
+        drill["main"]()
+    assert capsys.readouterr().out == ""
     with pytest.raises(FileExistsError):
         drill["installation"](path, True)
     path.chmod(0o644)
     with pytest.raises(ValueError):
         drill["installation"](path, False)
-
-    with cloudflare_client("--drill") as phone:
-        config = mobile.MobileConfig(origin=SITE, client_id=drill["CLIENT"], secret="s"*43)
-
-        async def post(self, url, **body):
-            return phone.post(url, headers={"Authorization": "Bearer " + self.secret}, json=body)
-
-        def prompt(_):
-            link = lines[-1]
-            assert link.startswith(SITE + "/open?ticket=")
-            assert "模拟同意" in phone.get(link).text
-            step = phone.post(link + ("&deny=1" if deny else ""), headers={"Origin": SITE})
-            assert step.headers["location"].startswith(relay.CALLBACK + "?")
-            result = phone.get(step.headers["location"])
-            assert result.headers["location"] == ("/failed" if deny else "/done")
-            return "" if deny else re.search('id="phrase">([0-9]{8})<', phone.get("/done").text)[1]
-
-        lines = []
-        monkeypatch.setattr(mobile.MobileConfig, "post", post)
-        monkeypatch.setattr(drill["getpass"], "getpass", prompt)
-        monkeypatch.setitem(drill["run"].__globals__, "print", lines.append)
-        for deny in [True, False]:
-            result = asyncio.run(drill["run"](config))
-            assert ("回执已失效" if deny else "演练通过") in result

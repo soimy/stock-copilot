@@ -13,7 +13,7 @@ test("only result pages offer copy, with a manual fallback and no automatic writ
     assert.doesNotMatch(response.headers.get("Content-Security-Policy"), /script-src/);
     assert.doesNotMatch(await response.text(), /<script|id="copy"/);
   }
-  for (const [view, expected] of [["done", "核对授权 00001234"], ["received", "00001234"]]) {
+  for (const [view, expected] of [["done", "核对授权 00001234"], ["received", "核对演练 00001234"]]) {
     const response = page(view, "00001234");
     const html = await response.text();
     const [, id, script] = html.match(/<script nonce="([^"]+)">([\s\S]+?)<\/script>/);
@@ -228,7 +228,7 @@ test("drill cannot switch to live OAuth, handles both decisions, and never emits
       assert.match(page, /演练未完成/);
       assert.equal((await api("/cancel", f.receipt)).status, 404);
     } else {
-      const phrase = page.match(/id="phrase">([0-9]{8})</)[1];
+      const phrase = page.match(/id="phrase">核对演练 ([0-9]{8})</)[1];
       const res = await api("/collect", { ...f.receipt, phrase });
       assert.deepEqual(await res.json(), { state: f.data.state, code: "drill-" + f.data.challenge });
     }
