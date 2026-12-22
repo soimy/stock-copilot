@@ -281,7 +281,7 @@ class MobileLedger:
         if flow.job:
             return "正在读取账本，完成后会通知你。" if guided else self.checking()
         if flow.action:
-            flow.analysis = bool(guided and weixin_portfolio.available(self.service.settings))
+            flow.analysis = bool(guided and weixin_portfolio.available(self.service.settings, self.actor))
             return summary(flow, guided)
         if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):
             flow.message = ""

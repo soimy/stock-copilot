@@ -11,13 +11,17 @@ from ..sync import oauth, tzzb_adapter
 READ = {"我的持仓", "今日流水", "同步账本", "盘后复盘", "账本分析"}
 VERBS = READ | {"开启账本分析", "关闭账本分析", "确认分析", "确认变更", "取消变更"}
 CONSENT = "以后查询或复盘时，只读同步持仓、成本、盈亏和当日流水，助理可把去掉账户标识的数据交给模型分析。发「关闭账本分析」停用。"
-DISABLED = "账本分析未开启。已有账本请发「开启账本分析」，首次使用请发「授权账本」。"
+DISABLED = "账本分析未开启。请发「开启账本分析」并在原私聊确认。"
 RETRY = "同步未完成，保留原快照。请检查投资账本的授权与同步时间，再发「同步账本」。"
 EXPIRED = "授权或确认已失效，请重新发起。"
 
 
-def available(settings):
-    return bool(settings.contacts and settings.mobile and not settings.mobile.verify_only)
+def available(settings, actor):
+    if not settings.contacts:
+        return False
+    if settings.contacts.owner_portfolio:
+        return actor == settings.actor
+    return bool(settings.mobile and not settings.mobile.verify_only)
 
 
 def enable(db, actor, family):
@@ -39,6 +43,8 @@ def prepare(ledger, db, proof, verb, ref, now):
         db.execute("UPDATE wx_portfolio SET action=NULL WHERE actor=? AND family=?", (actor, family))
         return {"text": "已取消。"}
     if not files_ok(ws):
+        if not ledger.config:
+            return {"text": "没有可用的完整账本。新账本授权暂未开放。"}
         return {"text": "没有可用的完整账本。首次接入请发「授权账本」。"}
     if verb == "开启账本分析":
         if grant and grant["enabled"]:

@@ -25,11 +25,11 @@ function allowed(cfg, account) {
       b.match?.channel === channel && b.match.accountId === account && !b.match.peer);
 }
 
-export function registerPersonal(api, readFile) {
+export function registerPersonal(api, readFile, portfolioAllowed) {
   const pending = new Map();
   const lookup = async (ctx, section="memory") => {
     const file = readFile();
-    if (section === "portfolio" && file.contacts?.ledger !== true) return;
+    if (section === "portfolio" && !portfolioAllowed(file,ctx)) return;
     return acceptedContact(ctx, file, api.runtime, section);
   };
   async function execute(ctx, cfg, text, event, epoch) {

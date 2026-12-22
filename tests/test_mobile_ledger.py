@@ -775,6 +775,13 @@ def onboard_portfolio(p):
     assert "已核验并保存" in guided(p, "确认账本 " + card["action"])["text"]
 
 
+def guided_friend(c, token, text):
+    return c.post("/weixin", headers={"Authorization": "Bearer " + key("bob-wx"),
+        "X-Stock-Access-SHA256": digest(token), "X-Stock-Guided":"1"}, json=dict(
+        kind="direct", account="bob-bot", sender="bob", text=text,
+        timestamp=int(time.time()), event=str(uuid4()))).json()
+
+
 @pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
 def test_independent_weixin_portfolios_no_memory_required(pilot):
     from stock_copilot.models import TradeItem
@@ -786,10 +793,7 @@ def test_independent_weixin_portfolios_no_memory_required(pilot):
     assert rpc(c, "bob", token).status_code == 200
 
     def friend(text):
-        return c.post("/weixin", headers={"Authorization": "Bearer " + key("bob-wx"),
-            "X-Stock-Access-SHA256": digest(token), "X-Stock-Guided":"1"}, json=dict(
-            kind="direct", account="bob-bot", sender="bob", text=text,
-            timestamp=int(time.time()), event=str(uuid4()))).json()
+        return guided_friend(c, token, text)
 
     def lookup(kind):
         return c.post("/weixin/contact?lookup="+kind, headers={"Authorization": "Bearer " + key("enroll")},
@@ -891,6 +895,56 @@ def test_preexisting_ledger_needs_new_consent_and_disabled_deployment_stays_clos
         assert "2 个账户" not in investor_dm(c, "alice", "账本分析", token=p.token)
         assert c.post("/weixin/contact?lookup=portfolio", headers={"Authorization":"Bearer "+key("enroll")},
                       json={"sender":"alice","account":"one-bot"}).status_code == 400
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_owner_portfolio_without_mobile_rejects_even_previously_authorized_friend(pilot):
+    p = pilot
+    p.dm(p.phone())
+    assert "已核验并保存" in p.dm(re.search(r"确认账本 [a-f0-9]{12}", p.progress())[0])
+    enroll(p.client)
+    _, grant = login(p.client, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
+    token = grant["access_token"]
+    assert rpc(p.client, "bob", token).status_code == 200
+    c = p.client
+
+    def bob(text):
+        return guided_friend(c, token, text)
+
+    card = bob(p.phone(lambda text: bob(text)["text"], "friend-code"))
+    assert "已核验并保存" in bob("确认账本 " + card["action"])["text"]
+    assert "1 个账户" in bob("账本分析")["text"]
+    p.calls.clear()
+    config = p.settings.model_dump()
+    config["contacts"]["owner_portfolio"] = True
+    with pytest.raises(ValueError, match="不能同时开放手机授权"):
+        InvestorSettings(**config)
+    config["mobile"] = None
+    settings = InvestorSettings(**config)
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+        owner = SimpleNamespace(client=c, token=p.token)
+
+        def lookup(sender, account):
+            return c.post("/weixin/contact?lookup=portfolio", headers={"Authorization":"Bearer "+key("enroll")},
+                          json={"sender":sender, "account":account}).json()
+
+        assert "未开启" in guided(owner, "我的持仓")["text"]
+        assert not lookup("alice", "one-bot") and not lookup("bob", "bob-bot")
+        action = guided(owner, "开启账本分析")["analysisAction"]
+        for command in ("我的持仓", "开启账本分析", "确认分析 " + action, "账本分析"):
+            assert "暂未开放" in bob(command)["text"]
+        assert "已开启" in guided(owner, "确认分析 " + action)["text"]
+        assert lookup("alice", "one-bot")["bridge"] == settings.bridge_sha256
+        assert "2 个账户" in guided(owner, "账本分析")["text"]
+        assert "投资接入" in investor_dm(c, "alice", "我的持仓", token=token)
+        assert "未开启" in bob("我的记忆")["text"]
+        assert "phone" not in bob("授权账本") and "phone" not in guided(owner, "授权账本")
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+        owner.client = c
+        assert "2 个账户" in guided(owner, "盘后复盘")["text"]
+        assert "已关闭" in guided(owner, "关闭账本分析")["text"]
+        assert "未开启" in guided(owner, "账本分析")["text"]
+    assert not p.calls
 
 
 @pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)

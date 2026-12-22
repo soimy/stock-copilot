@@ -45,6 +45,7 @@ class RouteKeys(ChannelKeys):
 class Contacts(BaseModel, extra="forbid", frozen=True):
     enrollment_sha256: Hash = Field(repr=False)
     channels: tuple[ChannelKeys, ...] = Field(min_length=1, max_length=31)
+    owner_portfolio: StrictBool = False
 
 
 class InvestorSettings(RouteKeys):
@@ -67,6 +68,8 @@ class InvestorSettings(RouteKeys):
             raise ValueError("禁止重复登记机器人或发件人")
         keys = [k for r in routes for k in (r.bridge_sha256, r.transport_sha256)]
         if self.contacts:
+            if self.contacts.owner_portfolio and self.mobile:
+                raise ValueError("本人已有账本试点不能同时开放手机授权")
             if self.invites_sha256 or self.friends or self.trial_workspace:
                 raise ValueError("已添加好友接入不能混用邀请审批或本人测试目录")
             keys.append(self.contacts.enrollment_sha256)
@@ -186,12 +189,12 @@ class Investor(Provider):
             return JSONResponse({}, 400)
         account, sender = digest(source.account), digest(source.sender)
         if request.query_params:
+            route = next((r for r in self.routes if (r.account_sha256, r.sender_sha256) == (account, sender)), None)
             table = "wx_memory"
-            if request.url.query == "lookup=portfolio" and weixin_portfolio.available(self.settings):
+            if request.url.query == "lookup=portfolio" and route and weixin_portfolio.available(self.settings, route.actor):
                 table = "wx_portfolio"
             elif request.url.query != "lookup=memory":
                 return JSONResponse({}, 400)
-            route = next((r for r in self.routes if (r.account_sha256, r.sender_sha256) == (account, sender)), None)
             if route:
                 with self.db() as db:
                     grant = db.execute(f"""SELECT epoch FROM {table} JOIN grants USING(actor,family)
@@ -307,7 +310,9 @@ class Investor(Provider):
                 attempt = secrets.token_urlsafe(32)
                 db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), actor))
                 return {"connect": attempt}
-            if verb in weixin_portfolio.VERBS and weixin_portfolio.available(self.settings):
+            if verb in weixin_portfolio.VERBS:
+                if not weixin_portfolio.available(self.settings, actor):
+                    return {"text": "账本分析暂未开放。"}
                 return weixin_portfolio.prepare(self.ledgers[actor], db, proof, verb, ref.strip(), now)
             if self.settings.contacts and verb in weixin_memory.VERBS:
                 return weixin_memory.command(self, db, actor, proof, verb, ref.strip(), message.event, now)

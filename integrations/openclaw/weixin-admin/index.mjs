@@ -39,7 +39,16 @@ function load(file) {
   if (!isAbsolute(file)) throw Error("Invalid bridge path");
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077) throw Error("Private bridge file required");
-  return JSON.parse(readFileSync(file, "utf8"));
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  const {ownerPortfolio, ledger} = config.contacts ?? {};
+  if (ownerPortfolio !== undefined && (typeof ownerPortfolio !== "boolean" || (ownerPortfolio && ledger !== false)))
+    throw Error("Invalid owner portfolio settings");
+  return config;
+}
+
+function portfolioAllowed(file, ctx) {
+  return file.contacts?.ledger === true ||
+    (file.contacts?.ownerPortfolio === true && route(file,true,ctx)?.name === "stock-investor");
 }
 
 export default {
@@ -47,7 +56,7 @@ export default {
   name: "Stock-Copilot Weixin administrator",
   register(api) {
     const personal = api.pluginConfig?.personal === true &&
-      registerPersonal(api, () => load(api.pluginConfig.investorFile));
+      registerPersonal(api, () => load(api.pluginConfig.investorFile), portfolioAllowed);
     const rehearse = createPhoneDrill();
     const onboard = createOnboarding();
     api.on("reply_dispatch", async (event, host) => {
@@ -84,6 +93,10 @@ export default {
         if ((known || (investor && file.contacts)) &&
             plain &&
             host.cfg.session?.dmScope === "per-account-channel-peer" && host.cfg.gateway?.bind === "loopback") {
+          if (portfolioCommand.test(body) && (!personal || !portfolioAllowed(file,ctx)))
+            return reply("账本分析暂未开放。");
+          if (file.contacts?.ledger === false && /^(?:授权账本|账本授权|准备好了|继续初始化|核对授权)/u.test(body))
+            return reply("新账本授权暂未开放。可直接查行情，或发「投资接入」开启投资记忆。");
           if (personal && known && investor && !await pairedSender(ctx.AccountId,ctx.From,file.contacts?.accountsModule,api.runtime))
             return reply("无法验证原微信私聊。");
           const config = known ?? (verifiedDirect(ctx) && Math.abs(ctx.Timestamp-Date.now()) <= 60000 &&
@@ -96,14 +109,12 @@ export default {
             text = await rehearse(ctx, config, load(api.pluginConfig.investorFile + ".drill.json"));
           } else if (investor && file.contacts) {
             if (Math.abs(ctx.Timestamp-Date.now()) > 60000) return reply("消息已过期，请重新发送。");
-            if (portfolioCommand.test(body) && file.contacts.ledger !== true) return reply("账本分析暂未开放。");
             if (!personal && memoryCommand.test(body)) return reply("投资记忆暂未开放。");
-            if (file.contacts.ledger === false && /^(?:授权账本|账本授权|准备好了|继续初始化|核对授权)/u.test(body))
-              return reply("同花顺账本暂未开放。可直接查行情，或发「投资接入」开启投资记忆。");
             const authorized = async portfolio => {
               const latest = load(api.pluginConfig.investorFile);
               if (!latest.contacts || latest.contacts.ledger !== file.contacts.ledger ||
-                  (portfolio && latest.contacts.ledger !== true)) return false;
+                  latest.contacts.ownerPortfolio !== file.contacts.ownerPortfolio ||
+                  (portfolio && (!personal || !portfolioAllowed(latest,ctx)))) return false;
               const owner = route(latest,true,ctx);
               if (owner && personal && !await pairedSender(ctx.AccountId,ctx.From,latest.contacts.accountsModule,api.runtime))
                 return false;

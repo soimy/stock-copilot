@@ -549,6 +549,42 @@ test("private context is paired, read-only and summaries require opt-in plus a s
   writeFileSync(file,JSON.stringify(pin));
   assert.match(await ask("确认",{Timestamp:Date.now()+500}),/变更/);
   assert.deepEqual(commands.slice(3),["我的持仓","同步账本"]);
+
+  const hash=value=>createHash("sha256").update(value).digest("hex");
+  pin.contacts.ownerPortfolio=true;
+  pin.accountHash=hash("bot");
+  pin.senderHash=hash("bob");
+  writeFileSync(file,JSON.stringify(pin));
+  const before=fetch.mock.callCount();
+  assert.match(await ask("开启账本分析"),/暂未开放/);
+  assert.match(await read({section:"portfolio"}),/不可用/);
+  pin.senderHash=hash("Bob");
+  pin.accountHash=hash("another-bot");
+  writeFileSync(file,JSON.stringify(pin));
+  assert.match(await ask("同步账本"),/暂未开放/);
+  assert.match(await read({section:"portfolio"}),/不可用/);
+  assert.equal(fetch.mock.callCount(),before);
+
+  pin.accountHash=hash("bot");
+  pin.secret=secret;
+  pin.contacts.channels[0].secret="d".repeat(40);
+  cfg.mcp.servers["stock-investor"]=cfg.mcp.servers[name];
+  pin.contacts.ledger=true;
+  writeFileSync(file,JSON.stringify(pin));
+  assert.match(await ask("授权账本"),/暂不可用/);
+  assert.match(await read({section:"portfolio"}),/不可用/);
+  assert.equal(fetch.mock.callCount(),before);
+  pin.contacts.ledger=false;
+  writeFileSync(file,JSON.stringify(pin));
+  for (const command of ["授权账本","准备好了","核对授权 12345678"])
+    assert.match(await ask(command),/暂未开放/);
+  assert.match(await read({section:"portfolio"}),/模拟持仓/);
+  assert.equal(await ask("同步账本"),undefined);
+  pin.contacts.ownerPortfolio=false;
+  writeFileSync(file,JSON.stringify(pin));
+  assert.match(await ask("确认",{Timestamp:Date.now()+500}),/变更/);
+  assert.match(await read({section:"portfolio"}),/不可用/);
+  assert.deepEqual(commands.slice(5),["账本分析","同步账本"]);
 });
 
 test("portfolio consent and account changes require delivered prompts in the original DM", async ()=>{
