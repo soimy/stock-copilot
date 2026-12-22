@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -18,7 +19,7 @@ import httpx2
 import pytest
 from starlette.testclient import TestClient
 
-from stock_copilot.auth import AuthError
+from stock_copilot.auth import AuthError, Workspace
 from stock_copilot.ledger_db import LedgerDatabase
 from stock_copilot.openclaw import mobile_ledger as mobile
 from stock_copilot.openclaw import relay
@@ -506,6 +507,31 @@ def test_existing_owner_survives_invitation_rollout_and_invalid_admin(pilot):
         assert rpc(c, "bob", token).status_code == 401
         assert not admission(c, "alice", "管理员接入")
         assert {f: f.read_bytes() for f in p.users.glob("*/*") if f.is_file()} == before
+
+
+def test_publish_closes_staging_connections_before_rename(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path / "users" / "alice", "alice")
+    batch = sample_batch()
+    report = {"last_broker_sync_at": {s.account.account_key: s.last_broker_sync_at for s in batch.accounts}}
+    flow = mobile.Pending(ws, "family", time.monotonic() + 60, record={"expires_at": None},
+                          batch=batch, report=report)
+    connect, held = sqlite3.connect, []
+
+    def hold(path):
+        held.append(connect(path))  # Keep the connections alive independently of garbage collection.
+        return held[-1]
+
+    def before_rename():
+        assert held and not ws.root.exists()
+        for conn in held:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                conn.execute("SELECT 1")
+        return True
+
+    monkeypatch.setattr(sqlite3, "connect", hold)
+    mobile.publish(flow, before_rename)
+    with closing(connect(ws.db_path.as_uri() + "?immutable=1", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM daily_account_snapshots").fetchone() == (len(batch.accounts),)
 
 
 @pytest.mark.parametrize("pilot", [{"trial_workspace": True}], indirect=True)
