@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 from typing import Annotated
 
-from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..auth import AuthError, workspace
+from ..auth import AuthError, ToolAccess
+from ..mcp_server import mcp
 from . import weixin_memory, weixin_portfolio
 from .admission import Peer, WeixinSettings, digest
 from .mobile_ledger import VERBS, MobileConfig, MobileLedger, ledger_status
@@ -334,15 +334,20 @@ class Investor(Provider):
 
 def create_investor_app(settings: InvestorSettings, port: int):
     service = Investor(settings, f"http://127.0.0.1:{port}")
-    server = MCPServer(name="stock-investor")
 
-    @server.tool(description="只核验本人投资工作区的初始化进度。")
-    def copilot_status() -> dict[str, object]:
-        service.check_connection()
-        return {"mode": "server", "environment": "weixin", "connected": True,
-                "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(workspace(), settings.mobile))}
+    def access_for(ws, actor, proof):
+        def status():
+            service.check_connection()
+            return {"mode": ws.mode, "environment": "weixin", "connected": True,
+                    "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(ws, settings.mobile))}
+
+        # Public feeds must not create a ledger directory before first enrollment.
+        cache = service.root / "market-cache" / ws.user_id
+        return ToolAccess(frozenset({"copilot_status", "copilot_get_flash"}),
+                          lambda: service.resolve_proof(actor, proof) == ws and not (
+                              cache.is_symlink() or cache.parent.is_symlink()), status, cache)
 
     endpoints = [Route("/weixin", service.direct, methods=["POST"])]
     if settings.contacts:
         endpoints.append(Route("/weixin/contact", service.contact, methods=["POST"]))
-    return oauth_app(service, server, endpoints)
+    return oauth_app(service, mcp, endpoints, access_for=access_for)

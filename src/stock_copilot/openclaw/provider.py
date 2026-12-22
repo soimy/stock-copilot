@@ -291,10 +291,13 @@ class Provider(Admission):
                 raise ValueError("连接已失效")
 
     def resolve(self, name: str, token: str) -> Workspace | None:
+        return self.resolve_proof(name, digest(token))
+
+    def resolve_proof(self, name: str, proof: str) -> Workspace | None:
         with self.db() as db:
             row = db.execute(
                 "SELECT a.uid FROM grants g JOIN applications a USING(actor) WHERE g.actor=? "
                 "AND g.access=? AND g.expires>? AND g.deadline>? AND a.status='approved'",
-                (name, digest(token), time.time(), time.time()),
+                (name, proof, time.time(), time.time()),
             ).fetchone()
         return self.workspace_for(row["uid"]) if row else None

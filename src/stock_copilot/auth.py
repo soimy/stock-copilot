@@ -140,17 +140,32 @@ class KeyStore:
         return bool(row and row[0] and hashlib.sha256(row[0]).digest() == ws.key_version)
 
 
+@dataclass(frozen=True)
+class ToolAccess:
+    """Restrictions attached to authenticated delegated requests by the transport."""
+
+    tools: frozenset[str]
+    valid: Callable[[], bool]
+    status: Callable[[], dict]
+    cache_dir: Path
+
+
+tool_access: ContextVar[ToolAccess | None] = ContextVar("tool_access", default=None)
+
+
 # The SDK copies ContextVars into synchronous tool workers. Never default an
 # unbound worker or HTTP request to the host's personal workspace.
 _bound: ContextVar[Callable[[], Workspace] | None] = ContextVar("stock_workspace", default=None)
 
 
 @contextmanager
-def bind_workspace(resolve: Callable[[], Workspace]) -> Iterator[None]:
+def bind_workspace(resolve: Callable[[], Workspace], *, access: ToolAccess | None = None) -> Iterator[None]:
     token = _bound.set(resolve)
+    policy = tool_access.set(access)
     try:
         yield
     finally:
+        tool_access.reset(policy)
         _bound.reset(token)
 
 

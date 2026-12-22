@@ -54,7 +54,7 @@ def create_lab_app(settings: Settings, port: int = 31940):
     return oauth_app(service, server, endpoints)
 
 
-def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route]):
+def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route], *, access_for=None):
     origin = service.origin
     urls = AuthSettings(issuer_url=origin, resource_server_url=service.resource,
                         validate_token_resource=True)
@@ -117,15 +117,17 @@ def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route]):
             auth = headers.getlist("authorization")
             if len(auth) != 1 or not auth[0].startswith("Bearer "):
                 return unauthorized
-            ws = service.resolve(peer.name, auth[0][7:])
+            proof = digest(auth[0][7:])
+            ws = service.resolve_proof(peer.name, proof)
             if not ws:
                 return unauthorized
             request.scope["headers"] = [(k, v) for k, v in request.scope["headers"]
                                         if k.lower() not in {b"authorization", b"x-stock-transport"}]
             peer_token = transport.set(peer)
-            proof_token = access_proof.set(digest(auth[0][7:]))
+            proof_token = access_proof.set(proof)
             try:
-                with bind_workspace(lambda: ws):
+                access = access_for(ws, peer.name, proof) if access_for else None
+                with bind_workspace(lambda: ws, access=access):
                     return await call_next(request)
             finally:
                 access_proof.reset(proof_token)

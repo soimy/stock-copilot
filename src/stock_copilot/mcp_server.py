@@ -11,19 +11,19 @@ Antigravity, Codex, OpenCode, Windsurf) to:
 
 from __future__ import annotations
 
-from inspect import signature
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictInt
 
-from .auth import credentials, local_workspace, workspace
+from .auth import credentials, local_workspace, tool_access, workspace
 from .config import iso_date
 from .context_builder import CopilotContextService
 from .executions import record_memo
 from .ledger_db import LedgerDatabase
 from .market.alerts import flash, scan
+from .market.dossier import MarketDossierService
 from .market.risk import portfolio_risk
 from .review import decision_review
 from .sync.tzzb_adapter import trade_history
@@ -37,13 +37,18 @@ class PortfolioMCPServer(MCPServer):
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
-            if tool.name in _PORTFOLIO_PARAMS:
-                tool.input_schema["additionalProperties"] = False
-        return tools
+            tool.input_schema["additionalProperties"] = False
+        access = tool_access.get()
+        if access is None:
+            return tools
+        return [t for t in tools if t.name in access.tools] if access.valid() else []
 
     async def call_tool(self, name, arguments, context=None):
-        if name in _PORTFOLIO_PARAMS:
-            if arguments.keys() - _PORTFOLIO_PARAMS[name]:
+        access = tool_access.get()
+        if access is not None and (name not in access.tools or not access.valid()):
+            raise ToolError("当前工作区未授权此操作")
+        if tool := self._tool_manager.get_tool(name):
+            if arguments.keys() - tool.parameters.get("properties", {}).keys():
                 raise ToolError("工具参数未声明")
             # The SDK parses JSON strings before validation, including "null" for optional IDs.
             if "plan" in arguments and not isinstance(arguments["plan"], dict):
@@ -60,7 +65,10 @@ class PortfolioMCPServer(MCPServer):
                     iso_date(arguments["snapshot_date"])
                 except (ValueError, TypeError):
                     raise ToolError("日期必须为有效的 YYYY-MM-DD") from None
-        return await super().call_tool(name, arguments, context)
+        result = await super().call_tool(name, arguments, context)
+        if access is not None and not access.valid():
+            raise ToolError("授权已失效，未返回结果")
+        return result
 
 
 mcp = PortfolioMCPServer(
@@ -85,6 +93,8 @@ def _service() -> CopilotContextService:
 )
 def copilot_status() -> dict[str, Any]:
     ws = workspace()
+    if access := tool_access.get():
+        return access.status()
     return {
         "mode": ws.mode,
         "user_id": ws.user_id,
@@ -185,7 +195,9 @@ def copilot_get_trades(start: str, end: str, local: bool = False) -> dict[str, A
 
 @mcp.tool(description="按逗号分隔关键词过滤最近的财联社电报，内容仅供核实。")
 def copilot_get_flash(keywords: str = "") -> dict[str, Any]:
-    return flash(_service().market.cache_dir, keywords)
+    access = tool_access.get()
+    market = MarketDossierService(public_cache_dir=access.cache_dir if access else None)
+    return flash(market.cache_dir, keywords)
 
 
 @mcp.tool(description="单次扫描最近持仓的有效行情条件。均价上方或下方表示当前状态，跨次比较才表示穿越。")
@@ -245,16 +257,6 @@ def copilot_resolve_watch_review(
     result: Literal["CONFIRMED", "WAIT", "INSUFFICIENT_DATA", "INVALIDATED"], rationale: str,
 ) -> dict[str, Any]:
     return _watch_call(watch.resolve, event_id, revision, result, rationale)
-
-
-_PORTFOLIO_PARAMS = {
-    fn.__name__: signature(fn).parameters.keys()
-    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers,
-               copilot_get_intraday_pulse, copilot_get_trades, copilot_get_flash, copilot_get_alerts,
-               copilot_execution_memo, copilot_get_portfolio_risk, copilot_get_decision_review,
-               copilot_put_watch_plan, copilot_list_watch_plans, copilot_control_watch_plan,
-               copilot_scan_watchlist, copilot_get_watch_events, copilot_resolve_watch_review)
-}
 
 
 @mcp.tool(
