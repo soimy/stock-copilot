@@ -1,6 +1,8 @@
 """Workspace isolation, event replay, optimistic concurrency and review lifecycle."""
 
+import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -159,6 +161,38 @@ def test_expiry_and_cancel_disallow_old_reviews(watch):
     assert store.plans()["plans"][0]["state"] == "cooldown"
     store.control(e["plan_id"], 1, "cancel")
     assert not store.events()["events"][0]["active"]
+
+
+def test_readme_risk_plan_stays_active_while_user_decides(watch, monkeypatch):
+    store, clock = watch
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    demo = readme.split("watchlist put --stdin <<'JSON'\n", 1)[1].split("\nJSON", 1)[0]
+    risk = store.put(**json.loads(demo))
+    short = example()
+    when = risk["plan"]["states"]["observe"]["transitions"][0]["when"]
+    short["guards"] = [{"when": when, "to": "done"}]  # Only the independent plan alerts.
+    pid = store.put("short", short)["plan_id"]
+    store.scan()
+    clock[0] += timedelta(seconds=175)
+    request, = store.scan()["events"]
+    assert request["plan_id"] == pid and request["type"] == "review.requested"
+    assert store.control(pid, 1, "pause")["pending"] is None
+    with pytest.raises(ValueError, match="复核已失效"):
+        store.resolve(request["event_id"], 1, "WAIT", "stale")
+
+    def tick(price):
+        clock[0] += timedelta(seconds=12)
+        monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], price) for s in needs})
+        return store.scan()["events"]
+
+    alert, = tick(9)
+    assert alert["plan_id"] == risk["plan_id"] and alert["reason"] == "risk"
+    assert not tick(9) and store.plans(pid)["plans"][0]["status"] == "paused"
+    assert store.control(pid, 1, "resume")["state"] == "seek"
+    assert not tick(10)
+    again, = tick(9.6)
+    assert again["plan_id"] == risk["plan_id"] and again["event_id"] != alert["event_id"]
+    assert store.plans(pid)["plans"][0]["status"] == "completed"
 
 
 def test_unheld_shared_symbol_scan_and_cross_workspace(watch, monkeypatch):
@@ -440,7 +474,6 @@ def test_only_confirmation_fetches_source_but_all_results_check_risk(watch, monk
 
 
 def test_quiet_scan_decodes_each_snapshot_once_without_per_plan_reads(watch, monkeypatch):
-    import json
     from unittest.mock import Mock
     store, clock = watch
     for i in range(100):

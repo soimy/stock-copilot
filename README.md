@@ -125,7 +125,7 @@ stock-copilot review --symbol 600001.SH --limit 100
 
 仅在用户要求时启用。每个计划观察一个代码，可以观察未持仓标的，也可为同一代码建立多个计划。保存逻辑卡、决策或 `WATCHING` 标签不会开启监控。宿主负责调度和用户通知，工具只处理行情与结构化事件，不下单、不调用模型、不自动同步账本。
 
-下面的价格和代码仅用于演示。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
+下面用合成数据演示独立风险计划。首次观测到价格不高于阈值时提醒一次，观测到回升至阈值上方后才重新启用提醒。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
 
 ```sh
 stock-copilot status
@@ -139,9 +139,11 @@ stock-copilot watchlist put --stdin <<'JSON'
     "initial": "observe",
     "states": {
       "observe": {"transitions": [
-        {"when": {"lte": ["quote.price", 9.60]}, "to": "end", "notify": "risk"}
+        {"when": {"lte": ["quote.price", 9.60]}, "to": "recovery", "notify": "risk"}
       ]},
-      "end": {"terminal": true}
+      "recovery": {"transitions": [
+        {"when": {"gt": ["quote.price", 9.60]}, "to": "observe"}
+      ]}
     }
   }
 }
@@ -149,6 +151,10 @@ JSON
 stock-copilot watchlist list
 stock-copilot watchlist run --interval 30
 ```
+
+**等待行情与等待用户。** 等行情进一步确认时回传 `WAIT`。若防守规则未抢先跳转，工具执行该计划的 `WAIT` 分支。若只差用户决定，按授权暂停短期计划，避免冷却后反复唤起 Agent。暂停会关闭该计划的待复核和待通知事件，也会停止它的防守检查。用户决定继续时用 `resume` 从初始阶段重新观察，保留已消费的行情和尚未解除的全局 `guards` 触发记录。上例的 `recovery` 属于普通阶段，暂停后恢复会回到 `observe`。
+
+**保持风险提醒。** 需要持续防守时，经用户同意为风险规则单独建立计划。暂停或替换短期计划前，核对独立计划的有效期、运行状态和最近成功扫描。各计划互不干预，同一阈值指定一份计划发风险通知。短期计划可用相同条件的无通知 `guards` 阻止机会信号，宿主转发机会前仍须核对相关风险。
 
 **运行与恢复。** 最后一条命令在前台持续扫描，最短间隔 12 秒。无事件时标准输出静默，有事件时每行输出一条 JSON。默认从启动时的最新游标开始。宿主保存已处理的连续游标，重启时加 `--after 41` 从下一条补取。也可定时调用单次扫描，使用 `events` 读取其他进程产生的事件，按 `has_more` 和 `next_cursor` 分页。宿主停止调度后无新扫描，检查 `last_scan`、`missing`、`last_error` 和 `delivery_error`。两次采样之间的短暂触及可能漏掉。日历未知时暂停判断。单次扫描返回 `session=CALENDAR_UNKNOWN`，前台循环在每次进入该状态时向标准错误输出一次诊断，标准输出仍只包含 JSONL 事件。
 
