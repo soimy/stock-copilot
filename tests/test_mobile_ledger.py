@@ -119,7 +119,7 @@ def pilot(tmp_path, monkeypatch, request):
     def progress(send=dm):
         for _ in range(100):
             result = send("初始化进度")
-            if result != mobile.CHECKING and not result.startswith("正在验证授权"):
+            if result.removeprefix("【独立测试账本】") != mobile.CHECKING and not result.startswith("正在验证授权"):
                 return result
             time.sleep(0.01)
         pytest.fail("verification timed out")
@@ -506,6 +506,62 @@ def test_existing_owner_survives_invitation_rollout_and_invalid_admin(pilot):
         assert rpc(c, "bob", token).status_code == 401
         assert not admission(c, "alice", "管理员接入")
         assert {f: f.read_bytes() for f in p.users.glob("*/*") if f.is_file()} == before
+
+
+@pytest.mark.parametrize("pilot", [{"trial_workspace": True}], indirect=True)
+def test_owner_trial_preserves_identity_and_daily_data(pilot):
+    p = pilot
+    with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
+        uid = db.execute("SELECT uid FROM applications WHERE status='approved'").fetchone()[0]
+    daily = p.users / uid
+    daily.mkdir(parents=True)
+    original = {"tzzb.json": b"daily", "portfolio_ledger.db": b"original"}
+    for name, value in original.items():
+        (daily / name).write_bytes(value)
+    trial = p.users.parent / "trial-users" / uid
+    badge = "【独立测试账本】"
+    status = rpc(p.client, "alice", p.token).json()["result"]["structuredContent"]["text"]
+    assert status.startswith(badge) and "尚未授权" in status
+    assert "投资接入" in investor_dm(p.client, "alice", "授权账本", token="wrong")
+    assert not p.calls
+    phrase = p.phone()
+    p.dm(phrase)
+    summary = p.progress()
+    assert summary.startswith(badge) and not trial.exists()
+    action = re.search(r"确认账本 [0-9a-f]{12}", summary)[0]
+    assert "无效" in p.dm("确认账本 bad") and not trial.exists()
+    assert p.dm(action).startswith(badge + "已核验并保存")
+    assert json.loads((trial / "tzzb.json").read_text())["access_token"] == "private-token"
+    assert LedgerDatabase(trial / "portfolio_ledger.db").sync_status()["status"] == "complete"
+    assert {f.name:f.read_bytes() for f in daily.iterdir()} == original
+    assert "已保存首批" in p.dm("授权账本")
+    for enabled in (True, False):
+        settings = InvestorSettings(**{**p.settings.model_dump(), "trial_workspace":enabled})
+        with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+            text = investor_dm(c, "alice", "账本进度", token=p.token)
+            assert ("已保存首批" in text) and text.startswith(badge) == enabled
+            assert rpc(c, "alice", p.token).status_code == 200
+    assert p.calls == ["/start", "/collect"]
+    assert {f.name:f.read_bytes() for f in daily.iterdir()} == original
+
+
+@pytest.mark.parametrize("pilot", [{"trial_workspace": True}], indirect=True)
+def test_trial_never_follows_a_link_to_daily_users(pilot):
+    p = pilot
+    p.users.mkdir()
+    (p.users.parent / "trial-users").symlink_to(p.users, target_is_directory=True)
+    assert rpc(p.client, "alice", p.token).status_code == 401
+    assert "投资接入" in p.dm("授权账本")
+    assert not p.calls and not list(p.users.iterdir())
+
+
+def test_trial_requires_a_private_owner_only_mobile_service():
+    settings = {**investor_settings().model_dump(), "trial_workspace":True}
+    mobile_config = dict(origin="https://consent.example.org", client_id="test-client", secret="s"*43)
+    for extra in [{}, {"mobile":mobile_config, **INVITES}, {"mobile":{**mobile_config, "verify_only":True}},
+                  {"mobile":mobile_config, "trial_workspace":"true"}]:
+        with pytest.raises(ValueError):
+            InvestorSettings(**{**settings, **extra})
 
 
 def test_drill_is_not_an_investor_config():

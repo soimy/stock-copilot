@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -43,10 +43,13 @@ class InvestorSettings(RouteKeys):
     friends: tuple[RouteKeys, ...] = Field(default=(), max_length=31)
     gateway_port: int = Field(ge=1024, le=65535)
     mobile: MobileConfig | None = Field(default=None, repr=False)
+    trial_workspace: StrictBool = False
 
     @model_validator(mode="after")
     def separate_keys(self):
         routes = (self, *self.friends)
+        if self.trial_workspace and (not self.mobile or self.mobile.verify_only or self.friends or self.invites_sha256):
+            raise ValueError("测试账本仅限已登记本人的首次接入，不可启用好友或仅验证模式")
         if self.friends and not self.invites_sha256:
             raise ValueError("好友路由必须启用独立审批")
         if (len({r.account_sha256 for r in routes}) != len(routes) or
@@ -107,6 +110,9 @@ class Investor(Provider):
 
     def bind_peers(self):
         settings = self.settings
+        if settings.trial_workspace:
+            # Keep the authenticated user and isolate only the trial data.
+            self.users_directory = "trial-users"
         self.routes = (settings, *settings.friends)
         self.ledgers = {route.actor: MobileLedger(self, route.actor) for route in self.routes}
         self.invites = None
@@ -125,6 +131,9 @@ class Investor(Provider):
                 WHERE NOT EXISTS (SELECT 1 FROM applications WHERE actor=?)""",
                        (secrets.token_hex(6), actor, int(time.time()), secrets.token_hex(16), actor))
         super().bind_peers()
+
+    def ledger_text(self, text):
+        return "【独立测试账本】" + text if self.settings.trial_workspace else text
 
     def trusted(self, request):
         auth = request.headers.getlist("authorization")
@@ -167,7 +176,7 @@ class Investor(Provider):
         if "ledger" in result:
             proofs = request.headers.getlist("x-stock-access-sha256")
             proof = proofs[0] if len(proofs) == 1 else ""
-            result = {"text": await ledger.command(*result["ledger"], proof)}
+            result = {"text": self.ledger_text(await ledger.command(*result["ledger"], proof))}
         if result.pop("unlinked", False):
             await ledger.cancel()
         return JSONResponse(result)
@@ -212,6 +221,6 @@ def create_investor_app(settings: InvestorSettings, port: int):
     def copilot_status() -> dict[str, object]:
         service.check_connection()
         return {"mode": "server", "environment": "weixin", "connected": True,
-                "text": "独立投资工作区已连接。" + ledger_status(workspace(), settings.mobile)}
+                "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(workspace(), settings.mobile))}
 
     return oauth_app(service, server, [Route("/weixin", service.direct, methods=["POST"])])

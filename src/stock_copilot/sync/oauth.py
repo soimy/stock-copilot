@@ -173,8 +173,9 @@ def _request_token(client_id: str, **params: str) -> OAuthToken:
                 },
             )
             token = OAuthToken.model_validate(response.raise_for_status().json())
-        if not token.access_token or (token.scope and token.scope != SCOPE):
-            raise BrokerError("投资账本返回的授权范围异常")
+        if (not token.access_token.strip() or ("scope" in token.model_fields_set and token.scope != SCOPE)
+                or (token.expires_in is not None and token.expires_in <= 0)):
+            raise BrokerError("投资账本返回的令牌或授权范围异常")
         return token
     except (httpx2.HTTPError, ValueError):
         raise BrokerError("投资账本令牌获取失败，请检查网络或重新执行 broker connect") from None
@@ -184,9 +185,6 @@ def verify_code_scope(client_id: str, redirect: str, code: str, verifier: str) -
     """Only disclose whether the response explicitly confirmed tools.read."""
     token = _request_token(client_id, grant_type="authorization_code", code=code,
                            code_verifier=verifier, redirect_uri=redirect)
-    if (not token.access_token.strip() or ("scope" in token.model_fields_set and token.scope != SCOPE)
-            or (token.expires_in is not None and token.expires_in <= 0)):
-        raise BrokerError("投资账本返回的验证结果异常")
     return token.scope == SCOPE
 
 

@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS used_refresh(
 class Provider(Admission):
     notice = "允许当前测试网关读取合成账本和投资记忆。不会下单。"
     command_prefix = "/stock "
+    users_directory = "users"
 
     def __init__(self, settings, origin):
         super().__init__(settings)
@@ -270,7 +271,7 @@ class Provider(Admission):
 
     def workspace_for(self, uid: str) -> Workspace | None:
         if re.fullmatch("[0-9a-f]{32}", uid):
-            root = self.root / "users" / uid
+            root = self.root / self.users_directory / uid
             if not root.is_symlink() and not root.parent.is_symlink():
                 return Workspace(root, uid)
         return None
