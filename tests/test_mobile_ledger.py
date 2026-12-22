@@ -37,11 +37,13 @@ def pilot(tmp_path, monkeypatch, request):
     else:
         site = "https://consent.example.org"
     secret = "s" * 43
-    public = dict(origin=site, client_id="test-client")
+    options = getattr(request, "param", {})
+    verify = options == "verify"
+    public = dict(origin=site, client_id="test-client", verify_only=verify)
     settings = InvestorSettings(**{**investor_settings().model_dump(),
-        **getattr(request, "param", {}), "mobile": {**public, "secret": secret}})
+        **({} if verify else options), "mobile": {**public, "secret": secret}})
     if cloudflare:
-        relay_client = cloudflare_client()
+        relay_client = cloudflare_client("--verify") if verify else cloudflare_client()
     else:
         service = relay.create_relay(relay.RelayConfig(**public, installations=[digest(secret)]))
         relay_client = TestClient(service, base_url=site, follow_redirects=False)
@@ -103,16 +105,21 @@ def pilot(tmp_path, monkeypatch, request):
         assert "整条指令" in message and "短信验证码" in message and message.count("https://") == 1
         url = message.splitlines()[-1]
         assert url.startswith(site + "/open?ticket=") and "state" not in url
+        if verify:
+            assert "不查询或保存账本" in message and "真实登录" in browser.get(url).text
         jump = browser.post(url, headers={"Origin":site})
         params = parse_qs(urlsplit(jump.headers["location"]).query)
         case.challenges[code] = params["code_challenge"][0]
         res = browser.get(relay.CALLBACK, params={"state":params["state"][0], "code":code})
-        return re.search(r"核对授权 [0-9]{8}", browser.get(res.headers["location"]).text)[0]
+        page = browser.get(res.headers["location"]).text
+        if verify:
+            assert "不查询或保存账本" in page and "复制整条指令" in page
+        return re.search(r"核对授权 [0-9]{8}", page)[0]
 
     def progress(send=dm):
         for _ in range(100):
             result = send("初始化进度")
-            if result != mobile.CHECKING:
+            if result != mobile.CHECKING and not result.startswith("正在验证授权"):
                 return result
             time.sleep(0.01)
         pytest.fail("verification timed out")
@@ -122,9 +129,71 @@ def pilot(tmp_path, monkeypatch, request):
         case.dm, case.phone, case.progress, case.client = dm, phone, progress, c
         case.token = login(c, send=investor_dm)[1]["access_token"]
         assert "投资接入" in dm("授权账本")
-        assert "尚未授权" in rpc(c, "alice", case.token).json()["result"]["structuredContent"]["text"]
+        hint = "仅验证授权" if verify else "尚未授权"
+        assert hint in rpc(c, "alice", case.token).json()["result"]["structuredContent"]["text"]
         assert not case.calls and not case.users.exists()
         yield case
+
+
+@pytest.mark.parametrize("pilot", ["verify"], indirect=True)
+@pytest.mark.parametrize("fields,expected", [
+    ({"scope": "tools.read"}, "已确认只读权限"), ({}, "未返回权限字段"),
+    ({"scope": "tools.read tools.write"}, "未通过"), ({"expires_in": 0}, "未通过"),
+    ({"scope": ""}, "未通过"), ({"scope": None}, "未通过"),
+])
+def test_verify_only_never_reads_or_saves_ledger(pilot, monkeypatch, fields, expected):
+    p = pilot
+    with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
+        uid = db.execute("SELECT uid FROM applications").fetchone()[0]
+    root = p.users / uid
+    root.mkdir(parents=True)
+    old = {"tzzb.json": b"untouched", "portfolio_ledger.db": b"untouched"}
+    for name, data in old.items():
+        (root / name).write_bytes(data)
+
+    def forbidden(*args):
+        pytest.fail("verification must not run the ledger flow")
+
+    def token(request):
+        assert str(request.url) == mobile.oauth.ORIGIN + "/oauth2/token"
+        assert request.method == "POST" and "authorization" not in request.headers
+        params = {k:v[0] for k,v in parse_qs(request.content.decode()).items()}
+        assert params.pop("resource") == mobile.oauth.MCP_URL
+        client_id = params.pop("client_id")
+        check_pkce(client_id, **params)
+        return httpx2.Response(200, json={"access_token":"private", "refresh_token":"private", **fields})
+
+    check_pkce = mobile.oauth._exchange
+    client = httpx2.Client
+    monkeypatch.setattr(httpx2, "Client", lambda **kw: client(transport=httpx2.MockTransport(token), **kw))
+    monkeypatch.setattr(mobile.oauth, "exchange_code", forbidden)
+    monkeypatch.setattr(mobile.tzzb_adapter, "_fetch", forbidden)
+    monkeypatch.setattr(mobile, "publish", forbidden)
+    phrase = p.phone()
+    assert "不保存账本" in p.dm("确认账本 0123456789ab")
+    assert "投资接入" in investor_dm(p.client, "alice", phrase, token="wrong")
+    assert not p.exchanged
+    p.dm(phrase)
+    result = p.progress()
+    assert expected in result and "private" not in result and "确认账本" not in result
+    assert "不保存账本" in p.dm("确认账本 0123456789ab")
+    assert "验证已结束" in p.dm(phrase)
+    assert p.exchanged == ["test-client"] and p.calls == ["/start", "/collect"]
+    assert {f.name:f.read_bytes() for f in root.iterdir()} == old
+
+
+@pytest.mark.parametrize("pilot", ["verify"], indirect=True)
+def test_verification_cancel_and_wrong_state_never_exchange(pilot, monkeypatch):
+    def forbidden(*args):
+        pytest.fail("wrong state must not reach the broker")
+
+    monkeypatch.setattr(mobile.oauth, "verify_code_scope", forbidden)
+    phrase = pilot.phone()
+    assert "已取消" in pilot.dm("取消账本")
+    assert "未完成" in pilot.dm(phrase)
+    pilot.fault = "state"
+    assert "未通过" in pilot.dm(pilot.phone())
+    assert not pilot.users.exists()
 
 
 def test_first_ledger_requires_explicit_review(pilot):

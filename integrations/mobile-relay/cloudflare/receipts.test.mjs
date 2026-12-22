@@ -9,12 +9,13 @@ import pages from "./pages/_worker.js";
 import { config, drill, hash, keys, nonce, origin, runtime } from "./fixture.mjs";
 
 test("only result pages offer copy, with a manual fallback and no automatic write", async () => {
-  for (const view of ["open", "trial", "failed", "refused"]) {
+  for (const view of ["open", "verify", "trial", "failed", "refused"]) {
     const response = page(view, nonce());
     assert.doesNotMatch(response.headers.get("Content-Security-Policy"), /script-src/);
     assert.doesNotMatch(await response.text(), /<script|id="copy"/);
   }
-  for (const [view, expected] of [["done", "核对授权 00001234"], ["received", "核对演练 00001234"]]) {
+  for (const [view, expected] of [["done", "核对授权 00001234"], ["verified", "核对授权 00001234"],
+    ["received", "核对演练 00001234"]]) {
     const response = page(view, "00001234");
     const html = await response.text();
     const [, id, script] = html.match(/<script nonce="([^"]+)">([\s\S]+?)<\/script>/);
@@ -50,6 +51,7 @@ function fixture(t, opts) {
   async function start() {
     const claim = nonce();
     const data = { claim_sha256: hash(claim), state: nonce(), challenge: nonce(), client_id: (opts?.settings || config).client_id };
+    if (opts?.settings?.mode === "verify") data.purpose = "verify";
     const res = await api("/start", data);
     assert.equal(res.status, 200);
     const { ticket } = await res.json();
@@ -91,6 +93,21 @@ async function failed(res) {
   assert.equal(res.headers.get("Referrer-Policy"), "no-referrer");
   assert.equal(res.headers.get("Cache-Control"), "no-store");
 }
+
+test("verification needs both parties to opt in and never promises account saving", async t => {
+  const check = fixture(t, {settings:{...config,mode:"verify"}});
+  const normal = fixture(t);
+  const flow = await check.start();
+  const {purpose, ...ledger} = flow.data;
+  assert.equal((await check.api("/start", {...ledger, state:nonce()})).status, 400);
+  assert.equal((await check.api("/start", {...ledger, state:nonce(), purpose:"ledger"})).status, 409);
+  assert.equal((await normal.api("/start", flow.data)).status, 400);
+  assert.match(await (await check.send(flow.url)).text(), /真实登录.*不查询或保存账本/);
+  const phone = await check.connect(flow);
+  const phrase = await check.consent(phone);
+  assert.match(await (await check.send("/done",phone)).text(), /回微信完成验证.*不查询或保存账本/s);
+  assert.ok((await check.api("/collect", {...flow.receipt,phrase})).ok);
+});
 
 test("anonymous API requests never reach the binding", async () => {
   const env = {RECEIPTS:{getByName(){throw Error("unexpected DO request");}}};

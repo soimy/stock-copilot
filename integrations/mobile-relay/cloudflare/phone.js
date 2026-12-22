@@ -22,20 +22,22 @@ export function authorize(config, flow, cookie, deny) {
 
 // Values inserted into markup are validated base64url tickets or server-generated digits.
 export function page(view, value) {
+  const login = '<form method="post"><button>前往同花顺</button></form>';
   const [title, body, form = ""] = {
     trial: ["微信授权演练", "仅测试微信授权流程，不登录同花顺，不读取账本。",
       '<form method="post"><button>模拟同意</button><button formaction="/open?ticket=' + value + '&amp;deny=1">模拟拒绝</button></form>'],
     received: ["回微信完成演练", "复制下方指令，回刚才的助理私聊粘贴发送。"],
     refused: ["演练未完成", "已拒绝或链接失效。回刚才的助理私聊发「取消演练」，再发「授权演练」可重试。"],
-    open: ["连接同花顺账本", "请仅在刚发送「授权账本」后继续。只读查询账户、持仓和当日流水，不会下单。回微信确认后才保存。",
-      '<form method="post"><button>前往同花顺</button></form>'],
+    verify: ["验证同花顺授权", "本次会真实登录并申请只读权限。助理只验证授权，不查询或保存账本。", login],
+    verified: ["回微信完成验证", "复制下方指令，回原微信私聊粘贴发送。本次不查询或保存账本。"],
+    open: ["连接同花顺账本", "请仅在刚发送「授权账本」后继续。只读查询账户、持仓和当日流水，不会下单。回微信确认后才保存。", login],
     done: ["回微信发送核对指令", "复制下方指令，回原微信私聊粘贴发送。核对账户后才保存。"],
     failed: ["授权未完成", "已取消或链接失效。如需重试，回原微信私聊先发「取消账本」，再发「授权账本」。"],
   }[view];
   const nonce = crypto.randomUUID();
-  const result = view === "done" || view === "received";
+  const result = view === "done" || view === "received" || view === "verified";
   const action = result ? `
-<p id="phrase">${view === "done" ? "核对授权 " : "核对演练 "}${value}</p>
+<p id="phrase">${view === "received" ? "核对演练 " : "核对授权 "}${value}</p>
 <button id="copy" hidden>复制整条指令</button>
 <small role="status">长按上方整行，选择「复制」。</small>
 <script nonce="${nonce}">

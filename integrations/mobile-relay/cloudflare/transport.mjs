@@ -1,8 +1,9 @@
 // JSON-lines bridge for the Python investor test suite. No external redirects or listeners.
 import { createInterface } from "node:readline";
-import { drill, origin, runtime } from "./fixture.mjs";
+import { config, drill, origin, runtime } from "./fixture.mjs";
 
-const mf = runtime(process.argv.includes("--drill") ? { settings: drill } : {});
+const mf = runtime({settings: process.argv.includes("--drill") ? drill :
+  process.argv.includes("--verify") ? { ...config, mode:"verify" } : config});
 try {
   for await (const line of createInterface({ input: process.stdin })) {
     const { path, method, headers, body } = JSON.parse(line);

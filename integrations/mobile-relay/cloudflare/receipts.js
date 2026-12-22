@@ -54,8 +54,10 @@ async function apiInput(req, path, config) {
   if (!data || typeof data !== "object" || Object.values(data).some(v => typeof v !== "string")) return error(400);
   const count = Object.keys(data).length;
   if (path === "/start") {
-    if (count !== 4 || !NONCE.test(data.state) || !NONCE.test(data.challenge) ||
+    const verify = config.mode === "verify";
+    if (count !== (verify ? 5 : 4) || !NONCE.test(data.state) || !NONCE.test(data.challenge) ||
         !HASH.test(data.claim_sha256) || !data.client_id) return error(400);
+    if (verify && data.purpose !== "verify") return error(409);
     if (data.client_id !== config.client_id) return error(409);
     const ticket = token();
     return { owner, id: await digest(ticket), ticket, ...data };
@@ -103,7 +105,7 @@ export class Receipts extends DurableObject {
       const cfg = JSON.parse(this.env.RELAY_CONFIG);
       const url = new URL(req.url);
       if (cfg.origin !== "https://stock.nanoo.app" || url.origin !== cfg.origin ||
-          !["drill", "broker"].includes(cfg.mode) ||
+          !["drill", "broker", "verify"].includes(cfg.mode) ||
           (cfg.mode === "drill") !== (cfg.client_id === "stock-copilot-drill-v1") ||
           typeof cfg.client_id !== "string" || !cfg.client_id || cfg.client_id.length > 512 ||
           !Array.isArray(cfg.installations) || !cfg.installations.length || cfg.installations.length > 1024 ||
@@ -120,7 +122,9 @@ export class Receipts extends DurableObject {
         // An updated installation list or broker registration invalidates all pending receipts.
         if (!this.ready) {
           const stored = this.ctx.storage.kv;
-          const version = JSON.stringify([cfg.client_id, cfg.installations]);
+          const registration = [cfg.client_id, cfg.installations];
+          if (cfg.mode === "verify") registration.push("verify");
+          const version = JSON.stringify(registration);
           if (stored.get("registration") !== version) {
             this.db.exec("DELETE FROM flows");
             stored.put("registration", version);
@@ -169,13 +173,14 @@ export class Receipts extends DurableObject {
 
   async #phone(req, path, params, cfg) {
     const drill = cfg.mode === "drill";
+    const verify = cfg.mode === "verify";
     if (path === "/open") {
       const ticket = params.get("ticket");
       if (!NONCE.test(ticket)) return invalid();
       const id = await digest(ticket);
       const [f] = this.db.exec("SELECT * FROM flows WHERE id=? AND browser IS NULL", id).toArray();
       if (!f || !cfg.installations.includes(f.owner)) return invalid();
-      if (req.method === "GET") return drill ? page("trial", ticket) : page("open");
+      if (req.method === "GET") return drill ? page("trial", ticket) : page(verify ? "verify" : "open");
       if (!drill && params.has("deny")) return invalid();
       if (req.headers.get("Origin") !== cfg.origin) return error(403);
       const browser = token();
@@ -190,7 +195,7 @@ export class Receipts extends DurableObject {
     const id = await digest(ticket);
     const [f] = this.db.exec("SELECT * FROM flows WHERE id=? AND browser=?", id, await digest(browser)).toArray();
     if (!f || !cfg.installations.includes(f.owner)) return invalid();
-    if (path === "/done") return f.phrase ? page(drill ? "received" : "done", f.phrase) : invalid();
+    if (path === "/done") return f.phrase ? page(drill ? "received" : verify ? "verified" : "done", f.phrase) : invalid();
     if (path !== CALLBACK || f.code || params.get("state") !== f.state ||
         (params.has("iss") && params.get("iss") !== ISSUER)) return invalid();
     const code = params.get("code");

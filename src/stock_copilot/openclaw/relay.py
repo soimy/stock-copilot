@@ -8,11 +8,11 @@ import time
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from mcp.server.transport_security import RequestBodyLimitMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -30,6 +30,7 @@ Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 class Registration(BaseModel, extra="forbid", frozen=True):
     origin: str
     client_id: str = Field(min_length=1, max_length=512)
+    verify_only: StrictBool = False
 
     @field_validator("origin")
     @classmethod
@@ -50,6 +51,7 @@ class Start(BaseModel, extra="forbid"):
     challenge: Nonce
     claim_sha256: Hash
     client_id: str = Field(max_length=512)
+    purpose: Literal["verify", "ledger"] = "ledger"
 
 
 class Cancel(BaseModel, extra="forbid"):
@@ -144,6 +146,8 @@ def create_relay(config: RelayConfig):
         except ValueError:
             return JSONResponse({}, 400)
         if isinstance(data, Start):
+            if (data.purpose == "verify") != config.verify_only:
+                return JSONResponse({}, 409)
             if data.client_id != config.client_id or any(f.start.state == data.state for f in flows.values()):
                 return JSONResponse({}, 409)
             if (len(flows) >= 2048 or starts.get(owner, 0) >= 32
@@ -186,6 +190,8 @@ def create_relay(config: RelayConfig):
             if not flow or flow.browser:
                 return invalid
             if request.method == "GET":
+                if config.verify_only:
+                    return page("验证同花顺授权", "本次会真实登录并申请只读权限。助理只验证授权，不查询或保存账本。", start=True)
                 return page("连接同花顺账本", "请仅在刚发送「授权账本」后继续。只读查询账户、持仓和当日流水，不会下单。回微信确认后才保存。", start=True)
             if request.headers.getlist("origin") != [config.origin]:
                 return JSONResponse({}, 403)
@@ -204,6 +210,8 @@ def create_relay(config: RelayConfig):
         if request.scope["path"] == "/done":
             if not flow.phrase:
                 return invalid
+            if config.verify_only:
+                return page("回微信完成验证", "复制下方指令，回原微信私聊粘贴发送。本次不查询或保存账本。", phrase=flow.phrase)
             return page("回微信发送核对指令", "复制下方指令，回原微信私聊粘贴发送。核对账户后才保存。", phrase=flow.phrase)
         query = request.query_params
         if (flow.code or query.get("state") != flow.start.state or
