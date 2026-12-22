@@ -22,6 +22,9 @@ async function route(request, env) {
   if (!routes.has(pathname)) return empty(404);
   if (!routes.get(pathname).includes(method)) return empty(405);
   if (origin !== "https://stock.nanoo.app" || !env.RECEIPTS) return empty(404);
+  // Reject anonymous host API calls before consuming a Durable Object request.
+  if (method === "POST" && pathname !== "/open" &&
+      (request.headers.has("Origin") || !request.headers.has("Authorization"))) return empty(401);
   return env.RECEIPTS.getByName("mobile-v1").fetch(request);
 }
 

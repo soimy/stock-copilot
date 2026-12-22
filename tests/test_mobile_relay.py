@@ -123,6 +123,17 @@ def test_cancel_denial_expiry_and_guess_limit(client, monkeypatch):
         assert c.post("/cancel", headers=AUTH, json=receipt).status_code == 404
 
 
+def test_start_rate_survives_cancel_and_is_per_installation(client):
+    data, pending, _ = start(client)
+    for _ in range(31):
+        _, receipt, _ = start(client)
+        assert client.post("/cancel", headers=AUTH, json=receipt).is_success
+    data["state"] = secrets.token_urlsafe(32)
+    assert client.post("/start", headers=AUTH, json=data).status_code == 429
+    assert client.post("/start", headers={"Authorization": "Bearer " + OTHER}, json=data).is_success
+    assert client.post("/cancel", headers=AUTH, json=pending).is_success
+
+
 def test_relay_exposes_only_pinned_routes(client):
     for bad in ("http://localhost", SITE+"/", SITE+":443", SITE+"@evil.org", "https://127.0.0.1"):
         with pytest.raises(ValueError):

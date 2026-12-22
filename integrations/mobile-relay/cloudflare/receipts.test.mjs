@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { page } from "./phone.js";
+import pages from "./pages/_worker.js";
 import { config, drill, hash, keys, nonce, origin, runtime } from "./fixture.mjs";
 
 test("only result pages offer copy, with a manual fallback and no automatic write", async () => {
@@ -91,6 +92,17 @@ async function failed(res) {
   assert.equal(res.headers.get("Cache-Control"), "no-store");
 }
 
+test("anonymous API requests never reach the binding", async () => {
+  const env = {RECEIPTS:{getByName(){throw Error("unexpected DO request");}}};
+  for (const path of ["/start","/collect","/cancel"]) {
+    for (const headers of [{}, {Origin:origin,Authorization:"Bearer " + keys[0]}]) {
+      const res = await pages.fetch(new Request(origin + path, {method:"POST",headers}),env);
+      assert.equal(res.status,401);
+      assert.equal(res.headers.get("Cache-Control"),"no-store");
+    }
+  }
+});
+
 test("public probe, deny by default, authenticated & bounded host requests", async t => {
   const { send, api, start } = fixture(t);
   assert.match(await (await send("/")).text(), /网络检测/);
@@ -109,6 +121,27 @@ test("public probe, deny by default, authenticated & bounded host requests", asy
   assert.equal((await api("/cancel", flow.receipt, keys[1])).status, 404);
   assert.equal((await api("/cancel", flow.receipt)).status, 200);
   await failed(await send(flow.url));
+});
+
+test("per-installation start quota survives cancellation and restart without blocking collection", async t => {
+  const persist = mkdtempSync(join(tmpdir(), "start-limit-"));
+  t.after(() => rmSync(persist, { force: true, recursive: true }));
+  const a = fixture(t, { persist });
+  const flow = await a.start(), phrase = await a.consent(await a.connect(flow));
+  for (let i = 1; i < 32; i++) {
+    const temp = await a.start();
+    assert.ok((await a.api("/cancel", temp.receipt)).ok);
+  }
+  await a.mf.dispose();
+  const b = fixture(t, { persist });
+  const data = {...flow.data, state:nonce()};
+  assert.equal((await b.api("/start", data)).status, 429);
+  assert.ok((await b.api("/start", data, keys[1])).ok);
+  assert.ok((await b.api("/collect", {...flow.receipt,phrase})).ok);
+  await b.mf.dispose();
+  const source = readFileSync("receipts.js", "utf8").replaceAll("Date.now()", "(Date.now()+61000)");
+  const c = fixture(t, { persist, source });
+  assert.ok((await c.api("/start", {...data, state:nonce()})).ok);
 });
 
 test("preview is harmless, swaps and replay fail, concurrent claims return exactly one code", async t => {

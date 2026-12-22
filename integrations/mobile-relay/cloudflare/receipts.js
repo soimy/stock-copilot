@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { authorize, CALLBACK, COOKIE, ISSUER, page, redirect } from "./phone.js";
 
 const TTL = 300_000;
+const START_WINDOW = 60_000;
 const NONCE = /^[A-Za-z0-9_-]{43}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const bytes = new TextEncoder();
@@ -77,6 +78,8 @@ export class Receipts extends DurableObject {
       CREATE INDEX IF NOT EXISTS owners ON flows(owner);
       CREATE TABLE IF NOT EXISTS displayed (phrase TEXT PRIMARY KEY, expires INTEGER);
       CREATE INDEX IF NOT EXISTS release ON displayed(expires);
+      CREATE TABLE IF NOT EXISTS starts (owner TEXT PRIMARY KEY, n INTEGER, expires INTEGER);
+      CREATE INDEX IF NOT EXISTS start_expiry ON starts(expires);
     `);
   }
 
@@ -84,12 +87,14 @@ export class Receipts extends DurableObject {
     const now = Date.now();
     this.db.exec("DELETE FROM flows WHERE expires <= ?", now);
     this.db.exec("DELETE FROM displayed WHERE expires <= ?", now);
+    this.db.exec("DELETE FROM starts WHERE expires <= ?", now);
   }
 
   async alarm() {
     this.#purge();
     const { next } = this.db.exec(`SELECT min(t) AS next FROM (
-      SELECT min(expires) AS t FROM flows UNION ALL SELECT min(expires) FROM displayed)`).one();
+      SELECT min(expires) AS t FROM flows UNION ALL SELECT min(expires) FROM displayed
+      UNION ALL SELECT min(expires) FROM starts)`).one();
     if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
@@ -138,6 +143,10 @@ export class Receipts extends DurableObject {
       if (this.db.exec("SELECT 1 FROM flows WHERE state = ?", data.state).toArray().length) return error(409);
       if (this.db.exec("SELECT count(*) AS n FROM flows").one().n >= 2048 ||
           this.db.exec("SELECT count(*) AS n FROM flows WHERE owner = ?", owner).one().n >= 32) return error(429);
+      // Cancellation and collection free a slot, but do not reset this installation's minute.
+      if (!this.db.exec(`INSERT INTO starts VALUES(?,1,?)
+          ON CONFLICT(owner) DO UPDATE SET n=n+1 WHERE n<32`, owner, Date.now() + START_WINDOW).rowsWritten)
+        return error(429);
       this.db.exec("INSERT INTO flows(id,owner,claim,state,challenge,expires) VALUES(?,?,?,?,?,?)",
         id, owner, data.claim_sha256, data.state, data.challenge, Date.now() + TTL);
       return Response.json({ ticket });

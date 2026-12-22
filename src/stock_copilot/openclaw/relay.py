@@ -121,6 +121,7 @@ small{{display:block;color:#526b64;font-size:14px}}small[role]{{text-align:cente
 def create_relay(config: RelayConfig):
     # One event loop. No await between a state check and its mutation. Restart drops every flow.
     flows: dict[str, Flow] = {}
+    starts: dict[str, int] = {}
     # A phone may still display a phrase after the corresponding DM cancelled or collected it.
     displayed: set[str] = set()
 
@@ -145,8 +146,13 @@ def create_relay(config: RelayConfig):
         if isinstance(data, Start):
             if data.client_id != config.client_id or any(f.start.state == data.state for f in flows.values()):
                 return JSONResponse({}, 409)
-            if len(flows) >= 2048 or sum(f.owner == owner for f in flows.values()) >= 32:
+            if (len(flows) >= 2048 or starts.get(owner, 0) >= 32
+                    or sum(f.owner == owner for f in flows.values()) >= 32):
                 return JSONResponse({}, 429)
+            if owner not in starts:
+                starts[owner] = 0
+                asyncio.get_running_loop().call_later(60, starts.pop, owner, None)
+            starts[owner] += 1
             ticket = secrets.token_urlsafe(32)
             flows[ticket] = Flow(owner, data, time.monotonic() + 300)
             asyncio.get_running_loop().call_later(300, flows.pop, ticket, None)
