@@ -190,6 +190,51 @@ def test_partial_or_failed_sync_cannot_erase_snapshot(monkeypatch):
         assert db.get_summary_counts(batch.snapshot_date)["account_snapshots"] == 1
 
 
+def test_mobile_registration_requires_exact_public_client(monkeypatch):
+    redirect = "https://consent.example.org/broker/oauth/callback"
+    metadata = dict(issuer=oauth.ORIGIN + "/", code_challenge_methods_supported=["S256"],
+                    authorization_endpoint=oauth.ORIGIN + "/oauth2/authorize",
+                    registration_endpoint=oauth.ORIGIN + "/oauth2/register",
+                    token_endpoint=oauth.ORIGIN + "/oauth2/token",
+                    response_types_supported=["code"], grant_types_supported=["refresh_token", "authorization_code"],
+                    token_endpoint_auth_methods_supported=["none"])
+    posts = []
+    changes = {}
+
+    def upstream(request):
+        if request.method == "GET":
+            assert str(request.url) == oauth.ORIGIN + "/.well-known/oauth-authorization-server"
+            return httpx2.Response(200, json=discovery)
+        assert str(request.url) == oauth.ORIGIN + "/oauth2/register"
+        data = json.loads(request.content)
+        posts.append(data)
+        assert data["redirect_uris"] == [redirect] and "scope" not in data
+        return httpx2.Response(201, json={**data, "client_id": "demo", **changes})
+
+    client = httpx2.Client
+    monkeypatch.setattr(oauth.httpx2, "Client", lambda **kw: client(transport=httpx2.MockTransport(upstream), **kw))
+    discovery = metadata
+    for bad in [redirect + "?x=1", redirect.replace("https:", "http:"), redirect.replace("consent", "user@consent")]:
+        with pytest.raises(oauth.BrokerError):
+            oauth.register_client(bad)
+    for field in metadata:
+        discovery = {**metadata, field: "unexpected"}
+        with pytest.raises(oauth.BrokerError):
+            oauth.register_client(redirect)
+    assert not posts
+    discovery = metadata
+    for changes in [dict(redirect_uris=[]), dict(redirect_uris=[redirect + "/"]),
+                    dict(redirect_uris=[redirect, "https://other.example.org/"]),
+                    dict(token_endpoint_auth_method="client_secret_basic"), dict(client_secret="private"),
+                    dict(response_types=["token"]), dict(scope="tools.read other"),
+                    dict(grant_types=["authorization_code", "unexpected"])]:
+        with pytest.raises(oauth.BrokerError) as exc:
+            oauth.register_client(redirect)
+        assert "private" not in str(exc.value)
+    changes = dict(grant_types=["refresh_token", "authorization_code"])
+    assert oauth.register_client(redirect) == "demo"
+
+
 def test_oauth_loopback_and_registration(monkeypatch):
     def upstream(request):
         if request.url.path == "/.well-known/oauth-authorization-server":

@@ -21,7 +21,7 @@ from starlette.routing import Route
 from ..sync import authorization as oauth
 from . import digest
 
-CALLBACK = "/broker/oauth/callback"
+CALLBACK = oauth.MOBILE_CALLBACK
 COOKIE = "__Host-stock-browser"
 Nonce = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -34,10 +34,7 @@ class Registration(BaseModel, extra="forbid", frozen=True):
     @field_validator("origin")
     @classmethod
     def https(cls, origin):
-        if (not re.fullmatch(r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
-                             r"(?::[1-9][0-9]{0,4})?", origin) or urlsplit(origin).port == 443):
-            raise ValueError("须提供规范的 HTTPS 域名，不含路径和默认端口")
-        return origin
+        return oauth.relay_origin(origin)
 
     @property
     def callback(self):

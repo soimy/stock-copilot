@@ -35,6 +35,8 @@
    uv run --locked python -c 'from stock_copilot.sync.oauth import register_client; print(register_client("https://consent.example.org/broker/oauth/callback"))'
    ```
 
+   手机端注册会先核对同花顺公开的授权、注册和换票端点及公共客户端支持。注册回执须确认唯一回调与请求完全一致、无需客户端密钥、响应类型为授权码，授权类型为授权码和刷新令牌。若返回范围，须为 `tools.read`。未确认时停止，先核实是否已创建客户端，不要连续重复注册。注册成功也不能替代手机跨站回调实测。
+
 2. 各安装自行生成独立凭证。下面的命令在 **OpenClaw 所在机器** 的新私有目录中运行，把同花顺返回的公共客户端标识替换到示例中。文件留在本机，仅将输出的 SHA-256 摘要交给站点运营者。禁止把密钥放在仓库、命令行参数、聊天或日志中。
 
    ```sh

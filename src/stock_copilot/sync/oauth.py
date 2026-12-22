@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 from ..auth import save_private_json, workspace
 from ..config import private_dir
-from .authorization import MCP_URL, ORIGIN, SCOPE, authorization_url
+from .authorization import MCP_URL, MOBILE_CALLBACK, ORIGIN, SCOPE, authorization_url, relay_origin
 
 
 class BrokerError(Exception):
@@ -45,37 +45,55 @@ def callback_url(port: int) -> str:
 
 
 def register_client(redirect: str) -> str:
+    # Local CLI clients still use a fresh, exact loopback URL.
+    mobile = True
     try:
-        with httpx2.Client(timeout=15, trust_env=False) as client:
-            meta = (
-                client.get(ORIGIN + "/.well-known/oauth-authorization-server")
-                .raise_for_status()
-                .json()
-            )
-            if meta.get("issuer") != ORIGIN + "/" or "S256" not in meta.get(
-                "code_challenge_methods_supported", []
-            ):
+        port = urlsplit(redirect).port
+        mobile = not (port and redirect == callback_url(port))
+        if mobile:
+            if not redirect.endswith(MOBILE_CALLBACK):
+                raise BrokerError("手机回调路径不匹配")
+            relay_origin(redirect.removesuffix(MOBILE_CALLBACK))
+        # TZZB rejects 'scope' during dynamic registration. Request it at consent only.
+        registration = {
+            "redirect_uris": [redirect],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+        with httpx2.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
+            meta = client.get(ORIGIN + "/.well-known/oauth-authorization-server").raise_for_status().json()
+            methods = meta.get("code_challenge_methods_supported")
+            if meta.get("issuer") != ORIGIN + "/" or not isinstance(methods, list) or "S256" not in methods:
                 raise BrokerError("同花顺授权元数据不匹配")
-            # TZZB rejects 'scope' during dynamic registration. Request it at consent only.
-            info = (
-                client.post(
-                    ORIGIN + "/oauth2/register",
-                    json={
-                        "client_name": "Stock-Copilot",
-                        "redirect_uris": [redirect],
-                        "grant_types": ["authorization_code", "refresh_token"],
-                        "response_types": ["code"],
-                        "token_endpoint_auth_method": "none",
-                    },
-                )
-                .raise_for_status()
-                .json()
-            )
-            cid = info["client_id"]
-            if not isinstance(cid, str) or not 1 <= len(cid) <= 512:
-                raise ValueError
-            return cid
+            if mobile:
+                endpoints = {"authorization_endpoint": "authorize", "registration_endpoint": "register",
+                             "token_endpoint": "token"}
+                if any(meta.get(k) != ORIGIN + "/oauth2/" + path for k, path in endpoints.items()):
+                    raise BrokerError("同花顺公开的授权端点与预期不符，未注册")
+                capabilities = {"grant_types_supported": registration["grant_types"],
+                                "response_types_supported": registration["response_types"],
+                                "token_endpoint_auth_methods_supported": ["none"]}
+                for field, required in capabilities.items():
+                    offered = meta.get(field)
+                    if not isinstance(offered, list) or not all(item in offered for item in required):
+                        raise BrokerError("同花顺未声明支持所需的公共客户端参数，未注册")
+            info = client.post(ORIGIN + "/oauth2/register",
+                               json={"client_name": "Stock-Copilot", **registration}).raise_for_status().json()
+        cid = info["client_id"]
+        if not isinstance(cid, str) or not 1 <= len(cid) <= 512:
+            raise ValueError
+        if mobile:
+            grants = info.get("grant_types")
+            if (info.get("redirect_uris") != [redirect] or info.get("token_endpoint_auth_method") != "none"
+                    or "client_secret" in info or info.get("scope", SCOPE) != SCOPE
+                    or info.get("response_types") != ["code"]
+                    or not isinstance(grants, list) or sorted(grants) != registration["grant_types"]):
+                raise BrokerError("注册回执未确认唯一手机回调或公共客户端参数，请停止并核对注册结果")
+        return cid
     except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        if mobile:
+            raise BrokerError("未能确认同花顺手机客户端注册结果，请核实后再操作") from None
         raise BrokerError("同花顺 OAuth 客户端注册失败，请检查网络并重试") from None
 
 
