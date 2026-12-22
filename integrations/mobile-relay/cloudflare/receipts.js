@@ -182,7 +182,7 @@ export class Receipts extends DurableObject {
       if (!f || !cfg.installations.includes(f.owner)) return invalid();
       if (req.method === "GET") return drill ? page("trial", ticket) : page(verify ? "verify" : "open");
       if (!drill && params.has("deny")) return invalid();
-      if (req.headers.get("Origin") !== cfg.origin) return error(403);
+      if (req.headers.get("Origin") !== cfg.origin) return page("origin");
       const browser = token();
       this.db.exec("UPDATE flows SET browser=? WHERE id=?", await digest(browser), id);
       return authorize(cfg, f, ticket + "." + browser, params.has("deny"));

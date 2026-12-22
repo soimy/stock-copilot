@@ -9,14 +9,17 @@ import pages from "./pages/_worker.js";
 import { config, drill, hash, keys, nonce, origin, runtime } from "./fixture.mjs";
 
 test("only result pages offer copy, with a manual fallback and no automatic write", async () => {
-  for (const view of ["open", "verify", "trial", "failed", "refused"]) {
+  for (const view of ["open", "verify", "trial", "failed", "refused", "origin"]) {
     const response = page(view, nonce());
     assert.doesNotMatch(response.headers.get("Content-Security-Policy"), /script-src/);
-    assert.doesNotMatch(await response.text(), /<script|id="copy"/);
+    const html = await response.text();
+    assert.doesNotMatch(html, /<script|id="copy"/);
+    assert.equal(response.headers.get("Referrer-Policy"), html.includes("<form") ? "strict-origin" : "no-referrer");
   }
   for (const [view, expected] of [["done", "核对授权 00001234"], ["verified", "核对授权 00001234"],
     ["received", "核对演练 00001234"]]) {
     const response = page(view, "00001234");
+    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
     const html = await response.text();
     const [, id, script] = html.match(/<script nonce="([^"]+)">([\s\S]+?)<\/script>/);
     assert.ok(response.headers.get("Content-Security-Policy").includes("script-src 'nonce-" + id + "'"));
@@ -102,7 +105,15 @@ test("verification needs both parties to opt in and never promises account savin
   assert.equal((await check.api("/start", {...ledger, state:nonce()})).status, 400);
   assert.equal((await check.api("/start", {...ledger, state:nonce(), purpose:"ledger"})).status, 409);
   assert.equal((await normal.api("/start", flow.data)).status, 400);
-  assert.match(await (await check.send(flow.url)).text(), /真实登录.*不查询或保存账本/);
+  const form = await check.send(flow.url);
+  assert.equal(form.headers.get("Referrer-Policy"), "strict-origin");
+  assert.match(await form.text(), /真实登录.*不查询或保存账本/);
+  for (const headers of [{}, {Origin:"null"}, {Origin:"https://invalid.example"}]) {
+    const denied = await check.send(flow.url, {method:"POST", headers});
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get("Referrer-Policy"), "no-referrer");
+    assert.match(await denied.text(), /无法确认网页来源/);
+  }
   const phone = await check.connect(flow);
   const phrase = await check.consent(phone);
   assert.match(await (await check.send("/done",phone)).text(), /回微信完成验证.*不查询或保存账本/s);

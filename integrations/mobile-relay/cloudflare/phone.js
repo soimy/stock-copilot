@@ -28,6 +28,7 @@ export function page(view, value) {
       '<form method="post"><button>模拟同意</button><button formaction="/open?ticket=' + value + '&amp;deny=1">模拟拒绝</button></form>'],
     received: ["回微信完成演练", "复制下方指令，回刚才的助理私聊粘贴发送。"],
     refused: ["演练未完成", "已拒绝或链接失效。回刚才的助理私聊发「取消演练」，再发「授权演练」可重试。"],
+    origin: ["无法确认网页来源", "请回原微信私聊，重新打开助理发来的链接。不要从转发消息进入。"],
     verify: ["验证同花顺授权", "本次会真实登录并申请只读权限。助理只验证授权，不查询或保存账本。", login],
     verified: ["回微信完成验证", "复制下方指令，回原微信私聊粘贴发送。本次不查询或保存账本。"],
     open: ["连接同花顺账本", "请仅在刚发送「授权账本」后继续。只读查询账户、持仓和当日流水，不会下单。回微信确认后才保存。", login],
@@ -72,9 +73,11 @@ small{display:block;color:#526b64;font-size:14px}small[role]{text-align:center;c
 </style><main><header>Stock-Copilot · 投资账本</header>
 <article><h1>${title}</h1><p>${body}</p>${action}</article>
 <small>仅限本人操作，请勿转发。不要在聊天中发送密码、短信验证码或网页地址。</small></main></html>`, {
+    status: view === "origin" ? 403 : 200,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "Referrer-Policy": view === "open" || view === "trial" ? "strict-origin" : "no-referrer",
+      // A no-referrer form POST can send Origin: null. Only send the origin, never the ticket.
+      "Referrer-Policy": form ? "strict-origin" : "no-referrer",
       "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; ` +
         (result ? `script-src 'nonce-${nonce}'; ` : "") + `frame-ancestors 'none'; base-uri 'none'; form-action 'self' ${BROKER}`,
     },

@@ -55,6 +55,9 @@ def test_preview_browser_binding_and_single_claim(client):
         assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
         assert "<script" not in page.text and "script-src" not in page.headers["content-security-policy"]
     assert c.post(url).status_code == 403
+    denied = c.post(url, headers={"Origin": "null"})
+    assert denied.status_code == 403 and "无法确认网页来源" in denied.text
+    assert denied.headers["referrer-policy"] == "no-referrer"
     assert c.post(url, headers={"Origin": SITE + ".invalid"}).status_code == 403
     jump = c.post(url, headers=ORIGIN)
     assert jump.status_code == 303

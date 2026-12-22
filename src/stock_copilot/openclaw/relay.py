@@ -194,7 +194,9 @@ def create_relay(config: RelayConfig):
                     return page("验证同花顺授权", "本次会真实登录并申请只读权限。助理只验证授权，不查询或保存账本。", start=True)
                 return page("连接同花顺账本", "请仅在刚发送「授权账本」后继续。只读查询账户、持仓和当日流水，不会下单。回微信确认后才保存。", start=True)
             if request.headers.getlist("origin") != [config.origin]:
-                return JSONResponse({}, 403)
+                denied = page("无法确认网页来源", "请回原微信私聊，重新打开助理发来的链接。不要从转发消息进入。")
+                denied.status_code = 403
+                return denied
             browser = secrets.token_urlsafe(32)
             flow.browser = digest(browser)
             target = oauth.authorization_url(config.client_id, config.callback, flow.start.state, flow.start.challenge)
