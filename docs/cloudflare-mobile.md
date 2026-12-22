@@ -50,18 +50,20 @@ STOCK_TEST_CLOUDFLARE=1 uv run --locked pytest -q tests/test_mobile_ledger.py
 
    加载新版插件后，按上方微信步骤验证同意、拒绝、取消和重试。测试结束移除该演练专用文件即可关闭入口，无需改动原配置。核对指令不能用于真实授权，手机不接触安装密钥。不要记录微信消息、临时链接或核对数字。
 
-6. 回滚时先用 `npx wrangler secret delete RELAY_CONFIG` 停用专用 Worker，恢复 Pages 到核对过的探针版本，移除生产绑定并重新部署探针。勿删除账本或更改 DNS。回执最多有效 5 分钟。不要恢复旧的回执数据库。
+6. **升级回滚**时，在 [Pages](https://developers.cloudflare.com/pages/configuration/rollbacks/) 和 [Worker](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/) 分别选取升级前记录的生产版本。单独核对两环境的超额策略及绑定。保留原 `RELAY_CONFIG` 和回执数据库，复查演练结果页和原私聊流程。恢复旧数据库可能让已用回执重新生效。
+
+仅在**撤出演练并停用整个回调服务**时，先用 `npx wrangler secret delete RELAY_CONFIG` 停用专用 Worker，恢复 Pages 到核对过的探针版本，移除生产绑定并重新部署探针。勿删除账本或更改 DNS。
 
 ## 真实授权前
 
 先按[上线前核查记录](dev/2026-12-22-mobile-oauth-preflight.md)确认以下事项。
 
-- 在 Pages 项目 Settings → Runtime 选择 Fail closed，并回读生产及预览设置。当前两者共用开关。静态错误页只用于兜底。
+- 在 Pages 项目 Settings → Runtime 选择 Fail closed，并回读生产及预览设置。当前站点两者已关闭超额静态回退。静态错误页只用于兜底。
 - 确认浏览器网络错误上报、平台日志和实时调试对回调查询串的处理符合要求。若不能排除敏感链接外发或留存，先保留模拟模式。确认边缘流量保护和免费配额。
 - 使用模拟用户复测同意、拒绝、过期和重新发起。每套安装从首次成功新建起，60 秒内最多新建 32 张票据。达到上限后等待窗口结束，不要循环重试。已发出的有效票据仍能领取或取消。
-- 确认投资账本允许该 HTTPS 回调和公共客户端注册。核对资源地址和只读范围。新建隔离测试身份，保留本人现有工作区。
+- 本项目已登记唯一 HTTPS 回调。复用已核对的公共客户端，跳过重复注册。核对资源地址和只读范围。新建隔离测试身份，保留本人现有工作区。
 
-完成核查后，先关闭微信演练入口。精确回调为 `https://stock.nanoo.app/broker/oauth/callback`。回到仓库根目录，按[站点配置](mobile-ledger.md#由站点运营者配置)前两步准备**新安装凭证**。先停用演练并等待旧票据过期。将下方配置作为 Worker 的 RELAY_CONFIG，保留本机密钥原文。
+完成核查后，先关闭微信演练入口。精确回调为 `https://stock.nanoo.app/broker/oauth/callback`。回到仓库根目录，按[站点配置](mobile-ledger.md#由站点运营者配置)第 2 步准备**新安装凭证**。先停用演练并等待旧票据过期。将下方配置作为 Worker 的 RELAY_CONFIG，保留本机密钥原文。
 
 ```json
 {
