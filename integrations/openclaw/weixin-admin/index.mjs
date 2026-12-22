@@ -3,7 +3,7 @@ import {createHash} from "node:crypto";
 import {readFileSync, lstatSync} from "node:fs";
 import {isAbsolute} from "node:path";
 import {createWeixinInvites, pairedSender, verifiedDirect} from "../weixin.mjs";
-import {acceptedContact, investorCommand, investorReply, memoryCommand} from "./investor.mjs";
+import {acceptedContact, investorCommand, investorReply, memoryCommand, portfolioCommand} from "./investor.mjs";
 import {registerPersonal} from "./personal.mjs";
 import {createPhoneDrill, drillCommand} from "./drill.mjs";
 import {createOnboarding, onboardingCommand} from "./onboarding.mjs";
@@ -60,7 +60,7 @@ export default {
         !ctx.ReplyToBody && !ctx.ReplyToQuoteText && !ctx.ReplyToIsQuote &&
         !ctx.ForwardedFrom && event.sendPolicy === "allow";
       const ordinary = !investor && !drill && !enabled.has(body) && !reserved.test(body);
-      const internal = /^(?:自动摘要|确认记忆)/u.test(body);
+      const internal = /^(?:自动摘要|确认记忆|确认分析|确认变更|取消变更|账本分析$)/u.test(body);
       if (personal) await personal(ctx,host.cfg,event.runId,ordinary && plain && !internal && !sensitiveUrl.test(body) && !sensitive(body));
       const reply = text => {
         const queuedFinal = event.sendPolicy === "allow" && host.dispatcher.sendFinalReply({text});
@@ -96,16 +96,32 @@ export default {
             text = await rehearse(ctx, config, load(api.pluginConfig.investorFile + ".drill.json"));
           } else if (investor && file.contacts) {
             if (Math.abs(ctx.Timestamp-Date.now()) > 60000) return reply("消息已过期，请重新发送。");
+            if (portfolioCommand.test(body) && file.contacts.ledger !== true) return reply("账本分析暂未开放。");
             if (!personal && memoryCommand.test(body)) return reply("投资记忆暂未开放。");
             if (file.contacts.ledger === false && /^(?:授权账本|账本授权|准备好了|继续初始化|核对授权)/u.test(body))
               return reply("同花顺账本暂未开放。可直接查行情，或发「投资接入」开启投资记忆。");
-            const request = (command,purpose) => investorReply({...ctx,Body:command}, config, host.cfg, true, purpose);
+            const authorized = async portfolio => {
+              const latest = load(api.pluginConfig.investorFile);
+              if (!latest.contacts || latest.contacts.ledger !== file.contacts.ledger ||
+                  (portfolio && latest.contacts.ledger !== true)) return false;
+              const owner = route(latest,true,ctx);
+              if (owner && personal && !await pairedSender(ctx.AccountId,ctx.From,latest.contacts.accountsModule,api.runtime))
+                return false;
+              const destination = owner ?? await acceptedContact(ctx,latest,api.runtime);
+              return destination?.secret === config.secret && destination.name === config.name;
+            };
+            const request = async (command,purpose) => {
+              const portfolio = purpose === "portfolio" || portfolioCommand.test(command);
+              const changed = {text:"连接或授权已变更，请重新发起。"};
+              if (portfolio && !await authorized(true)) return changed;
+              if (file.contacts.ledger === false && (purpose === "ledger" || /^(?:确认账本|核对授权)/u.test(command))) return changed;
+              const result = await investorReply({...ctx,Body:command}, config, host.cfg, true, purpose);
+              if (portfolio && !await authorized(true)) return changed;
+              return result;
+            };
             const deliver = async (message, live) => {
               const adapter = await api.runtime.channel.outbound.loadAdapter("openclaw-weixin");
-              const latest = load(api.pluginConfig.investorFile);
-              if (!latest.contacts || !live()) return false;
-              const destination = route(latest, true, ctx) ?? await acceptedContact(ctx, latest, api.runtime);
-              if (!live() || destination?.secret !== config.secret || destination.name !== config.name) return false;
+              if (!live() || !await authorized(false) || !live()) return false;
               const sent = await adapter.sendText({cfg:host.cfg, accountId:ctx.AccountId, to:ctx.From, text:message});
               return sent?.channel === "openclaw-weixin" && !!sent.messageId;
             };

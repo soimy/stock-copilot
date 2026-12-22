@@ -766,3 +766,137 @@ def test_memory_opt_in_bound_to_grant_and_separate_from_first_ledger(pilot):
     with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
         db.execute("DELETE FROM grants")
     assert not lookup() and "投资接入" in p.dm("我的记忆")
+
+
+def onboard_portfolio(p):
+    proof = p.phone(lambda text: guided(p, text)["text"])
+    card = guided(p, proof)
+    assert "交给模型" in card["text"] and "关闭账本分析" in card["text"]
+    assert "已核验并保存" in guided(p, "确认账本 " + card["action"])["text"]
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_independent_weixin_portfolios_no_memory_required(pilot):
+    from stock_copilot.models import TradeItem
+
+    p, c = pilot, pilot.client
+    enroll(c)
+    _, grant = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
+    token = grant["access_token"]
+    assert rpc(c, "bob", token).status_code == 200
+
+    def friend(text):
+        return c.post("/weixin", headers={"Authorization": "Bearer " + key("bob-wx"),
+            "X-Stock-Access-SHA256": digest(token), "X-Stock-Guided":"1"}, json=dict(
+            kind="direct", account="bob-bot", sender="bob", text=text,
+            timestamp=int(time.time()), event=str(uuid4()))).json()
+
+    def lookup(kind):
+        return c.post("/weixin/contact?lookup="+kind, headers={"Authorization": "Bearer " + key("enroll")},
+                      json={"sender": "bob", "account": "bob-bot"}).json()
+
+    assert not lookup("portfolio")
+    assert "首次接入" in friend("账本分析")["text"]
+    phrase = p.phone(lambda text: friend(text)["text"], "friend-code")
+    onboard_portfolio(p)
+    assert "投资接入" in friend_dm(c, "bob", "账本分析", p.token)
+    card = friend(phrase)
+    assert "1 个账户" in card["text"] and not lookup("portfolio")
+    assert "已核验并保存" in friend("确认账本 " + card["action"])["text"]
+    assert lookup("portfolio") and not lookup("memory")
+    p.batch.accounts[1].today_trades = [TradeItem(trade_id="private-trade", trade_date=p.batch.snapshot_date,
+        direction="BUY", shares=100, price=2, amount=200, symbol="510888.SH", code="510888", name="private-name")]
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.submit(guided, p, "盘后复盘"), pool.submit(friend, "账本分析")
+        mine, other = a.result()["text"], b.result()["text"]
+    assert "2 个账户" in mine and "1 个账户" in other
+    assert "510888.SH 买入" in mine and "510888" not in other
+    assert "成本 2" in mine and "集中度提醒" in mine
+    for secret in ("private", "lab:", "模拟账户", "other-token"):
+        assert secret not in mine + other
+    assert "持仓 1 项" not in p.dm("今日流水") and "买入" not in p.dm("我的持仓")
+    p.batch.accounts[0].last_broker_sync_at = None
+    assert "仅供历史参考" in p.dm("我的持仓")
+    assert "已关闭" in friend("关闭账本分析")["text"] and not lookup("portfolio")
+    assert "未开启" in friend("账本分析")["text"]
+    prompt = friend("开启账本分析")
+    assert "交给模型" in prompt["text"] and prompt["analysisAction"] not in prompt["text"]
+    assert "已开启" in friend("确认分析 "+prompt["analysisAction"])["text"]
+    assert lookup("portfolio") and not lookup("memory")
+    assert not (p.users.parent / "memory-users").exists()
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_account_change_requires_specific_dm_confirmation(pilot):
+    p = pilot
+    p.batch.accounts[1].account.account_key = "common:123456789012"
+    onboard_portfolio(p)
+    db = LedgerDatabase(next(p.users.iterdir()) / "portfolio_ledger.db")
+    p.batch.accounts.pop()
+    assert "核对" in p.dm("账本分析")
+    assert db.get_summary_counts(p.batch.snapshot_date)["account_snapshots"] == 2
+    change = guided(p, "同步账本")
+    assert "尾号 9012" in change["text"] and "12345678" not in change["text"]
+    action = change["changeAction"]
+    assert action not in change["text"] and "已取消" in p.dm("取消变更")
+    assert "失效" in p.dm("确认变更 "+action)
+    assert db.get_summary_counts(p.batch.snapshot_date)["account_snapshots"] == 2
+    change = guided(p, "同步账本")
+    assert "1 个账户" in p.dm("确认变更 "+change["changeAction"])
+    assert db.get_summary_counts(p.batch.snapshot_date)["account_snapshots"] == 1
+    assert "失效" in p.dm("确认变更 "+change["changeAction"])
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_portfolio_revoked_during_fetch_never_releases_or_saves(pilot, monkeypatch):
+    p = pilot
+    onboard_portfolio(p)
+    db = LedgerDatabase(next(p.users.iterdir()) / "portfolio_ledger.db")
+    p.fault = "query"
+    assert "保留原快照" in p.dm("我的持仓")
+    assert db.sync_status()["stale"]
+    running, release = threading.Event(), threading.Event()
+
+    def delayed():
+        running.set()
+        assert release.wait(3)
+        return sample_batch()
+
+    monkeypatch.setattr(mobile.tzzb_adapter, "_authorized_fetch", delayed)
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(p.dm, "账本分析")
+        assert running.wait(2)
+        assert "已关闭" in p.dm("关闭账本分析")
+        release.set()
+        assert "失效" in result.result()
+    assert db.sync_status()["stale"]
+    assert "未开启" in p.dm("账本分析")
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_preexisting_ledger_needs_new_consent_and_disabled_deployment_stays_closed(pilot):
+    p = pilot
+    p.dm(p.phone())
+    command = re.search(r"确认账本 [a-f0-9]{12}", p.progress())[0]
+    assert "已核验并保存" in p.dm(command)
+    assert "未开启" in p.dm("我的持仓")
+    consent = guided(p, "开启账本分析")
+    assert "已取消" in p.dm("取消变更")
+    assert "失效" in p.dm("确认分析 " + consent["analysisAction"])
+    assert "未开启" in p.dm("账本分析")
+    assert "已开启" in p.dm("确认分析 " + guided(p, "开启账本分析")["analysisAction"])
+    assert "2 个账户" in p.dm("我的持仓")
+    settings = p.settings.model_copy(update={"mobile":None})
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
+        assert "2 个账户" not in investor_dm(c, "alice", "账本分析", token=p.token)
+        assert c.post("/weixin/contact?lookup=portfolio", headers={"Authorization":"Bearer "+key("enroll")},
+                      json={"sender":"alice","account":"one-bot"}).status_code == 400
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_closing_analysis_invalidates_first_ledger_card(pilot):
+    proof = pilot.phone(lambda text: guided(pilot, text)["text"])
+    card = guided(pilot, proof)
+    assert "已关闭" in guided(pilot, "关闭账本分析")["text"]
+    assert "无效" in guided(pilot, "确认账本 "+card["action"])["text"]
+    assert not pilot.users.exists()

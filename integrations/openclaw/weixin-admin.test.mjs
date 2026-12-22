@@ -478,16 +478,20 @@ test("private context is paired, read-only and summaries require opt-in plus a s
       headers:{"X-Stock-Transport":"y".repeat(40)}}}}};
   let factory, epoch, allowed=[];
   plugin.register({pluginConfig:config,on(n,fn){hooks[n]=fn;},registerTool(fn){factory=fn;},
-    runtime:{channel:{pairing:{readAllowFromStore:async()=>allowed}}}});
+    runtime:{channel:{pairing:{readAllowFromStore:async()=>allowed},
+      outbound:{loadAdapter:async()=>({sendText:async()=>({channel,messageId:"receipt"})})}}}});
   const bridge=createHash("sha256").update(secret).digest("hex");
   const fetch=t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    if (url.endsWith("/weixin/contact?lookup=portfolio")) return Response.json({bridge,epoch:"c".repeat(24)});
     if (url.endsWith("/weixin/contact?lookup=memory")) return Response.json(epoch ? {bridge,epoch} : {});
     if (url.endsWith("/weixin/contact")) return Response.json({bridge});
     if (url.endsWith("/mcp")) return Response.json({result:{structuredContent:{mode:"server",connected:true,environment:"weixin"}}});
     assert.equal(opts.headers.Authorization,"Bearer "+secret);
     const {text}=JSON.parse(opts.body);
     commands.push(text);
-    return Response.json({text:text==="我的记忆"?"偏好稳健":"已记录。"});
+    if (text==="同步账本") return Response.json({text:"变化",changeAction:"a".repeat(24)});
+    if (text==="我的持仓") { allowed=["other"]; return Response.json({text:"仅限原配对人"}); }
+    return Response.json({text:text==="账本分析"?"模拟持仓":text==="我的记忆"?"偏好稳健":"已记录。"});
   });
   const sessionKey="agent:stock-copilot:"+channel+":bot:direct:bob";
   const ctx={agentId:"stock-copilot",agentAccountId:"bot",messageChannel:channel,sessionKey,getRuntimeConfig:()=>cfg,
@@ -525,4 +529,74 @@ test("private context is paired, read-only and summaries require opt-in plus a s
   await ask(); allowed=["other"]; await done();
   assert.match((await tool.execute("id",{})).content[0].text,/不可用/);
   assert.equal(commands.length,2);
+  allowed=[];
+  epoch=undefined;
+  const read=async args=>(await tool.execute("id",args)).content[0].text;
+  assert.match(await read({section:"portfolio"}),/不可用/);
+  assert.match(await ask("我的持仓"),/暂未开放/);
+  const {readFileSync}=await import("node:fs");
+  const pin=JSON.parse(readFileSync(file));
+  pin.contacts.ledger=true;
+  writeFileSync(file,JSON.stringify(pin));
+  assert.match(await read({section:"portfolio",account:"one"}),/不可用/);
+  assert.match(await read({section:"memory"}),/不可用/);
+  assert.match(await read({section:"portfolio"}),/模拟持仓/);
+  assert.deepEqual(commands.slice(2),["账本分析"]);
+  assert.match(await ask("我的持仓"),/变更/);
+  allowed=[];
+  assert.equal(await ask("同步账本"),undefined);
+  pin.contacts.ledger=false;
+  writeFileSync(file,JSON.stringify(pin));
+  assert.match(await ask("确认",{Timestamp:Date.now()+500}),/变更/);
+  assert.deepEqual(commands.slice(3),["我的持仓","同步账本"]);
+});
+
+test("portfolio consent and account changes require delivered prompts in the original DM", async ()=>{
+  const {createOnboarding} = await import("./weixin-admin/onboarding.mjs");
+  const receive=createOnboarding(), commands=[], delivered=[];
+  const action="d".repeat(24);
+  let ok=true;
+  const send=(Body,From="Bob")=>receive({Body,AccountId:"bot",From,Timestamp:Date.now()+1000},{name:"one"},
+    async text=>{
+      commands.push(text);
+      if (text==="开启账本分析") return {text:"同意分析吗？",analysisAction:action};
+      if (text==="同步账本") return {text:"核对账户变化",changeAction:action};
+      return {text:"完成"};
+    },async text=>{delivered.push(text);return ok;});
+  await send("开启账本分析");
+  assert.match(await send("确认","Alice"),/没有可确认/);
+  assert.equal(await send("确认"),"完成");
+  assert.equal(commands.at(-1),"确认分析 "+action);
+  await send("同步账本");
+  await send("取消");
+  assert.equal(commands.at(-1),"取消变更");
+  assert.match(await send("确认"),/没有可确认/);
+  ok=false;
+  assert.match(await send("同步账本"),/未能送达/);
+  assert.match(await send("确认"),/没有可确认/);
+  ok=true;
+  await send("同步账本");
+  assert.equal(await send("确认"),"完成");
+  assert.equal(commands.at(-1),"确认变更 "+action);
+  assert.equal(delivered.length,4);
+  assert.ok(delivered.every(text=>!text.includes(action)));
+});
+
+test("disabling analysis while the first card is pending invalidates its confirmation",async ()=>{
+  const {createOnboarding}=await import("./weixin-admin/onboarding.mjs");
+  const receive=createOnboarding(),commands=[];
+  const send=Body=>receive({AccountId:"one",From:"Bob",Body,Timestamp:Date.now()+100},{name:"one"},
+    async text=>{
+      commands.push(text);
+      if (text==="准备好了") return {phone:true,text:"link"};
+      if (text.startsWith("核对授权 ")) return {text:"card",action:"a".repeat(12)};
+      return {text:"关闭成功"};
+    },async ()=>true);
+  await send("授权账本");
+  await send("准备好了");
+  await send("核对授权 12345678");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(await send("关闭账本分析"),"关闭成功");
+  assert.match(await send("确认"),/没有可确认/);
+  assert.deepEqual(commands,["准备好了","核对授权 12345678","关闭账本分析"]);
 });

@@ -4,8 +4,9 @@ import {pathToFileURL} from "node:url";
 import {pairedSender} from "../weixin.mjs";
 
 const ledgerCommand = /^(?:初始化进度|继续初始化|账本进度|授权账本|核对授权 [0-9]{8}|(?:确认账本|账户不符) [a-f0-9]{12}|取消账本)$/u;
+export const portfolioCommand = /^(?:我的持仓|今日流水|同步账本|盘后复盘|开启账本分析|关闭账本分析)$/u;
 export const memoryCommand = /^(?:开启记忆|我的记忆|关闭记忆|(?:偏好|关注|取消关注)(?: .*)?)$/u;
-export const investorCommand = new RegExp(memoryCommand.source + "|" + ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
+export const investorCommand = new RegExp(portfolioCommand.source + "|" + memoryCommand.source + "|" + ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
 
 async function post(url, headers, data, timeout=10000) {
   const response = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json", ...headers},
@@ -28,7 +29,7 @@ export async function acceptedContact(ctx, file, runtime, lookup="") {
       new Set([file.secret,contacts.secret,...slots.map(r => r.secret)]).size !== slots.length + 2) return;
   const {bridge,epoch} = await post("http://127.0.0.1:"+port+"/weixin/contact"+(lookup ? "?lookup="+lookup : ""),
     {Authorization:"Bearer "+contacts.secret}, {account,sender}, lookup ? 1500 : 10000);
-  if (lookup === "memory" && !/^[0-9a-f]{24}$/.test(epoch ?? "")) return;
+  if (lookup && !/^[0-9a-f]{24}$/.test(epoch ?? "")) return;
   const routes = lookup ? [...slots, {secret:file.secret,name:"stock-investor"}] : slots;
   const match = routes.find(r => createHash("sha256").update(r.secret).digest("hex") === bridge);
   if (match) return {port,gatewayPort,identityModule,oauthModule,secret:match.secret,name:match.name,...(lookup ? {epoch} : {})};
@@ -49,7 +50,8 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
   if (guided) bridge["X-Stock-Guided"]="1";
-  const protectedCommand = ledgerCommand.test(command.text) || memoryCommand.test(command.text) ||
+  const portfolio = portfolioCommand.test(command.text) || /^(?:账本分析$|取消变更$|确认分析 |确认变更 )/.test(command.text);
+  const protectedCommand = portfolio || ledgerCommand.test(command.text) || memoryCommand.test(command.text) ||
     /^(?:确认记忆|自动摘要) /.test(command.text);
   const result = protectedCommand ? {} : await post(origin + "/weixin", bridge, command);
   if (result.text) return result.text;
@@ -105,6 +107,6 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
   }
   const access = createHash("sha256").update(token).digest("hex");
   const reply = await post(origin + "/weixin", {...bridge, "X-Stock-Access-SHA256":access}, command,
-    guided && command.text.startsWith("核对授权 ") ? 120000 : 10000);
+    guided && (portfolio || command.text.startsWith("核对授权 ")) ? 120000 : 10000);
   return guided ? reply : reply.text;
 }

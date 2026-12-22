@@ -20,6 +20,7 @@ from ..config import private_dir
 from ..ledger_db import LedgerDatabase, position_freshness
 from ..models import SyncBatchResult
 from ..sync import oauth, tzzb_adapter
+from . import weixin_portfolio
 from .admission import digest
 from .relay import Nonce, Registration
 
@@ -48,6 +49,7 @@ class Pending:
     pkce: PKCEParameters = field(default_factory=PKCEParameters.generate)
     ticket: str = ""
     action: str = ""
+    analysis: bool = False
     job: asyncio.Task | None = None
     record: dict | None = None
     batch: SyncBatchResult | None = None
@@ -72,6 +74,8 @@ def summary(flow, guided=False):
     if not position_freshness(flow.report)["positions_recent"]:
         lines.append("券商时间滞后或未知，不能当作当前持仓。")
     if guided:
+        if flow.analysis:
+            lines.append(weixin_portfolio.CONSENT)
         lines.append("以上全是你的账户吗？\n回复「确认」保存只读授权和账本。不确定请回复「取消」。")
         return {"text": "\n".join(lines), "action": flow.action}
     lines.append("全部是你的账户吗？确认后才保存只读授权和账本。\n只发一行，不确定请选「账户不符」。")
@@ -259,6 +263,9 @@ class MobileLedger:
                     publish(flow, lambda: self.session(db, proof) == session)
                 except Exception:
                     return "首次保存未完成，未替换已有数据。请重新发「授权账本」。"
+                if flow.analysis and guided:
+                    weixin_portfolio.enable(db, self.actor, family)
+                    return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。发「我的持仓」或「今日流水」可重新同步。"
                 return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。快照不代表最新持仓。"
         if verb == "取消账本" and not ref:
             await self.cancel()
@@ -274,6 +281,7 @@ class MobileLedger:
         if flow.job:
             return "正在读取账本，完成后会通知你。" if guided else self.checking()
         if flow.action:
+            flow.analysis = bool(guided and weixin_portfolio.available(self.service.settings))
             return summary(flow, guided)
         if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):
             flow.message = ""
@@ -300,6 +308,6 @@ def ledger_status(ws, config):
     if os.path.lexists(ws.root):
         if all(p.is_file() and not p.is_symlink() and p.stat().st_size
                for p in (ws.root / "tzzb.json", ws.db_path)):
-            return "已保存首批账本文件。尚未重新同步，不能视为当前持仓。"
+            return "已保存首批账本文件。此状态不代表当前持仓。"
         return "工作区已有数据，已停止首次接入。请联系管理员核实。"
     return "同花顺账本尚未授权。发「授权账本」开始只读接入。" if config else UNAVAILABLE

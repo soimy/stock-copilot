@@ -1,5 +1,5 @@
 // The phone proof is pasted whole. Connection and batch identifiers stay in this gateway.
-import {memoryCommand} from "./investor.mjs";
+import {memoryCommand, portfolioCommand} from "./investor.mjs";
 
 export const onboardingCommand = /^(?:账本授权|准备好了|确认|取消)$/u;
 const welcome = `先在手机上准备好账本。已经同步过？直接回复「准备好了」。
@@ -31,20 +31,23 @@ export function createOnboarding() {
     const finish = async (result, purpose) => {
       if (!live()) return retry;
       const connect = /^[a-f0-9]{8}$/.test(result.connectAction ?? "");
-      if (connect || /^[a-f0-9]{24}$/.test(result.memoryAction ?? "")) {
+      const prompt = ["memory","analysis","change"].find(k=>/^[a-f0-9]{24}$/.test(result[k+"Action"] ?? ""));
+      if (connect || prompt) {
         if (!await deliver(result.text, live) || !live()) {
           clear();
+          if (prompt === "change" || prompt === "analysis") return "未能送达核对内容，请在 5 分钟后重试。";
           return purpose === "memory" ? "未能送达，请重发「投资接入」。" : retry;
         }
-        set(connect ? "connect" : "memory", connect ? result.connectAction : result.memoryAction, undefined, purpose);
+        const step = connect ? "connect" : prompt;
+        set(step, result[step+"Action"], undefined, purpose);
         return;
       }
       if (result.phone) set("phone");
       else clear();
       return result.text ?? result;
     };
-    if (body === "关闭记忆") {
-      if (current?.purpose === "memory") clear();
+    if (body === "关闭记忆" || body === "关闭账本分析") {
+      if (current && (current.purpose === "memory") === (body === "关闭记忆")) clear();
       const result = await request(body);
       return result.text ?? result;
     }
@@ -57,19 +60,20 @@ export function createOnboarding() {
       clear();
       if (!current) return "当前没有可取消的接入。";
       if (current.step === "prepare" || current.step === "memory") return "已取消。";
-      const response = await request(current.step === "connect" ? "取消连接" : "取消账本");
+      const response = await request(current.purpose === "portfolio" ? "取消变更" : current.step === "connect" ? "取消连接" : "取消账本");
       return response.text ?? response;
     }
     if (current?.step === "sync") return waiting;
     if (body === "确认") {
       if (!current?.action || ctx.Timestamp <= current.after) return "当前没有可确认的内容。请先查看最新消息。";
       const {step,action,purpose} = current;
-      const command = {connect:"确认连接 ", memory:"确认记忆 ", card:"确认账本 "}[step] + action;
+      const command = {connect:"确认连接 ", memory:"确认记忆 ", card:"确认账本 ", analysis:"确认分析 ", change:"确认变更 "}[step] + action;
       set("busy", null, undefined, purpose);
       try {
         return await finish(await request(command, purpose), purpose);
       } catch {
         clear();
+        if (purpose === "portfolio") return "未能核实结果，请发「同步账本」重试。";
         return purpose === "memory" ? "请发「我的记忆」核对开通状态。" :
           "未能核实结果。请重新发「授权账本」，已有账本不会被覆盖。";
       }
@@ -97,6 +101,15 @@ export function createOnboarding() {
         }
       })();
       return waiting;
+    }
+    if (portfolioCommand.test(body)) {
+      set("busy", null, undefined, "portfolio");
+      try {
+        return await finish(await request(body), "portfolio");
+      } catch {
+        clear();
+        return "账本暂不可用，请稍后重试。";
+      }
     }
     if (!memory && memoryCommand.test(body)) {
       const result = await request(body);
