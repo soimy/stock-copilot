@@ -14,7 +14,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..auth import AuthError, ToolAccess
+from ..auth import AuthError, ToolAccess, bind_workspace
+from ..ledger_db import LedgerDatabase
+from ..sync.tzzb_adapter import sync_portfolio
 from ..mcp_server import mcp
 from . import weixin_memory, weixin_portfolio
 from .admission import Peer, WeixinSettings, digest
@@ -286,11 +288,13 @@ class Investor(Provider):
         ledger = self.ledgers[route.actor]
         proofs = request.headers.getlist("x-stock-access-sha256")
         proof = proofs[0] if len(proofs) == 1 else ""
-        result = await run_in_threadpool(self.receive, route.actor, message, proof)
+        guided = request.headers.get("x-stock-guided") == "1"
+        result = await run_in_threadpool(self.receive, route.actor, message, proof, guided)
+        if "review" in result:
+            result = await run_in_threadpool(self.review, route.actor, proof, *result["review"])
         if "portfolio" in result:
             result = await run_in_threadpool(weixin_portfolio.sync, ledger, proof, *result["portfolio"])
         if "ledger" in result:
-            guided = request.headers.get("x-stock-guided") == "1"
             reply = await ledger.command(*result["ledger"], proof, guided)
             result = reply if isinstance(reply, dict) else {"text": reply}
             result["text"] = self.ledger_text(result["text"])
@@ -299,7 +303,7 @@ class Investor(Provider):
             await ledger.cancel()
         return JSONResponse(result)
 
-    def receive(self, actor, message, proof=""):
+    def receive(self, actor, message, proof="", guided=False):
         now = int(time.time())
         with self.db() as db:
             row = db.execute("SELECT * FROM applications WHERE actor=? AND status='approved'",
@@ -320,9 +324,11 @@ class Investor(Provider):
                 attempt = secrets.token_urlsafe(32)
                 db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), actor))
                 return {"connect": attempt}
-            if verb in weixin_portfolio.VERBS or verb in weixin_memory.VERBS:
+            if verb == "核对变更" or verb in weixin_portfolio.VERBS or verb in weixin_memory.VERBS:
                 session = self.ledgers[actor].session(db, proof)
                 if session and self.family_scopes(db, actor, session[1]) == ["workspace"]:
+                    if guided and verb in {"核对变更", "确认变更", "取消变更"}:
+                        return {"review": (session, verb, ref)}
                     return {"text": "账本与投资记忆随工作区一起启用。请直接提问，或断开整个连接。"}
             if verb in weixin_portfolio.VERBS:
                 if not weixin_portfolio.available(self.settings, actor):
@@ -342,14 +348,52 @@ class Investor(Provider):
                 return {"callback": self.callback_url(db, grant)}
             if verb in {"取消连接", "解绑", "确认解绑"}:
                 kind, _, text = self.approved(db, row, verb, ref.strip(), now)
+                if guided and kind == "unlink_prompt":
+                    return {"text": "将断开整个工作区连接，保留账本及记忆。同花顺授权由你在官方页面管理。"
+                            "请在两分钟内回复「确认」或「取消」。", "unlinkAction": text.split()[-1]}
                 return {"text": text.replace("/stock ", ""), "unlinked": kind == "unlink"}
             return {"text": "请发「投资接入」连接你的独立投资工作区。"}
 
+    def review(self, actor, proof, session, verb, ref):
+        """Only the trusted host receives and returns the one-use confirmation."""
+        ws, family = session
+        try:
+            with self.db() as db:
+                if (self.ledgers[actor].session(db, proof) != session
+                        or not weixin_portfolio.available(self.settings, actor) or not weixin_portfolio.files_ok(ws)):
+                    return {"text": weixin_portfolio.EXPIRED}
+                store = LedgerDatabase(ws.db_path)
+                report = store.sync_status()
+                token = report.get("confirmation_token")
+                if not token:
+                    return {"text": "当前没有待核对的账户变更。"}
+                action = secrets.token_hex(12) if verb == "核对变更" else ref
+                flow = "accounts:" + digest(family + ":" + token + ":" + action)
+                if verb == "核对变更" and not ref:
+                    db.execute("INSERT OR REPLACE INTO consent(actor,expires,flow) VALUES(?,unixepoch()+300,?)",
+                               (actor, flow))
+                    return {"text": weixin_portfolio.differences(report) +
+                            "\n请核对后在 5 分钟内回复「确认」重新同步，或回复「取消」。", "changeAction": action}
+                if verb == "取消变更":
+                    db.execute("DELETE FROM consent WHERE actor=? AND flow LIKE 'accounts:%'", (actor,))
+                    return {"text": "已取消，保留原快照。"}
+                if verb != "确认变更" or not ref:
+                    return {"text": weixin_portfolio.EXPIRED}
+                prompt = db.execute("DELETE FROM consent WHERE actor=? AND flow=? AND expires>unixepoch() "
+                                    "RETURNING expires", (actor, flow)).fetchone()
+                if not prompt:
+                    return {"text": weixin_portfolio.EXPIRED}
+            access = self.access_for(ws, actor, proof, deadline=prompt[0])
+            if access.tools is not None:
+                return {"text": weixin_portfolio.EXPIRED}
+            with bind_workspace(lambda: ws, access=access):
+                sync_portfolio(store, confirm_accounts=token)
+            return {"text": "已按核对结果重新同步，请查看最新账本及券商更新时间。"}
+        except Exception:
+            return {"text": "本次核对未完成，保留原快照。请重新核对账户。"}
 
-def create_investor_app(settings: InvestorSettings, port: int):
-    service = Investor(settings, f"http://127.0.0.1:{port}")
-
-    def access_for(ws, actor, proof):
+    def access_for(self, ws, actor, proof, *, deadline=None):
+        service, settings = self, self.settings
         cache = service.root / "market-cache" / ws.user_id
         memory = service.root / "memory-users" / ws.user_id
 
@@ -358,6 +402,8 @@ def create_investor_app(settings: InvestorSettings, port: int):
                 "SELECT family FROM grants JOIN applications USING(actor) "
                 "WHERE actor=? AND uid=? AND access=? AND status='approved' "
                 "AND expires>unixepoch() AND deadline>unixepoch()", (actor, ws.user_id, proof)).fetchone()
+            if deadline and time.time() >= deadline:
+                return None
             if not row or service.workspace_for(ws.user_id) != ws or cache.is_symlink() or cache.parent.is_symlink():
                 return None
             connected = service.family_scopes(db, actor, row["family"]) == ["workspace"]
@@ -384,16 +430,26 @@ def create_investor_app(settings: InvestorSettings, port: int):
 
         def status():
             service.check_connection()
-            return {"mode": ws.mode, "environment": "weixin", "connected": True,
+            state = "needs_workspace"
+            if ready:
+                state = "ready"
+            elif connected:
+                state = "unavailable"
+                if settings.mobile and not settings.mobile.verify_only and not os.path.lexists(ws.root):
+                    state = self.ledgers[actor].progress(ws, proof)
+            return {"mode": ws.mode, "environment": "weixin", "connected": True, "connection_state": state,
                     "workspace_access": connected, "ready": ready,
                     "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(ws, settings.mobile))}
 
         # Public queries must not create a directory before atomic first enrollment.
-        public = frozenset({"copilot_status", "copilot_get_flash", "copilot_get_stock_dossiers",
+        public = frozenset({"copilot_status", "copilot_connection", "copilot_get_flash", "copilot_get_stock_dossiers",
                             "copilot_get_intraday_pulse"})
         return ToolAccess(None if ready else public, valid, status, cache, memory if ready else None, write_guard)
 
+
+def create_investor_app(settings: InvestorSettings, port: int):
+    service = Investor(settings, f"http://127.0.0.1:{port}")
     endpoints = [Route("/weixin", service.direct, methods=["POST"])]
     if settings.contacts:
         endpoints.append(Route("/weixin/contact", service.contact, methods=["POST"]))
-    return oauth_app(service, mcp, endpoints, access_for=access_for)
+    return oauth_app(service, mcp, endpoints, access_for=service.access_for)

@@ -215,6 +215,11 @@ stock-copilot watchlist run --interval 30
 
 ## 接入 Agent
 
+Agent 可根据“帮我接入投资账本”“接入到哪一步了”“取消这次接入”“断开连接”等意图调用 `copilot_connection`，CLI 等价入口为 `stock-copilot connection [status|connect|cancel|disconnect|review_accounts]`。返回的 `state` 表示当前进度，`host_action` 是交给可信宿主的请求。仅发起请求时不能宣称已授权、已取消或已断开。
+
+- 个人版和 API Key 模式沿用原有身份。由本人在本机通过 `broker connect` 或 `broker disconnect` 处理同花顺凭证，关闭授权窗口可放弃本次接入。工具不会打开远端浏览器或删除凭证。
+- 逐请求人模式由宿主办理工作区连接、手机只读授权、核对及断开。接通工作区与账本后自动启用全部工具。已有账本直接复用。账户减少或替换时调用 `review_accounts` 发起本人核对。确认前保留原快照，断开后保留数据。不得向 Agent 提供验证码、授权链接或确认凭据。
+
 同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区独立取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
 
 ## 开发与限制

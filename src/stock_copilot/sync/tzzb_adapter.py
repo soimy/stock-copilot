@@ -315,8 +315,6 @@ def sync_portfolio(
 ) -> tuple[SyncBatchResult, dict]:
     """Serialize refresh and commit per workspace. Record failures without replacing data."""
     access = tool_access.get()
-    if access and confirm_accounts:
-        raise BrokerError("账户变化须由本人核对")
     with broker_lock():
         if access and not access.valid():
             raise BrokerError("账本授权已失效")

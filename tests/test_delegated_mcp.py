@@ -39,7 +39,7 @@ def test_delegation_matches_registry_and_rejects_direct_calls(pilot):
     tools = listed(c, "alice", token)
     common = {t.name: t for t in asyncio.run(mcp_server.mcp.list_tools())}
     assert all(not tool.input_schema["additionalProperties"] for tool in common.values())
-    assert set(tools) == {"copilot_status", "copilot_get_flash", "copilot_get_stock_dossiers",
+    assert set(tools) == {"copilot_status", "copilot_connection", "copilot_get_flash", "copilot_get_stock_dossiers",
                           "copilot_get_intraday_pulse"}
     for name, tool in tools.items():
         assert tool["description"] == common[name].description
@@ -295,3 +295,84 @@ def test_revocation_during_first_query_prevents_refresh(pilot, monkeypatch):
     assert result.json()["result"]["isError"]
     assert p.exchanged == []
     assert (next(p.users.iterdir()) / "tzzb.json").read_bytes() == saved
+
+
+def test_connection_handoff_across_cli_and_mcp(sdk_remote, capsys, monkeypatch):
+    key = KeyStore().issue()["api_key"]
+    monkeypatch.setenv("STOCK_COPILOT_API_KEY", key)
+    expected = {"state": "needs_broker", "host_action": "connect_broker"}
+    with local_workspace(Credentials(key)) as ws:
+        result = asyncio.run(mcp_server.mcp.call_tool("copilot_connection", {"action": "connect"}))
+        assert result.structured_content == expected
+        assert not ws.db_path.exists()
+    for remote in (False, True):
+        if remote:
+            monkeypatch.setenv("STOCK_COPILOT_SERVER", "http://127.0.0.1:8000/mcp")
+        assert cli.dispatch(cli.build_parser().parse_args(["connection", "connect"])) == 0
+        assert json.loads(capsys.readouterr().out) == expected
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_connection_no_credentials_or_implicit_approval(pilot):
+    p = pilot
+    def ask(action="status"):
+        return call(p, "copilot_connection", action=action)
+
+    assert ask("connect") == {"state": "needs_workspace", "host_action": "connect_workspace"}
+    for params in ({"action": "confirm"}, {"user_id": "bob"}, {"code": "12345678"}):
+        assert request(p.client, "alice", p.token, "copilot_connection", **params).json()["result"]["isError"]
+    connect(p)
+    assert ask("connect") == {"state": "needs_broker", "host_action": "connect_broker"}
+    assert not p.calls and not p.users.exists()
+    phone = p.phone(lambda text: guided(p, text)["text"])
+    assert ask("connect") == {"state": "waiting_for_broker", "host_action": None}
+    assert ask("cancel")["host_action"] == "cancel"
+    assert "已取消" in guided(p, "取消账本")["text"]
+    assert ask()["state"] == "needs_broker" and not p.users.exists()
+    assert not guided(p, phone).get("action")
+    card = guided(p, p.phone(lambda text: guided(p, text)["text"]))
+    assert ask() == {"state": "confirm_accounts", "host_action": None}
+    assert not p.users.exists()
+    assert "已就绪" in guided(p, "确认账本 " + card["action"])["text"]
+    assert ask("connect") == {"state": "ready", "host_action": None}
+    assert ask("disconnect") == {"state": "ready", "host_action": "disconnect_workspace"}
+    prompt = guided(p, "解绑")
+    assert prompt["unlinkAction"] not in prompt["text"]
+    assert "已取消" in guided(p, "取消连接")["text"]
+    assert "已撤销" not in guided(p, "确认解绑 " + prompt["unlinkAction"])["text"]
+    assert ask()["state"] == "ready"
+    assert "已撤销" in guided(p, "确认解绑 " + guided(p, "解绑")["unlinkAction"])["text"]
+    assert request(p.client, "alice", p.token).status_code == 401
+    assert next(p.users.iterdir()).joinpath("portfolio_ledger.db").is_file()
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+@pytest.mark.parametrize("case", ["repeat", "cancel", "expire", "changed", "reconnect"])
+def test_trusted_change_review(pilot, case):
+    p = pilot
+    connect(p)
+    save_first(p)
+    p.batch.accounts.pop()
+    assert call(p, "copilot_sync_portfolio")["status"] == "partial"
+    result = call(p, "copilot_connection", action="review_accounts")
+    assert result == {"state": "review_accounts", "host_action": "review_accounts"}
+    prompt = guided(p, "核对变更")
+    assert "减少" in prompt["text"] and prompt["changeAction"] not in prompt["text"]
+    confirm = "确认变更 " + prompt["changeAction"]
+    if case == "cancel":
+        assert "已取消" in guided(p, "取消变更")["text"]
+        fresh = guided(p, "核对变更")["changeAction"]
+        assert fresh != prompt["changeAction"]
+        assert "已按核对" not in guided(p, "核对变更 " + fresh)["text"]
+    elif case == "expire":
+        with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
+            db.execute("UPDATE consent SET expires=0")
+    elif case == "changed":
+        p.batch.accounts[0].account.account_key = "common:replacement"
+    elif case == "reconnect":
+        connect(p)
+    elif case == "repeat":
+        assert "已按核对" in guided(p, confirm)["text"]
+    assert "已按核对" not in guided(p, confirm)["text"]
+    db = LedgerDatabase(next(p.users.iterdir()) / "portfolio_ledger.db")
+    assert len(db.sync_status()["last_broker_sync_at"]) == (1 if case == "repeat" else 2)

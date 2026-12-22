@@ -452,6 +452,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    connection = sub.add_parser("connection", help="查询接入状态或请求由宿主办理接入、核对和解绑")
+    connection.add_argument("action", nargs="?", default="status",
+                            choices=("status", "connect", "cancel", "disconnect", "review_accounts"))
     broker = sub.add_parser("broker", help="当前工作区的同花顺投资账本授权")
     broker.add_argument("action", choices=("connect", "disconnect"))
     p_sync = sub.add_parser("sync", help="通过同花顺官方 MCP 同步当前持仓")
@@ -729,6 +732,11 @@ def dispatch(args: argparse.Namespace) -> int:
         return 1 if "error" in result or result.get("ok") is False else 0
 
     with local_workspace(cred):
+        if args.command == "connection":
+            from .mcp_server import copilot_connection
+
+            print(json.dumps(copilot_connection(args.action), ensure_ascii=False))
+            return 0
         if args.command == "broker":
             grant = authorize() if args.action == "connect" else None
             print(json.dumps(manage_broker(grant), ensure_ascii=False))

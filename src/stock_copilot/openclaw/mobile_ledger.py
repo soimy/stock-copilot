@@ -145,6 +145,19 @@ class MobileLedger:
             if ws:
                 return ws, row["family"]
 
+    def progress(self, ws, proof):
+        flow = self.pending
+        if flow and time.monotonic() < flow.deadline:
+            with self.service.db() as db:
+                if self.session(db, proof) == (ws, flow.family):
+                    if flow.action:
+                        return "confirm_accounts"
+                    if flow.job:
+                        return "checking"
+                    if flow.ticket:
+                        return "waiting_for_broker"
+        return "needs_broker"
+
     def current(self, flow):
         if self.pending is not flow or time.monotonic() >= flow.deadline:
             return False

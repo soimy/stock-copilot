@@ -13,9 +13,10 @@ const start = /^(?:授权账本|账本授权|继续初始化)$/u;
 
 export function createOnboarding() {
   const sessions = new Map();
-  return async function receive(ctx, pin, request, deliver) {
+  return async function receive(ctx, pin, request, deliver, hostAction) {
     const key = JSON.stringify([ctx.AccountId, ctx.From, pin.name]);
-    const body = ctx.Body.trim();
+    // A tool request cannot supply a reply or a confirmation credential.
+    const body = hostAction === "cancel" ? "取消" : hostAction ? "" : ctx.Body.trim();
     let current = sessions.get(key);
     if (current && current.until <= Date.now()) {
       sessions.delete(key);
@@ -31,7 +32,8 @@ export function createOnboarding() {
     const finish = async (result, purpose) => {
       if (!live()) return retry;
       const connect = /^[a-f0-9]{8}$/.test(result.connectAction ?? "");
-      const prompt = ["memory","analysis","change"].find(k=>/^[a-f0-9]{24}$/.test(result[k+"Action"] ?? ""));
+      const unlink = /^[a-f0-9]{12}$/.test(result.unlinkAction ?? "");
+      const prompt = unlink ? "unlink" : ["memory","analysis","change"].find(k=>/^[a-f0-9]{24}$/.test(result[k+"Action"] ?? ""));
       if (connect || prompt) {
         if (!await deliver(result.text, live) || !live()) {
           clear();
@@ -39,7 +41,7 @@ export function createOnboarding() {
           return purpose === "memory" ? "未能送达，请重发「投资接入」。" : retry;
         }
         const step = connect ? "connect" : prompt;
-        set(step, result[step+"Action"], undefined, purpose);
+        set(step, result[step+"Action"], unlink ? Date.now()+120000 : undefined, purpose);
         return;
       }
       if (result.phone) set("phone");
@@ -51,28 +53,43 @@ export function createOnboarding() {
       const result = await request(body);
       return result.text ?? result;
     }
-    if (/^(?:解绑|确认解绑 )/.test(body)) {
+    if (body.startsWith("确认解绑 ")) {
       clear();
       return request(body);
+    }
+    if (body === "解绑" || (hostAction && hostAction !== "cancel")) {
+      if (hostAction && current) return "接入或核对正在进行中，请先完成或取消。";
+      const command = {connect_workspace:"投资接入",connect_broker:"授权账本",
+        disconnect_workspace:"解绑",review_accounts:"核对变更"}[hostAction] ?? body;
+      if (!command) throw Error("Invalid interaction");
+      set("busy", null, undefined, "workspace");
+      try {
+        return await finish(await request(command, "workspace"), "workspace");
+      } catch {
+        clear();
+        throw Error("Interaction failed");
+      }
     }
     if (current?.step === "busy") return "正在处理，请稍候。";
     if (body === "取消" || body === "取消账本" || body === "取消连接") {
       clear();
       if (!current) return "当前没有可取消的接入。";
       if (current.step === "prepare" || current.step === "memory") return "已取消。";
-      const response = await request(current.purpose === "portfolio" ? "取消变更" : current.step === "connect" ? "取消连接" : "取消账本");
+      const response = await request(current.purpose === "portfolio" || current.step === "change" ? "取消变更" :
+        ["connect","unlink"].includes(current.step) ? "取消连接" : "取消账本");
       return response.text ?? response;
     }
     if (current?.step === "sync") return waiting;
     if (body === "确认") {
       if (!current?.action || ctx.Timestamp <= current.after) return "当前没有可确认的内容。请先查看最新消息。";
       const {step,action,purpose} = current;
-      const command = {connect:"确认连接 ", memory:"确认记忆 ", card:"确认账本 ", analysis:"确认分析 ", change:"确认变更 "}[step] + action;
+      const command = {unlink:"确认解绑 ", connect:"确认连接 ", memory:"确认记忆 ", card:"确认账本 ", analysis:"确认分析 ", change:"确认变更 "}[step] + action;
       set("busy", null, undefined, purpose);
       try {
         return await finish(await request(command, purpose), purpose);
       } catch {
         clear();
+        if (purpose === "workspace") return "未能核实结果，请重新查询连接或账本状态。";
         if (purpose === "portfolio") return "未能核实结果，请发「同步账本」重试。";
         return purpose === "memory" ? "请发「我的记忆」核对开通状态。" :
           "未能核实结果。请重新发「授权账本」，已有账本不会被覆盖。";

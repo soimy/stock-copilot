@@ -636,3 +636,41 @@ test("disabling analysis while the first card is pending invalidates its confirm
   assert.match(await send("确认"),/没有可确认/);
   assert.deepEqual(commands,["准备好了","核对授权 12345678","关闭账本分析"]);
 });
+
+test("workspace requests skip completed steps and only delivered DM replies can confirm",async () => {
+  const {createOnboarding} = await import("./weixin-admin/onboarding.mjs");
+  const receive=createOnboarding(), calls=[], delivered=[];
+  let ok=true;
+  const send=(Body,hostAction,From="Bob",Timestamp=Date.now()+100) =>
+    receive({AccountId:"bot",From,Body,Timestamp},{name:"workspace"}, async (text,purpose)=>{
+      calls.push([text,purpose]);
+      if (text==="投资接入") return {connectAction:"12345678",text:"同意整个工作区"};
+      if (text==="解绑") return {unlinkAction:"123456789abc",text:"断开整个工作区"};
+      if (text==="核对变更") return {changeAction:"a".repeat(24),text:"核对差异"};
+      if (text==="授权账本") return {phone:true,text:"私密链接"};
+      return {text:"完成"};
+    },async text=>{delivered.push(text);return ok;},hostAction);
+  await send("帮我接入投资账本","connect_workspace");
+  assert.match(await send("确认","connect_workspace"),/正在进行/);
+  assert.match(await send("确认",undefined,"bob"),/没有可确认/);
+  assert.match(await send("确认",undefined,"Bob",1),/没有可确认/);
+  assert.equal(calls.length,1);
+  assert.equal(await send("确认"),"完成");
+  assert.deepEqual(calls.at(-1),["确认连接 12345678","workspace"]);
+  assert.equal(await send("接入账本","connect_broker"),"私密链接");
+  assert.equal(calls.at(-1)[0],"授权账本");
+  await send("不接了","cancel");
+  assert.equal(calls.at(-1)[0],"取消账本");
+  await send("核对变化","review_accounts");
+  await send("取消");
+  assert.equal(calls.at(-1)[0],"取消变更");
+  ok=false;
+  await send("断开我的连接","disconnect_workspace");
+  assert.match(await send("确认"),/没有可确认/);
+  ok=true;
+  await send("断开我的连接","disconnect_workspace");
+  assert.equal(await send("确认"),"完成");
+  assert.equal(calls.at(-1)[0],"确认解绑 123456789abc");
+  assert.match(await send("确认"),/没有可确认/);
+  assert.ok(delivered.every(text=>!/[0-9a-f]{8}/.test(text)));
+});

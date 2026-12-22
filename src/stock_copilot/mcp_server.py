@@ -106,11 +106,42 @@ def copilot_status() -> dict[str, Any]:
     })
 
 
+@mcp.tool(description=(
+    "查询接入进度用 status。用户要求接入投资账本时用 connect，取消接入用 cancel，"
+    "要求断开整个连接用 disconnect，账户减少或替换时用 review_accounts。"
+    "host_action 交由可信宿主办理，发起不代表完成。禁止代替用户确认或索要验证码。"
+))
+def copilot_connection(
+    action: Literal["status", "connect", "cancel", "disconnect", "review_accounts"] = "status",
+) -> dict[str, Any]:
+    ws = workspace()
+    access = tool_access.get()
+    if access:
+        state = access.status()["connection_state"]
+    else:
+        state = "ready" if token_path().is_file() else "needs_broker"
+    if state == "ready" and ws.db_path.is_file() and LedgerDatabase().sync_status().get("confirmation_token"):
+        state = "review_accounts"
+    host_action = None
+    if action == "connect":
+        host_action = {"needs_workspace": "connect_workspace", "needs_broker": "connect_broker"}.get(state)
+    elif action == "disconnect" and (access or state != "needs_broker"):
+        host_action = "disconnect_workspace" if access else "disconnect_broker"
+    elif action == "cancel" and access:
+        host_action = "cancel"
+    elif action == "review_accounts" and state == "review_accounts":
+        host_action = "review_accounts"
+    return {"state": state, "host_action": host_action}
+
+
 @mcp.tool(
     name="copilot_sync_portfolio",
-    description="只读同步当前持仓。若报告账户减少或替换，仅在用户确认所列变动后，将 confirmation_token 作为 confirm_accounts 传入重试。",
+    description="只读同步当前持仓。账户减少或替换时用 copilot_connection 的 review_accounts 请本人核对。"
+                "若有 confirmation_token，仅在本人明确确认差异后用 confirm_accounts 重试。",
 )
 def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any]:
+    if tool_access.get() and confirm_accounts:
+        return BrokerError("账户变化须由本人核对").as_result()
     try:
         result = _service().get_portfolio_context(sync_first=True, confirm_accounts=confirm_accounts)
     except BrokerError as exc:

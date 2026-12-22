@@ -50,11 +50,11 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
   if (guided) bridge["X-Stock-Guided"]="1";
-  const portfolio = portfolioCommand.test(command.text) || /^(?:账本分析$|取消变更$|确认分析 |确认变更 )/.test(command.text);
+  const portfolio = portfolioCommand.test(command.text) || /^(?:账本分析$|核对变更$|取消变更$|确认分析 |确认变更 )/.test(command.text);
   const protectedCommand = portfolio || ledgerCommand.test(command.text) || memoryCommand.test(command.text) ||
     /^(?:确认记忆|自动摘要) /.test(command.text);
   const result = protectedCommand ? {} : await post(origin + "/weixin", bridge, command);
-  if (result.text) return result.text;
+  if (result.text) return guided && result.unlinkAction ? result : result.text;
   // Pinned OpenClaw distribution exports. Never fall back to the shared operator identity.
   const {requesterMcpOAuthIdentity} = await import(pathToFileURL(pin.identityModule).href);
   const oauth = await import(pathToFileURL(pin.oauthModule).href);
@@ -101,6 +101,11 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
   if (!status?.connected || status.mode !== "server" || status.environment !== "weixin") throw Error("Not verified");
   if (!protectedCommand) {
     if (!guided || !(result.callback || result.connected || result.connect)) return status.text;
+    if (purpose === "workspace") {
+      if (!status.workspace_access) throw Error("Workspace unavailable");
+      if (status.ready) return {text:"已连接原工作区。账本与投资记忆已就绪，可直接提问。"};
+      if (status.connection_state !== "needs_broker") return {text:status.text};
+    }
     // Starting the phone flow is a second, idempotent operation on this same verified DM.
     command.event = createHash("sha256").update("mobile:"+command.event).digest("hex");
     command.text = purpose === "memory" ? "开启记忆" : "授权账本";
