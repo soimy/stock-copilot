@@ -13,6 +13,11 @@ HELP = "发「我的记忆」查看，「偏好 稳健长期」设置偏好，�
 HARNESS = "openclaw-weixin"
 
 
+def safe_root(base):
+    return not (base.parent.is_symlink() or base.is_symlink() or any((base / path).is_symlink() for path in
+                ("memory.sqlite3", "memory", "memory/theses", "memory/journal", "memory/.write.lock")))
+
+
 def command(service, db, actor, proof, verb, ref, event, now):
     session = service.ledgers[actor].session(db, proof)
     if not session:
@@ -40,8 +45,7 @@ def command(service, db, actor, proof, verb, ref, event, now):
         return {"text": OFF}
     # A memory-only user must still be eligible for atomic first-ledger publication.
     base = service.root / "memory-users" / ws.user_id
-    if base.parent.is_symlink() or base.is_symlink() or any((base / path).is_symlink() for path in
-            ("memory.sqlite3", "memory", "memory/theses", "memory/journal", "memory/.write.lock")):
+    if not safe_root(base):
         return {"text": "记忆目录异常，已停止操作。"}
     private_dir(base.parent)
     store = MemoryStore(private_dir(base) / "memory.sqlite3", base / "memory")

@@ -17,7 +17,7 @@ from mcp.client.auth.oauth2 import PKCEParameters
 from mcp.shared.auth import OAuthToken
 from pydantic import BaseModel, Field
 
-from ..auth import save_private_json, workspace
+from ..auth import authorized_write, save_private_json, tool_access, workspace
 from ..config import private_dir
 from .authorization import MCP_URL, MOBILE_CALLBACK, ORIGIN, SCOPE, authorization_url, relay_origin
 
@@ -215,6 +215,9 @@ def manage_broker(grant: Grant | None) -> dict:
 
 def access_token(*, refresh: bool = False) -> str:
     """Caller holds the workspace lock until the complete snapshot has been saved."""
+    access = tool_access.get()
+    if access and not access.valid():
+        raise BrokerError("工作区连接已失效")
     try:
         record = json.loads(token_path().read_text(encoding="utf-8"))
         expires = record["expires_at"]
@@ -226,7 +229,8 @@ def access_token(*, refresh: bool = False) -> str:
                 grant_type="refresh_token",
                 refresh_token=record["refresh_token"],
             )
-            save_private_json(token_path(), record)
+            with authorized_write():
+                save_private_json(token_path(), record)
         return record["access_token"]
     except (OSError, ValueError, KeyError, TypeError):
         raise BrokerError("没有可用的投资账本授权，请执行 stock-copilot broker connect") from None

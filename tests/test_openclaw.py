@@ -140,7 +140,7 @@ def rpc(client, name, token, tool="copilot_status"):
              "params": {"name": tool, "arguments": {}}})
 
 
-def login(client, name="alice", send=bot, *, bridge="wx", gateway_port=None):
+def login(client, name="alice", send=bot, *, bridge="wx", gateway_port=None, scope="portfolio.read memory.read"):
     import re
     from urllib.parse import parse_qs, urlsplit
     from mcp.client.auth.oauth2 import PKCEParameters
@@ -148,6 +148,8 @@ def login(client, name="alice", send=bot, *, bridge="wx", gateway_port=None):
     redirect = "http://127.0.0.1:%s/oauth/mcp/callback" % (gateway_port or (31941 if name == "alice" else 31961))
     registration = {"redirect_uris": [redirect], "token_endpoint_auth_method": "none",
                     "grant_types": ["authorization_code", "refresh_token"]}
+    if scope == "workspace":
+        registration["scope"] = scope
     assert client.post("/register", json=registration).status_code == 401
     assert client.post("/register", json={**registration, "redirect_uris": ["https://example.org"]},
                        headers=proof(name)).status_code == 400
@@ -155,7 +157,7 @@ def login(client, name="alice", send=bot, *, bridge="wx", gateway_port=None):
     pkce = PKCEParameters.generate()
     params = dict(response_type="code", state="test", client_id=cid, resource=RESOURCE,
                   redirect_uri=redirect, code_challenge_method="S256",
-                  code_challenge=pkce.code_challenge, scope="portfolio.read memory.read")
+                  code_challenge=pkce.code_challenge, scope=scope)
     assert "error=access_denied" in client.get(
         "/authorize", params=params, follow_redirects=False
     ).headers["location"]

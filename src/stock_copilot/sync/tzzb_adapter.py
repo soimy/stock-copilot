@@ -14,6 +14,7 @@ import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from ..auth import authorized_write, tool_access
 from ..config import iso_date
 from ..ledger_db import LedgerDatabase, SyncRejected
 from ..market.dossier import canonical_symbol
@@ -313,10 +314,16 @@ def sync_portfolio(
     db: LedgerDatabase, *, confirm_accounts: str | None = None
 ) -> tuple[SyncBatchResult, dict]:
     """Serialize refresh and commit per workspace. Record failures without replacing data."""
+    access = tool_access.get()
+    if access and confirm_accounts:
+        raise BrokerError("账户变化须由本人核对")
     with broker_lock():
+        if access and not access.valid():
+            raise BrokerError("账本授权已失效")
         try:
             batch = _authorized_fetch()
-            report = db.save_batch(batch, confirm_accounts=confirm_accounts)
+            with authorized_write():
+                report = db.save_batch(batch, confirm_accounts=confirm_accounts)
             return batch, report
         except BrokerError as exc:
             message = str(exc)
@@ -325,7 +332,8 @@ def sync_portfolio(
         except sqlite3.Error:
             message = "台账写入失败，原快照未更新。"
         try:
-            report = db.record_failure(message)
+            with authorized_write():
+                report = db.record_failure(message)
         except sqlite3.Error:
             raise BrokerError(f"{message} 同步报告未能保存。") from None
         raise BrokerError(message, report) from None

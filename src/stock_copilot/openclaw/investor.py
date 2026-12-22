@@ -4,9 +4,11 @@ import os
 import secrets
 import stat
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
 
+from mcp.server.auth.provider import AuthorizationParams
 from pydantic import BaseModel, Field, StrictBool, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
@@ -17,7 +19,7 @@ from ..mcp_server import mcp
 from . import weixin_memory, weixin_portfolio
 from .admission import Peer, WeixinSettings, digest
 from .mobile_ledger import VERBS, MobileConfig, MobileLedger, ledger_status
-from .provider import Provider
+from .provider import SCOPES, Provider
 from .server import oauth_app
 from .weixin import Message, Source, WeixinInvites, weixin_actor
 
@@ -125,6 +127,10 @@ class Investor(Provider):
     directory = "openclaw-investor"
     notice = ("连接后，助理可只读访问你的账本和投资记忆，不会下单。"
               "微信只显示脱敏核对信息。同花顺需另行授权。")
+
+    @property
+    def supported_scopes(self):
+        return SCOPES + ["workspace"] if self.settings.contacts else SCOPES
 
     def bind_peers(self):
         settings = self.settings
@@ -251,14 +257,18 @@ class Investor(Provider):
                 "UPDATE consent SET phrase=? WHERE actor=? AND flow=? AND browser=? AND phrase IS NULL "
                 "AND client IS NOT NULL AND code IS NULL AND expires>unixepoch()",
                 (phrase, route.actor, flow, attempt)).rowcount
+            if changed:
+                params = db.execute("SELECT params FROM consent WHERE actor=?", (route.actor,)).fetchone()
+                full = AuthorizationParams.model_validate_json(params[0]).scopes == ["workspace"]
         if not changed:
             return JSONResponse({}, 403)
+        notice = ("连接 Stock-Copilot 工作区后，接通同花顺只读账本即允许助理使用全部投资工具，"
+                  "包括查询持仓和流水、读写投资记忆、复盘及管理盯盘计划。相关数据会交给模型处理。"
+                  "不会向券商下单。可随时断开连接。" if full else self.notice)
         if request.headers.get("x-stock-guided") == "1":
-            notice = ("要连接 Stock-Copilot 的独立工作区吗？投资记忆和同花顺只读账本分别征求同意，不会下单。"
-                      if self.settings.contacts else self.notice)
             return JSONResponse({"text": notice + "\n同意连接请在 5 分钟内回复「确认」，或回复「取消」。",
                                  "connectAction": phrase})
-        return JSONResponse({"text": f"{self.notice}\n可发「取消连接」。同意请在 5 分钟内单独发送最后一行。\n确认连接 {phrase}"})
+        return JSONResponse({"text": f"{notice}\n可发「取消连接」。同意请在 5 分钟内单独发送最后一行。\n确认连接 {phrase}"})
 
     async def direct(self, request):
         route = self.trusted(request)
@@ -310,6 +320,10 @@ class Investor(Provider):
                 attempt = secrets.token_urlsafe(32)
                 db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), actor))
                 return {"connect": attempt}
+            if verb in weixin_portfolio.VERBS or verb in weixin_memory.VERBS:
+                session = self.ledgers[actor].session(db, proof)
+                if session and self.family_scopes(db, actor, session[1]) == ["workspace"]:
+                    return {"text": "账本与投资记忆随工作区一起启用。请直接提问，或断开整个连接。"}
             if verb in weixin_portfolio.VERBS:
                 if not weixin_portfolio.available(self.settings, actor):
                     return {"text": "账本分析暂未开放。"}
@@ -336,16 +350,48 @@ def create_investor_app(settings: InvestorSettings, port: int):
     service = Investor(settings, f"http://127.0.0.1:{port}")
 
     def access_for(ws, actor, proof):
+        cache = service.root / "market-cache" / ws.user_id
+        memory = service.root / "memory-users" / ws.user_id
+
+        def state(db):
+            row = db.execute(
+                "SELECT family FROM grants JOIN applications USING(actor) "
+                "WHERE actor=? AND uid=? AND access=? AND status='approved' "
+                "AND expires>unixepoch() AND deadline>unixepoch()", (actor, ws.user_id, proof)).fetchone()
+            if not row or service.workspace_for(ws.user_id) != ws or cache.is_symlink() or cache.parent.is_symlink():
+                return None
+            connected = service.family_scopes(db, actor, row["family"]) == ["workspace"]
+            ready = (connected and weixin_portfolio.available(settings, actor)
+                     and weixin_portfolio.files_ok(ws) and weixin_memory.safe_root(memory))
+            return connected, ready
+
+        with service.db() as db:
+            initial = state(db)
+
+        def valid():
+            with service.db() as db:
+                return initial is not None and initial == state(db)
+
+        @contextmanager
+        def write_guard():
+            # Hold the authorization lock only over the local commit.
+            with service.db() as db:
+                if initial != (True, True) or state(db) != initial:
+                    raise AuthError("工作区连接已失效")
+                yield
+
+        connected, ready = initial or (False, False)
+
         def status():
             service.check_connection()
             return {"mode": ws.mode, "environment": "weixin", "connected": True,
+                    "workspace_access": connected, "ready": ready,
                     "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(ws, settings.mobile))}
 
-        # Public feeds must not create a ledger directory before first enrollment.
-        cache = service.root / "market-cache" / ws.user_id
-        return ToolAccess(frozenset({"copilot_status", "copilot_get_flash"}),
-                          lambda: service.resolve_proof(actor, proof) == ws and not (
-                              cache.is_symlink() or cache.parent.is_symlink()), status, cache)
+        # Public queries must not create a directory before atomic first enrollment.
+        public = frozenset({"copilot_status", "copilot_get_flash", "copilot_get_stock_dossiers",
+                            "copilot_get_intraday_pulse"})
+        return ToolAccess(None if ready else public, valid, status, cache, memory if ready else None, write_guard)
 
     endpoints = [Route("/weixin", service.direct, methods=["POST"])]
     if settings.contacts:

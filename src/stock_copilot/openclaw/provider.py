@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS grants(
     actor TEXT PRIMARY KEY, client TEXT NOT NULL, family TEXT UNIQUE,
     access TEXT UNIQUE, expires INTEGER, refresh TEXT UNIQUE, deadline INTEGER
 );
+CREATE TABLE IF NOT EXISTS workspace_grants(
+    actor TEXT PRIMARY KEY, family TEXT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS used_refresh(
     token TEXT PRIMARY KEY, family TEXT, deadline INTEGER
 );
@@ -49,6 +52,7 @@ class Provider(Admission):
     notice = "允许当前测试网关读取合成账本和投资记忆。不会下单。"
     command_prefix = "/stock "
     users_directory = "users"
+    supported_scopes = SCOPES
 
     def __init__(self, settings, origin):
         super().__init__(settings)
@@ -155,7 +159,9 @@ class Provider(Admission):
         if (not peer or not params.state or len(params.state) > 512
                 or not re.fullmatch(r"[\w-]{43}", params.code_challenge, re.ASCII)
                 or not params.redirect_uri_provided_explicitly
-                or params.resource != self.resource or set(params.scopes or []) != set(SCOPES)):
+                or params.resource != self.resource or not (
+                    set(params.scopes or []) == set(SCOPES) or
+                    (params.scopes == ["workspace"] and "workspace" in self.supported_scopes))):
             raise AuthorizeError("invalid_request")
         flow = secrets.token_urlsafe(32)
         with self.db() as db:
@@ -219,6 +225,11 @@ class Provider(Admission):
             return AuthorizationCode(code=authorization_code, client_id=client.client_id,
                                      expires_at=row["expires"], **params.model_dump(exclude={"state"}))
 
+    @staticmethod
+    def family_scopes(db, actor, family):
+        row = db.execute("SELECT 1 FROM workspace_grants WHERE actor=? AND family=?", (actor, family)).fetchone()
+        return ["workspace"] if row else SCOPES
+
     def issue(self, db, client, family, deadline):
         name = transport.get().name
         if not db.execute("SELECT 1 FROM applications WHERE actor=? AND status='approved'",
@@ -229,14 +240,18 @@ class Provider(Admission):
                    (name, client.client_id, family, digest(access), int(time.time()) + 900,
                     digest(refresh), deadline))
         return OAuthToken(access_token=access, refresh_token=refresh, token_type="Bearer",
-                          expires_in=900, scope=" ".join(SCOPES))
+                          expires_in=900, scope=" ".join(self.family_scopes(db, name, family)))
 
     async def exchange_authorization_code(self, client, authorization_code):
         with self.db() as db:
             if db.execute("DELETE FROM consent WHERE code=? AND client=? AND actor=? AND expires>?",
                           (digest(authorization_code.code), client.client_id, transport.get().name,
                            time.time())).rowcount:
-                result = self.issue(db, client, secrets.token_hex(16), int(time.time()) + 7*86400)
+                family = secrets.token_hex(16)
+                if authorization_code.scopes == ["workspace"] and "workspace" in self.supported_scopes:
+                    db.execute("INSERT OR REPLACE INTO workspace_grants VALUES(?,?)",
+                               (transport.get().name, family))
+                result = self.issue(db, client, family, int(time.time()) + 7*86400)
                 if result:
                     return result
         raise TokenError("invalid_grant")
@@ -249,7 +264,8 @@ class Provider(Admission):
             if not row:
                 self.revoke_replayed(db, client, token)
                 return None
-            return RefreshToken(token=refresh_token, client_id=client.client_id, scopes=SCOPES,
+            scopes = self.family_scopes(db, row["actor"], row["family"])
+            return RefreshToken(token=refresh_token, client_id=client.client_id, scopes=scopes,
                                 expires_at=row["deadline"], resource=self.resource)
 
     def revoke_replayed(self, db, client, token):
@@ -258,7 +274,7 @@ class Provider(Admission):
                    (transport.get().name, client.client_id, token))
 
     async def exchange_refresh_token(self, client, refresh_token, scopes):
-        if set(scopes) != set(SCOPES):
+        if set(scopes) != set(refresh_token.scopes) or not set(scopes) <= set(self.supported_scopes):
             raise TokenError("invalid_scope")
         token = digest(refresh_token.token)
         with self.db() as db:
@@ -266,6 +282,8 @@ class Provider(Admission):
             row = db.execute("SELECT * FROM grants WHERE actor=? AND client=? AND refresh=? AND deadline>?",
                              (transport.get().name, client.client_id, token, time.time())).fetchone()
             if row:
+                if set(scopes) != set(self.family_scopes(db, row["actor"], row["family"])):
+                    raise TokenError("invalid_scope")
                 db.execute("INSERT INTO used_refresh VALUES(?,?,?)", (token, row["family"], row["deadline"]))
                 result = self.issue(db, client, row["family"], row["deadline"])
                 if result:

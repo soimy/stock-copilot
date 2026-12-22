@@ -50,6 +50,7 @@ class Pending:
     ticket: str = ""
     action: str = ""
     analysis: bool = False
+    workspace_access: bool = False
     job: asyncio.Task | None = None
     record: dict | None = None
     batch: SyncBatchResult | None = None
@@ -74,7 +75,9 @@ def summary(flow, guided=False):
     if not position_freshness(flow.report)["positions_recent"]:
         lines.append("券商时间滞后或未知，不能当作当前持仓。")
     if guided:
-        if flow.analysis:
+        if flow.workspace_access:
+            lines.append("保存后工作区自动启用全部工具，包括账本分析和投资记忆。信息可交给模型处理。")
+        elif flow.analysis:
             lines.append(weixin_portfolio.CONSENT)
         lines.append("以上全是你的账户吗？\n回复「确认」保存只读授权和账本。不确定请回复「取消」。")
         return {"text": "\n".join(lines), "action": flow.action}
@@ -263,6 +266,8 @@ class MobileLedger:
                     publish(flow, lambda: self.session(db, proof) == session)
                 except Exception:
                     return "首次保存未完成，未替换已有数据。请重新发「授权账本」。"
+                if flow.workspace_access:
+                    return f"已核验并保存 {flow.batch.snapshot_date} 首批账本，工作区已就绪。可以直接询问持仓和投资记忆。"
                 if flow.analysis and guided:
                     weixin_portfolio.enable(db, self.actor, family)
                     return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。发「我的持仓」或「今日流水」可重新同步。"
@@ -281,6 +286,8 @@ class MobileLedger:
         if flow.job:
             return "正在读取账本，完成后会通知你。" if guided else self.checking()
         if flow.action:
+            with self.service.db() as db:
+                flow.workspace_access = self.service.family_scopes(db, self.actor, family) == ["workspace"]
             flow.analysis = bool(guided and weixin_portfolio.available(self.service.settings, self.actor))
             return summary(flow, guided)
         if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):

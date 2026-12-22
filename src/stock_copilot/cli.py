@@ -224,11 +224,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
-    svc = CopilotContextService()
-    ctx = svc.get_portfolio_context(
+    from .mcp_server import copilot_get_daily_brief
+
+    ctx = copilot_get_daily_brief(
         snapshot_date=args.date,
         sync_first=args.sync,
         recent_journal_limit=args.journal_limit,
+        redact_identifiers=args.redact_identifiers,
     )
     print(json.dumps(ctx, ensure_ascii=False, indent=2))
     return 0 if "error" not in ctx else 1
@@ -464,6 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_brief.add_argument("--sync", action="store_true", help="拉取前先执行一次投资账本 MCP 同步")
     p_brief.add_argument("--date", type=str, default=None, help="指定快照日期 YYYY-MM-DD")
+    p_brief.add_argument("--redact-identifiers", action="store_true", help="隐藏结构化账户标识，保留金额和持仓关系")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
     sub.add_parser("risk", help="按最新完整快照权重估算组合风险")

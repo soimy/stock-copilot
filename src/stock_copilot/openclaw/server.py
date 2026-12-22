@@ -58,7 +58,7 @@ def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route], *, a
     origin = service.origin
     urls = AuthSettings(issuer_url=origin, resource_server_url=service.resource,
                         validate_token_resource=True)
-    registration = ClientRegistrationOptions(enabled=True, valid_scopes=SCOPES, default_scopes=SCOPES)
+    registration = ClientRegistrationOptions(enabled=True, valid_scopes=service.supported_scopes, default_scopes=SCOPES)
     routes = create_auth_routes(service, urls.issuer_url, client_registration_options=registration)
     # The SDK default advertises only confidential client methods. OpenClaw uses public PKCE.
     metadata = build_metadata(urls.issuer_url, None, registration, RevocationOptions())
@@ -73,7 +73,7 @@ def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route], *, a
         Route("/consent", service.consent, methods=["GET", "POST"]),
         Route("/.well-known/oauth-authorization-server", discovery),
         *[r for r in routes if r.path != "/.well-known/oauth-authorization-server"],
-        *create_protected_resource_routes(urls.resource_server_url, [urls.issuer_url], SCOPES),
+        *create_protected_resource_routes(urls.resource_server_url, [urls.issuer_url], service.supported_scopes),
     ])
     app.router.redirect_slashes = False
     challenge = f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp"'

@@ -17,9 +17,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictInt
 
-from .auth import credentials, local_workspace, tool_access, workspace
+from .auth import authorized_write, credentials, local_workspace, tool_access, workspace
 from .config import iso_date
-from .context_builder import CopilotContextService
+from .context_builder import CopilotContextService, portfolio_result
 from .executions import record_memo
 from .ledger_db import LedgerDatabase
 from .market.alerts import flash, scan
@@ -41,11 +41,13 @@ class PortfolioMCPServer(MCPServer):
         access = tool_access.get()
         if access is None:
             return tools
-        return [t for t in tools if t.name in access.tools] if access.valid() else []
+        if not access.valid():
+            return []
+        return tools if access.tools is None else [t for t in tools if t.name in access.tools]
 
     async def call_tool(self, name, arguments, context=None):
         access = tool_access.get()
-        if access is not None and (name not in access.tools or not access.valid()):
+        if access and ((access.tools is not None and name not in access.tools) or not access.valid()):
             raise ToolError("当前工作区未授权此操作")
         if tool := self._tool_manager.get_tool(name):
             if arguments.keys() - tool.parameters.get("properties", {}).keys():
@@ -93,14 +95,15 @@ def _service() -> CopilotContextService:
 )
 def copilot_status() -> dict[str, Any]:
     ws = workspace()
-    if access := tool_access.get():
-        return access.status()
-    return {
-        "mode": ws.mode,
-        "user_id": ws.user_id,
+    access = tool_access.get()
+    status = access.status() if access else {}
+    if access and access.tools is not None:
+        return status
+    return portfolio_result({
+        **status, "mode": ws.mode, "user_id": ws.user_id,
         "broker_credentials_saved": token_path().is_file(),
         **LedgerDatabase().sync_status(),
-    }
+    })
 
 
 @mcp.tool(
@@ -109,31 +112,34 @@ def copilot_status() -> dict[str, Any]:
 )
 def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any]:
     try:
-        return _service().get_portfolio_context(sync_first=True, confirm_accounts=confirm_accounts)
+        result = _service().get_portfolio_context(sync_first=True, confirm_accounts=confirm_accounts)
     except BrokerError as exc:
-        return exc.as_result()
+        result = exc.as_result()
+    return portfolio_result(result)
 
 
 @mcp.tool(
     name="copilot_get_daily_brief",
     description=(
         "【每次会话必调入口】获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
-        "当日买卖流水、持久化的投资人画像、个股逻辑卡与最近沟通决策历史。"
+        "当日买卖流水及已授权的投资记忆。redact_identifiers 隐藏结构化账户标识，不清理自由文本。"
     ),
 )
 def copilot_get_daily_brief(
     sync_first: bool = False,
     snapshot_date: str | None = None,
     recent_journal_limit: int = 8,
+    redact_identifiers: bool = False,
 ) -> dict[str, Any]:
     try:
-        return _service().get_portfolio_context(
+        result = _service().get_portfolio_context(
             snapshot_date=snapshot_date,
             sync_first=sync_first,
             recent_journal_limit=recent_journal_limit,
         )
     except BrokerError as exc:
-        return exc.as_result()
+        result = exc.as_result()
+    return portfolio_result(result, redact_identifiers)
 
 
 @mcp.tool(
@@ -155,17 +161,17 @@ def copilot_get_stock_dossiers(
         if symbols.strip().upper() in ("", "ALL")
         else [s.strip() for s in symbols.split(",") if s.strip()]
     )
-    return _service().get_stock_dossiers(
+    return portfolio_result(_service().get_stock_dossiers(
         symbols=sym_list,
         snapshot_date=snapshot_date,
         force_refresh_market=force_refresh_market,
         include_web_search=include_web_search,
-    )
+    ))
 
 
 @mcp.tool(description="最新完整快照按总资产固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。不代表实际账户收益。")
 def copilot_get_portfolio_risk() -> dict[str, Any]:
-    return portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0))
+    return portfolio_result(portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0)))
 
 
 @mcp.tool(description="只读复盘最近1至200轮决策后5/20/60日表现、相对沪深300的超额及本地同向流水。无流水不能推断未成交。")
@@ -177,20 +183,22 @@ def copilot_get_decision_review(symbol: str = "", limit: int = 50) -> dict[str, 
 def copilot_get_intraday_pulse(
     symbols: str = "ALL", include_market_breadth: bool = True,
 ) -> dict[str, Any]:
-    return _service().get_intraday_pulse(symbols, include_market_breadth)
+    return portfolio_result(_service().get_intraday_pulse(symbols, include_market_breadth))
 
 
 @mcp.tool(description="仅按用户明确要求在本地登记挂单或已成交备忘，不向券商提交委托。字段 ref/account_key/symbol/direction(BUY或SELL)/state(PENDING或FILLED)/shares/price。以 resolve 指定编号手动核销。")
 def copilot_execution_memo(memo: dict[str, Any]) -> dict[str, Any]:
-    return record_memo(LedgerDatabase(), memo)
+    with authorized_write():
+        return record_memo(LedgerDatabase(), memo)
 
 
 @mcp.tool(description="只读查询日期区间内可识别的买卖流水，不修改持仓或交易历史。local 只查询已保存日期。")
 def copilot_get_trades(start: str, end: str, local: bool = False) -> dict[str, Any]:
     try:
-        return trade_history(start, end, local)
+        result = trade_history(start, end, local)
     except BrokerError as exc:
-        return exc.as_result()
+        result = exc.as_result()
+    return portfolio_result(result)
 
 
 @mcp.tool(description="按逗号分隔关键词过滤最近的财联社电报，内容仅供核实。")

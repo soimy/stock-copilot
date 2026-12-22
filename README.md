@@ -91,6 +91,8 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `memory record-turn --stdin` | `memory_record_turn` | 记录决策 |
 | `search` / `fetch-url` | `copilot_web_search` / `copilot_fetch_url` | 可选的第三方搜索与正文抓取，见 [.env.example](.env.example) |
 
+使用 `brief --redact-identifiers` 或 `copilot_get_daily_brief(redact_identifiers=true)` 可将结构化账户标识和显示名替换为本次结果内一致的别名。金额、持仓、合并权重和流水仍可见。别名不能跨请求追踪，自由文本中的个人信息需另行核对。接入完整工作区后，账本和投资记忆一起可用。某个账户缺少资产、市值或现金时，对应合计为 `null`。
+
 读取历史快照用 `brief --date YYYY-MM-DD` 或 `dossier ALL --date YYYY-MM-DD`。日期只选择本地持仓快照，行情仍按查询时点获取。实时同步不接受日期，`brief --sync` 也不能加 `--date`。
 
 ## 风险与决策复盘

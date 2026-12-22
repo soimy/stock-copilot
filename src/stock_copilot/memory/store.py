@@ -21,7 +21,7 @@ from typing import Any, Callable, Literal
 from filelock import FileLock
 from pydantic import BaseModel, Field
 
-from ..auth import workspace
+from ..auth import authorized_write, workspace
 from ..config import iso_date, private_dir
 from ..market.dossier import canonical_symbol, classify_asset_type
 
@@ -163,7 +163,7 @@ def _serialized_write(method):
     """Serialize read-modify-write and mirror output within one workspace only."""
     @wraps(method)
     def write(self, *args, **kwargs):
-        with self._write_lock:
+        with authorized_write(), self._write_lock:
             return method(self, *args, **kwargs)
 
     return write
@@ -306,6 +306,13 @@ class MemoryStore:
         self, payload: dict[str, Any], harness: str = "agent", *,
         _on_write: Callable[[sqlite3.Connection], None] | None = None,
     ) -> StockThesisCard:
+        return self._upsert_thesis(payload, harness, _on_write=_on_write)
+
+    def _upsert_thesis(
+        self, payload: dict[str, Any], harness: str, *,
+        _on_write: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> StockThesisCard:
+        """Caller holds the workspace lock and authorization transaction."""
         if not payload.get("symbol"):
             raise ValueError("upsert_thesis 缺少必填字段 `symbol`")
         sym = canonical_symbol(str(payload["symbol"]))
@@ -485,7 +492,7 @@ class MemoryStore:
                     else (existing_card.status if existing_card else "HOLDING")
                 )
                 plan_str = f"[{rec.session_date} {d.verdict}] {d.trigger_condition} ({d.rationale})".strip()
-                self.upsert_thesis(
+                self._upsert_thesis(
                     {
                         "symbol": d.symbol,
                         "name": d.name or (existing_card.name if existing_card else ""),
