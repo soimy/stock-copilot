@@ -54,11 +54,11 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
   const [connection,brief]=factory(host);
   const send=async (Body,extra={})=>{
     let text;
-    await hooks.reply_dispatch({sendPolicy:"allow",ctx:{Provider:channel,AccountId:account,From:sender,To:sender,
+    const result=await hooks.reply_dispatch({sendPolicy:"allow",ctx:{Provider:channel,AccountId:account,From:sender,To:sender,
       ChatType:"direct",OriginatingChannel:channel,OriginatingTo:sender,Timestamp:Date.now()+100,Body,
       SessionKey:sessionKey,MessageSidFull:"evt",...extra}},
       {cfg,dispatcher:{sendFinalReply(msg){text=msg.text;return true;},getQueuedCounts(){return {};}}});
-    return text;
+    return result?.handled ? text ?? "handled" : undefined;
   };
   const args={sync_first:true,redact_identifiers:true}, full={accounts:["a".repeat(4000)],total_cash_cny:0};
   const fetch=t.mock.method(globalThis,"fetch",async(url,opts)=>{
@@ -77,8 +77,8 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
     return Response.json({result:{structuredContent:full}});
   });
   const run=async(tool,args)=>JSON.parse((await tool.execute("id",args)).content[0].text);
-  assert.equal(await send("我的持仓"),undefined);
-  assert.equal(await send("帮我接入账本"),undefined);
+  for (const body of ["我的持仓","帮我接入账本","好啊","确认","暂时不用","取消"])
+    assert.equal(await send(body),undefined);
   assert.equal(fetch.mock.callCount(),0);
   assert.deepEqual(await run(brief,args),full);
   assert.ok((await run(connection,{action:"connect"})).error);
@@ -87,11 +87,14 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
   assert.deepEqual(await run(connection,{}),{state:"pending",step:"unlink",host_action:null});
   assert.equal(prompts[0].text,"核对断开");
   assert.equal(prompts[0].to,sender);
+  assert.equal(await send("好啊"),undefined);
+  assert.match(await send("确认",{Timestamp:Date.now()-1000}),/没有可确认/);
   assert.match(await send("确认",{ReplyToId:"ref"}),/单独回复/);
   assert.match(await send("确认解绑 ffffffffffff"),/勿发送/);
   assert.equal(confirmed,false);
   assert.equal(await send("确认"),"已断开");
   assert.equal(confirmed,true);
+  assert.equal(await send("确认"),undefined);
   changed=true;
   assert.ok((await run(brief,args)).error);
   const count=fetch.mock.callCount();

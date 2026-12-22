@@ -15,7 +15,9 @@
 
 ## 本人已有账本的统一工具试点
 
-管理员启用统一工具后，预先登记的本人只需在原私聊说“帮我接入投资账本”。请看清助理发来的工作区说明，同意时单独回复“确认”，也可以回复“取消”。旧只读连接升级需要这一次确认。已有同花顺只读账本直接复用，不用重新扫码。**接通后可使用全部投资工具，包括持仓、流水、记忆读写和盯盘计划，无需再分别开通。** 助理可将相关信息交给模型处理，不能向券商下单。
+管理员启用统一工具后，预先登记的本人可以直接在原私聊问自己的仓位或资产。尚未接入时，助理会主动问是否现在接入，按自己的习惯回答即可。也可以直接提出接入或重连。无需记住指令。
+
+同意接入后，请看清单独送达的工作区说明，同意授权时单独回复“确认”，也可以回复“取消”。旧只读连接升级需要这一次确认。已有同花顺只读账本直接复用，不用重新扫码。**接通后可使用全部投资工具，包括持仓、流水、记忆读写和盯盘计划，无需再分别开通。** 助理可将相关信息交给模型处理，不能向券商下单。
 
 - 可以问“我有多少总资产、可用资金和持仓市值，数据是什么时候的？”现金按同花顺可用资金口径。也可以问“还记得我以前的投资偏好吗？”
 - 若账户减少或替换，先核对助理单独发来的差异。确认后才重新同步，不确定就取消。旧快照不能当作最新持仓。
@@ -78,9 +80,9 @@
 
 ## 微信股票助手的提示词
 
-公开行情和可选记忆启用后，为专用助理配置[日常提示词](../integrations/openclaw/weixin-assistant/)。提示词兼容[仅本人已有账本试点](dev/2026-12-22-weixin-contacts.md#仅本人已有账本试点)，不会授予查询权限。普通好友和未授权用户均不得凭历史对话推断持仓。
+[工作区提示词](../integrations/openclaw/weixin-assistant/)只负责让股票助手加载[仓库技能](../.agents/skills/stock-copilot/SKILL.md)。工具目录、调用示例和接入对话统一维护在技能中。实际可调用的工具由当前会话与服务授权决定。
 
-1. 核实 `agents.entries.stock-copilot.workspace` 独立且归当前用户所有。按照 [OpenClaw 工作区说明](https://docs.openclaw.ai/concepts/agent-workspace)，先备份配置与原工作区文件。如有自定义内容，逐项合并并保留原有偏好和安全边界。
-2. 将 `instructions.md` 作为该助理工作区的 `AGENTS.md`，同时更新 `SOUL.md` 和 `IDENTITY.md`，保留 `USER.md`。不要修改仓库根目录的 `AGENTS.md`、默认助理或历史测试服务。
-3. 用 `openclaw config patch --file integrations/openclaw/weixin-assistant/agent.patch.json --dry-run` 校验简介、主题和示例问题，确认只影响股票助理后去掉 `--dry-run` 应用。核对工具权限、微信路由和其他配置未变。
-4. 既有会话可能保留原系统消息，并收到替换旧段落的提示更新。分别验证已有和新会话。问大盘时应按真实返回注明时间。问「帮我筛选一下7天内有3个涨停板的股票」时应说明缺少全市场筛选，不应编造名单、宣称仅有模拟数据或反复询问筛选口径。不要为刷新提示词删除私聊历史。
+1. 核实 `agents.entries.stock-copilot.workspace` 是专用工作区，备份配置和现有文件。保留 `USER.md`、微信绑定及私聊历史。
+2. 将 `instructions.md` 安装为工作区 `AGENTS.md`，更新 `SOUL.md` 和 `IDENTITY.md`。将仓库 `.agents/skills/stock-copilot/SKILL.md` 原样安装为工作区 `skills/stock-copilot/SKILL.md`。更新技能时一并同步，仅复制技能目录所需文件。
+3. 合并 `agent.patch.json`，仅给股票助手选择 `stock-copilot` 技能，在其 `tools.alsoAllow` 保留现有工具并追加 `skills_read`。全局禁用优先于单个助手的允许列表。若 `group:openclaw` 包含 `skills_read`，按安装版本核对组成员，仅为技能读取移除冲突，保留其余禁用项。升级时复查，不要为读技能授予通用文件读取或终端权限。
+4. 用 `openclaw config validate --json` 和 `openclaw skills list --agent stock-copilot --eligible --json` 核实配置及技能可见性。在隔离会话用 `skills_read({"name":"stock-copilot"})` 验证能读取完整技能。真人验收先问仓位，未连接时应主动询问，回答“好啊”后才发起接入。单独送达的授权提示仍由本人确认。

@@ -91,12 +91,14 @@ export default {
         return reply("请勿转发核验内容。如需确认，请在原私聊单独发送完整指令，不要引用其他消息。");
       if (workspace && ctx.AccountId && ctx.From && (ordinary || investor)) {
         try {
-          if (workspace.match(ctx)) {
+          const pin = workspace.match(ctx);
+          if (pin) {
             if (!verifiedDirect(ctx) || Math.abs(ctx.Timestamp-Date.now()) > 60000)
               return reply("无法验证原微信私聊或消息已过期。");
             if (sensitive(body)) return reply("请勿发送核验内容。请在原私聊直接回复「确认」或「取消」。");
             if (body !== "确认" && body !== "取消") return;
             if (!plain) return reply("请在原私聊单独回复，勿引用或转发。");
+            if (!workspace.pending(ctx,pin)) return;
             const notice = await workspace.reply(ctx,host.cfg);
             return notice === undefined ? {handled:true,queuedFinal:false,counts:host.dispatcher.getQueuedCounts()} : reply(notice);
           }

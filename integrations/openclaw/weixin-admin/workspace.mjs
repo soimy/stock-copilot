@@ -49,6 +49,7 @@ export function createWorkspace(api, owner) {
 
   return {
     match,
+    pending:onboard.pending,
     names:registry.map(t=>t.name),
     reply(ctx,cfg) {
       return interaction(ctx,()=>cfg).run();
