@@ -36,7 +36,7 @@
    }
    ```
 3. 仅适用于原来所有工具关闭、只有 `main` 和 `stock-copilot` 的网关。全局保留 `tools.profile=minimal`，禁用提权、工具搜索、跨助理调用和文件访问。给 `main` 保留 `tools.deny=["*"]`，给 `stock-copilot` 设置 `tools.alsoAllow=["stock_market"]`。全局 `deny=["*"]` 会阻止这项工具，在同一次配置变更中替换为 `["group:openclaw","session_status","gateway","message","presence"]`。保留其余设置。其他部署需单独验证[工具权限](https://docs.openclaw.ai/gateway/config-tools/tool-policy)，切勿直接覆盖原配置。
-4. 用 `openclaw config patch --file <补丁文件> --dry-run` 校验，确认数组包含原有项目后再应用。重载后执行 `openclaw config validate` 和 `openclaw channels status --channel openclaw-weixin --probe`。确认默认助理无工具、股票助理微信私聊仅有 `stock_market`。若权限不符，恢复备份并重载。升级后重新核对。
-5. 让好友在原私聊查询大盘，确认回复带数据时间。核对专属缓存更新即可，无需收集聊天正文。插件按机器人与原发件人隔离缓存，位于网关状态目录下的 `stock-weixin-market/`。仅允许精确的配对用户或显式名单成员，授权账本另见[微信账本](mobile-ledger.md)。
+4. 用 `openclaw config patch --file <补丁文件> --dry-run` 校验，确认数组包含原有项目后再应用。若热重载未识别新插件，用 `openclaw gateway restart --safe` 等待任务结束后重启。执行 `openclaw config validate` 和 `openclaw channels status --channel openclaw-weixin --probe`。检查默认助理禁用工具、股票助理微信私聊仅启用 `stock_market` 的配置。若权限不符，恢复备份并重载。升级后重新核对。
+5. 让好友在原私聊查询大盘，确认回复带数据时间。Codex 会话的工具预览可能为空，要结合实际调用判断。核对专属缓存更新即可，无需收集聊天正文。插件按机器人与原发件人隔离缓存，位于网关状态目录下的 `stock-weixin-market/`。仅允许精确的配对用户或显式名单成员，授权账本另见[微信账本](mobile-ledger.md)。
 
 行情进程只接收固定查询类型、证券代码或本地筛选关键词。行情源会收到请求的证券代码。插件不发送微信身份或私聊原文给行情源，不提供网页抓取、通用搜索或券商凭证。详细研究可能使用 30 分钟内的缓存。安装中已有应用环境文件或 efinance 共享搜索缓存时，进程会拒绝启动。
