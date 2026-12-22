@@ -67,7 +67,7 @@ def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route], *, a
     async def discovery(request):
         return JSONResponse(metadata.model_dump(mode="json", exclude_none=True))
 
-    app = server.streamable_http_app(stateless_http=True, json_response=True)
+    app = server.streamable_http_app(stateless_http=True, json_response=True, max_request_body_size=1024 * 1024)
     app.routes.extend([
         *endpoints,
         Route("/consent", service.consent, methods=["GET", "POST"]),
@@ -149,4 +149,11 @@ def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route], *, a
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     app.add_middleware(BaseHTTPMiddleware, dispatch=privacy)
-    return RequestBodyLimitMiddleware(app, max_body_size=4096)
+    small = RequestBodyLimitMiddleware(app, max_body_size=4096)
+
+    async def limited(scope, receive, send):
+        # Use the common MCP limit for tool arguments, keeping consent and bridge requests small.
+        target = app if access_for and scope.get("path") == "/mcp" else small
+        await target(scope, receive, send)
+
+    return limited

@@ -182,7 +182,7 @@ def test_one_connection_grants_full_registry_after_broker(pilot, monkeypatch):
     assert call(p, "memory_update_profile", notes="模拟偏好")["status"] == "saved"
     assert call(p, "memory_query")["investor_profile"]["notes"] == "模拟偏好"
     call(p, "memory_upsert_thesis", symbol="510300", status="WATCHING")
-    turn = call(p, "memory_record_turn", user_input_summary="模拟提问", discussion_and_rationale="模拟回答",
+    turn = call(p, "memory_record_turn", user_input_summary="模拟提问", discussion_and_rationale="模拟回答" * 500,
                 decisions=[{"symbol": "510300", "rationale": "模拟理由"}])
     saved = call(p, "memory_query")
     assert saved["decision_journal"][0]["turn_id"] == turn["turn_id"]

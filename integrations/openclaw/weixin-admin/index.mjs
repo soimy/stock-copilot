@@ -5,6 +5,7 @@ import {isAbsolute} from "node:path";
 import {createWeixinInvites, pairedSender, verifiedDirect} from "../weixin.mjs";
 import {acceptedContact, investorCommand, investorReply, memoryCommand, portfolioCommand} from "./investor.mjs";
 import {registerPersonal} from "./personal.mjs";
+import {createWorkspace} from "./workspace.mjs";
 import {createPhoneDrill, drillCommand} from "./drill.mjs";
 import {createOnboarding, onboardingCommand} from "./onboarding.mjs";
 
@@ -55,8 +56,14 @@ export default {
   id: "stock-weixin-admin",
   name: "Stock-Copilot Weixin administrator",
   register(api) {
+    const readInvestor = () => load(api.pluginConfig.investorFile);
+    const workspace = api.pluginConfig?.personal === true && api.pluginConfig.workspace === true &&
+      createWorkspace(api, ctx => {
+        const file = readInvestor();
+        if (route(file,true,ctx)?.name === "stock-investor") return file;
+      });
     const personal = api.pluginConfig?.personal === true &&
-      registerPersonal(api, () => load(api.pluginConfig.investorFile), portfolioAllowed);
+      registerPersonal(api, readInvestor, portfolioAllowed, workspace || undefined);
     const rehearse = createPhoneDrill();
     const onboard = createOnboarding();
     api.on("reply_dispatch", async (event, host) => {
@@ -70,7 +77,6 @@ export default {
         !ctx.ForwardedFrom && event.sendPolicy === "allow";
       const ordinary = !investor && !drill && !enabled.has(body) && !reserved.test(body);
       const internal = /^(?:自动摘要|确认记忆|确认分析|确认变更|取消变更|账本分析$)/u.test(body);
-      if (personal) await personal(ctx,host.cfg,event.runId,ordinary && plain && !internal && !sensitiveUrl.test(body) && !sensitive(body));
       const reply = text => {
         const queuedFinal = event.sendPolicy === "allow" && host.dispatcher.sendFinalReply({text});
         return {handled: true, queuedFinal, counts: host.dispatcher.getQueuedCounts()};
@@ -83,6 +89,22 @@ export default {
         return reply("请勿单发数字或短信验证码。请从结果页复制整条指令，发回原私聊。查日期请写明问题。");
       if ((!investor && !drill && !reserved.test(body) && sensitive(body)) || quoted.some(sensitive))
         return reply("请勿转发核验内容。如需确认，请在原私聊单独发送完整指令，不要引用其他消息。");
+      if (workspace && ctx.AccountId && ctx.From && (ordinary || investor)) {
+        try {
+          if (workspace.match(ctx)) {
+            if (!verifiedDirect(ctx) || Math.abs(ctx.Timestamp-Date.now()) > 60000)
+              return reply("无法验证原微信私聊或消息已过期。");
+            if (sensitive(body)) return reply("请勿发送核验内容。请在原私聊直接回复「确认」或「取消」。");
+            if (body !== "确认" && body !== "取消") return;
+            if (!plain) return reply("请在原私聊单独回复，勿引用或转发。");
+            const notice = await workspace.reply(ctx,host.cfg);
+            return notice === undefined ? {handled:true,queuedFinal:false,counts:host.dispatcher.getQueuedCounts()} : reply(notice);
+          }
+        } catch {
+          return reply("无法核实投资连接，请稍后重试。");
+        }
+      }
+      if (personal) await personal(ctx,host.cfg,event.runId,ordinary && plain);
       if (ordinary) return;
       let text = "仅限已登记的微信私聊。";
       try {

@@ -11,7 +11,7 @@ export const investorCommand = new RegExp(portfolioCommand.source + "|" + memory
 async function post(url, headers, data, timeout=10000) {
   const response = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json", ...headers},
     body:JSON.stringify(data), redirect:"error", signal:AbortSignal.timeout(timeout)});
-  if (!response.ok) throw Error("Investor service unavailable");
+  if (!response.ok) throw Object.assign(Error("Investor service unavailable"), {status:response.status});
   return response.json();
 }
 
@@ -35,7 +35,7 @@ export async function acceptedContact(ctx, file, runtime, lookup="") {
   if (match) return {port,gatewayPort,identityModule,oauthModule,secret:match.secret,name:match.name,...(lookup ? {epoch} : {})};
 }
 
-export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger") {
+function settings(pin,cfg) {
   const name = pin.name ?? "stock-investor", server = cfg.mcp?.servers?.[name];
   const origin = "http://127.0.0.1:" + pin.port;
   const redirectUrl = "http://127.0.0.1:" + pin.gatewayPort + "/oauth/mcp/callback";
@@ -44,8 +44,61 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
       cfg.gateway.publicOrigin + "/oauth/mcp/callback" !== redirectUrl ||
       server?.url !== origin + "/mcp" || server.enabled === false || server.auth !== "oauth" || server.oauth?.identity !== "per-requester" ||
       typeof proof !== "string" || proof.length < 32 || typeof pin.secret !== "string" || pin.secret.length < 32 ||
-      ctx.Body.length > 256) throw Error("Invalid investor settings");
+      (name === "stock-workspace" && (server.oauth.scope !== "workspace" ||
+        proof !== cfg.mcp.servers["stock-investor"]?.headers?.["X-Stock-Transport"]))) throw Error("Invalid investor settings");
   const headers = {"X-Stock-Transport":proof};
+  return {server,origin,redirectUrl,headers};
+}
+
+async function requester(ctx,pin,server) {
+  // Pinned OpenClaw distribution exports. Never fall back to the shared operator identity.
+  const {requesterMcpOAuthIdentity} = await import(pathToFileURL(pin.identityModule).href);
+  const oauth = await import(pathToFileURL(pin.oauthModule).href);
+  const identity = requesterMcpOAuthIdentity(pin.name ?? "stock-investor", server.url, {
+    messageChannel:ctx.Provider, agentAccountId:ctx.AccountId, requesterSenderId:ctx.From,
+  });
+  if (identity.principal !== "requester") throw Error("Missing requester");
+  return {oauth,identity};
+}
+
+async function invoke({oauth,identity,server,headers,origin}, name, args) {
+  const token = await oauth.resolveMcpOAuthAccessToken({identity, config:server.oauth,allowMissingToken:true,
+    fetchFn:(url, init) => {
+      if (new URL(url).origin !== origin) throw Error("Unexpected issuer");
+      const h = new Headers(init?.headers);
+      h.set("X-Stock-Transport",headers["X-Stock-Transport"]);
+      return fetch(url, {...init, headers:h, redirect:"error"});
+    }});
+  if (!token) return {};
+  const rsp = await post(server.url, {...headers, Authorization:"Bearer " + token,
+    Accept:"application/json, text/event-stream"}, {jsonrpc:"2.0", id:1, method:"tools/call",
+      params:{name,arguments:args}}, 120000).catch(async error=>{
+    if (error.status !== 401 || server.oauth.scope !== "workspace") throw error;
+    await oauth.recordMcpOAuthAuthorizationRequired({identity,rejectedAccessToken:token,scope:"workspace"});
+  });
+  if (!rsp) return {};
+  if (rsp.result?.isError || !rsp.result?.structuredContent) throw Error("Tool call failed");
+  return {token,data:rsp.result.structuredContent};
+}
+
+export async function workspaceCall(ctx,pin,cfg,name,args) {
+  const target = settings(pin,cfg);
+  const auth = await requester(ctx,pin,target.server);
+  let data;
+  try {
+    ({data} = await invoke({...target,...auth},name,args));
+  } catch (error) {
+    if (name !== "copilot_connection" || error.constructor.name !== "McpOAuthDiagnosticError") throw error;
+  }
+  if (data) return data;
+  const action = name === "copilot_connection" ? args.action : null;
+  return {state:"needs_workspace",host_action:action === "connect" ? "connect_workspace" :
+    action === "cancel" ? "cancel" : action === "disconnect" ? "disconnect_workspace" : null};
+}
+
+export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger") {
+  const {server,origin,redirectUrl,headers} = settings(pin,cfg);
+  if (ctx.Body.length > 256) throw Error("Invalid command");
   const command = {kind:"direct", account:ctx.AccountId, sender:ctx.From, event:ctx.MessageSidFull,
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
@@ -55,18 +108,13 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
     /^(?:确认记忆|自动摘要) /.test(command.text);
   const result = protectedCommand ? {} : await post(origin + "/weixin", bridge, command);
   if (result.text) return guided && result.unlinkAction ? result : result.text;
-  // Pinned OpenClaw distribution exports. Never fall back to the shared operator identity.
-  const {requesterMcpOAuthIdentity} = await import(pathToFileURL(pin.identityModule).href);
-  const oauth = await import(pathToFileURL(pin.oauthModule).href);
-  const identity = requesterMcpOAuthIdentity(name, server.url, {
-    messageChannel:ctx.Provider, agentAccountId:ctx.AccountId, requesterSenderId:ctx.From,
-  });
-  if (identity.principal !== "requester") throw Error("Missing requester");
+  const {oauth,identity} = await requester(ctx,pin,server);
   if (result.connect) {
     const auth = await oauth.startMcpOAuthAuthorization(identity, {url:server.url, headers, oauth:server.oauth}, {redirectUrl});
     if (auth.status === "redirect") {
       const url = new URL(auth.authorizationUrl);
-      if (url.origin !== origin || url.pathname !== "/authorize" || url.username || url.password ||
+      if ((pin.name === "stock-workspace" && url.searchParams.get("scope") !== "workspace") ||
+          url.origin !== origin || url.pathname !== "/authorize" || url.username || url.password ||
           url.searchParams.get("redirect_uri") !== redirectUrl || url.searchParams.get("resource") !== server.url ||
           url.searchParams.get("code_challenge_method") !== "S256") throw Error("Unexpected authorization URL");
       const response = await fetch(url, {redirect:"manual", signal:AbortSignal.timeout(8000)});
@@ -87,17 +135,7 @@ export async function investorReply(ctx, pin, cfg, guided=false, purpose="ledger
     const callback = await fetch(url, {redirect:"error", signal:AbortSignal.timeout(20000)});
     if (callback.status !== 200) throw Error("Connection failed");
   }
-  const token = await oauth.resolveMcpOAuthAccessToken({identity, config:server.oauth,
-    fetchFn:(url, init) => {
-      if (new URL(url).origin !== origin) throw Error("Unexpected issuer");
-      const h = new Headers(init?.headers);
-      h.set("X-Stock-Transport",proof);
-      return fetch(url, {...init, headers:h, redirect:"error"});
-    }});
-  const rsp = await post(server.url, {...headers, Authorization:"Bearer " + token,
-    Accept:"application/json, text/event-stream"}, {jsonrpc:"2.0", id:1, method:"tools/call",
-      params:{name:"copilot_status",arguments:{}}});
-  const status = rsp.result?.structuredContent;
+  const {token, data:status} = await invoke({oauth,identity,server,headers,origin}, "copilot_status", {});
   if (!status?.connected || status.mode !== "server" || status.environment !== "weixin") throw Error("Not verified");
   if (!protectedCommand) {
     if (!guided || !(result.callback || result.connected || result.connect)) return status.text;

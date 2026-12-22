@@ -13,8 +13,9 @@ const start = /^(?:授权账本|账本授权|继续初始化)$/u;
 
 export function createOnboarding() {
   const sessions = new Map();
-  return async function receive(ctx, pin, request, deliver, hostAction) {
-    const key = JSON.stringify([ctx.AccountId, ctx.From, pin.name]);
+  const sessionKey = (ctx,pin) => JSON.stringify([ctx.AccountId,ctx.From,pin.name]);
+  async function receive(ctx, pin, request, deliver, hostAction) {
+    const key = sessionKey(ctx,pin);
     // A tool request cannot supply a reply or a confirmation credential.
     const body = hostAction === "cancel" ? "取消" : hostAction ? "" : ctx.Body.trim();
     let current = sessions.get(key);
@@ -145,5 +146,10 @@ export function createOnboarding() {
       clear();
       return memory ? "连接未完成，请重发「投资接入」。" : retry;
     }
+  }
+  receive.pending = (ctx,pin) => {
+    const current = sessions.get(sessionKey(ctx,pin));
+    return current && current.until > Date.now() ? current.step : undefined;
   };
+  return receive;
 }
