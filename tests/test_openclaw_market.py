@@ -54,7 +54,8 @@ def test_public_dossier_never_uses_private_workspace(public, monkeypatch):
     assert result["symbol"] == "510001.SH" and result["quote"]["price"] == 1.25
     assert result["fundamentals"]["profile_type"] == "ETF"
     assert "sensitive" not in str(result) and "private" not in str(result)
-    assert list(public.glob("510001.SH_*.json"))
+    svc._fetch_technicals.assert_called_once_with("510001.SH")
+    assert list(public.glob("510001.SH_*_v2.json"))
     assert not (public.parent / "search_cache").exists()
     with pytest.raises(ValueError):
         svc(public_cache_dir=public).build_dossier("510001", include_web_search=True)

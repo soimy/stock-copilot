@@ -74,7 +74,8 @@ def create_http_app(allowed_hosts: list[str] | None = None) -> ASGIApp:
             await app(scope, receive, send)
             return
         try:
-            ws = store.authenticate(_key(Headers(scope=scope)))
+            resolve = store.resolver(_key(Headers(scope=scope)))
+            resolve()
         except AuthError:
             response = JSONResponse(
                 {"error": "unauthorized"},
@@ -93,7 +94,7 @@ def create_http_app(allowed_hosts: list[str] | None = None) -> ASGIApp:
         clean_headers = [
             (k, v) for k, v in scope["headers"] if k.lower() not in (b"authorization", b"x-api-key")
         ]
-        with bind_workspace(lambda: ws):
+        with bind_workspace(resolve):
             clean = {**scope, "headers": clean_headers}
             # OAuth codes must never appear in an agent tool call or conversation.
             if scope["path"] == "/mcp/broker":

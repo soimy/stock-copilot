@@ -1,18 +1,18 @@
 # 2026-12-21 OpenClaw 微信多人账本接入交接
 
-**2026-12-22 22:04（北京时间）交接。** 本人和一位好友的微信 ClawBot 均已路由到股票助手。日常开放公开行情和可选投资记忆。第三层账本分析只完成了代码和隔离验证。保留本人日常账本和已确认的测试账本，不切换公网演练，不开放新的真实账本授权。
+**2026-12-22 22:19（北京时间）复核。** 本人和一位好友的微信 ClawBot 均已路由到股票助手。日常开放公开行情和可选投资记忆。第三层账本分析只完成了代码和隔离验证。保留本人日常账本和已确认的测试账本，不切换公网演练，不开放新的真实账本授权。
 
-**模型与历史隔离。** [原先的微信私聊线程](2026-12-22-openclaw-codex-history-isolation.md)进入了个人 Codex 历史。日常网关现已启用全局 SIWC，默认助手和股票助手都通过 OpenClaw 内置运行时调用 OpenAI，默认使用 `gpt-6.3-astra`，推理强度为 `high`。切换验证期间，个人索引中的 14 条 OpenClaw 记录没有新增或续写。旧记录保留，真实微信双用户续聊和桌面「最近」仍待复核。见[验证结果、可选模型和回滚步骤](2026-12-22-openclaw-history-validation.md#日常部署与验证)。
+**模型与历史隔离。** [原先的微信私聊线程](2026-12-22-openclaw-codex-history-isolation.md)进入了个人 Codex 历史。日常网关现已启用全局 SIWC，默认助手和股票助手都通过 OpenClaw 内置运行时调用 OpenAI，默认使用 `gpt-6.3-astra`，推理强度为 `high`。切换验证期间，个人索引中的 14 条 OpenClaw 记录没有新增或续写。用户已确认历史隔离问题在 OpenClaw 侧修复。保留全局 SIWC 与旧记录，本轮未检查个人历史。见[验证结果、可选模型和回滚步骤](2026-12-22-openclaw-history-validation.md#日常部署与验证)。
 
 ## PR #1 与工作区
 
-- 21:07 复核时，[PR #1](https://github.com/soimy/stock-copilot/pull/1) 为开放草稿，标题沿用早期 TUI 试点，实际已包含微信配对、公开行情、个人记忆、同花顺手机授权与按需账本分析。提交本次文档前，本地和远端 `codex/openclaw-onboarding` 均为 `0076f66`。
-- 在 `64f598e` 上检查时，GitHub 显示 `CONFLICTING`。本机 `origin/main` 当时仍在共同祖先 `c4e8b42`，远端 `main` 已到 `ad8190f`。在临时裸仓库用两条远端分支运行 `git merge-tree --write-tree --name-only`，确认主线独有 4 个提交，PR 独有 55 个提交。冲突文件为 [AGENTS.md](../../AGENTS.md)、[设计文档](2026-12-16-design.md) 和 [market/dossier.py](../../src/stock_copilot/market/dossier.py)。未合并、变基或改写分支。
-- 新会话先读仓库规范，执行 `git status -sb`、`git log -5 --oneline`、`git ls-remote origin refs/heads/main refs/heads/codex/openclaw-onboarding`，复核 PR 和未提交改动。处理冲突时同时保留主线行情改动和本分支公开行情的独立缓存边界。继续分阶段实现，每阶段经独立子代理审核通过后再提交、推送。
+- [PR #1](https://github.com/soimy/stock-copilot/pull/1) 仍为开放草稿。合并前本地和远端 `codex/openclaw-onboarding` 都在 `4dec07a`，无未提交文件。以 `git ls-remote` 和远端分支为准，将 `main` 的 4 个新提交合入 PR 分支，主线截至 `ad8190f`。未合入主分支，未部署。
+- 保留 [AGENTS.md](../../AGENTS.md) 的两组规范，将[盯盘设计](2026-12-21-watch-plan-design.md)和[实施计划](2026-12-21-watchlist.md)归入本目录。[行情档案](../../src/stock_copilot/market/dossier.py)保留微信独立缓存与禁用个人搜索的边界，合入主线完整证券代码、按收盘日更新的基准缓存和风险指标。[盯盘存储](../../src/stock_copilot/watch/store.py)改用本分支的 SQLite 连接上下文，避免把上下文管理器当成数据库连接。
+- 主线的组合风险、决策复盘、多阶段盯盘及事件回调已进入通用 CLI 和 MCP。微信股票助手的工具权限未变，未向微信开放这些通用接口或启动定时任务。
 
 ## 日常部署与代码入口
 
-切换模型和认证后已复核运行中的网关。回环监听正常，已应用配置与当前配置一致，两个微信连接探测正常。保留 `per-account-channel-peer`、逐请求人 MCP OAuth 和两条按机器人账号匹配的绑定。默认助理 `main` 禁用工具，`stock-copilot` 只额外允许 `stock_market`、`stock_context`。
+本轮只读核对 OpenClaw 2026.12.16、腾讯插件 2.4.10 和两条运行中的微信连接。按安装副本逐文件比对，独立管理员服务的 Python 代码对应 `2556f81`，公开行情对应 `e2da849`，投资服务对应 `7b7a699`。以下网关配置生效及探测结果来自切换模型和认证后的验证。回环监听正常，已应用配置与当前配置一致，两个微信连接探测正常。保留 `per-account-channel-peer`、逐请求人 MCP OAuth 和两条按机器人账号匹配的绑定。默认助理 `main` 禁用工具，`stock-copilot` 只额外允许 `stock_market`、`stock_context`。
 
 | 能力 | 分支实现与日常状态 | 入口 |
 | --- | --- | --- |
@@ -71,15 +71,15 @@
 
 ## 新会话接续顺序
 
-1. **核对 PR 与部署差异。** 先确认是否处理上面列出的主线冲突。先读[隔离验证记录](2026-12-22-openclaw-history-validation.md)，保留全局 SIWC，避免回退到个人 Codex 目录。不要因分支已有第三层代码而切换日常服务。
-2. **补齐已上线功能的验证。** 在原私聊复测行情和提示词。历史隔离确认后，再由自愿参与的好友单独同意记忆，用无敏感信息的测试偏好验证自动摘要、后续咨询读回、关闭和两人互不串用。不收集聊天正文。
+1. **确定第三层范围。** 先与用户讨论可参加的微信身份、旧账本与首次授权的核验顺序、是否允许更改日常服务及公网回调。保留[现有隔离设置](2026-12-22-openclaw-history-validation.md)。
+2. **补齐已上线功能的验证。** 在原私聊复测行情和提示词。由自愿参与的好友单独同意记忆，用无敏感信息的测试偏好验证自动摘要、后续咨询读回、关闭和两人互不串用。不收集聊天正文。
 3. **第三层需用户另行决定上线。** 先复核[好友接入配置](2026-12-22-weixin-contacts.md)、明确允许的发件人、重启后的实际入站行为、旧账本授权与回滚。同步修订日常助手能力说明。获准后再做两人真人验证，检查主动送达、取消、拒绝、超时、令牌刷新、解绑和重启后的身份。本人专用的 `trial_workspace` 不可用于好友接入。
 
 **验收依据**沿用[原验收表](2026-12-17-openclaw-acceptance.md)的回调与数据隔离用例。新版准入按股票助理已添加的微信好友核验，取消独立申请和审批。两名已添加股票助理的用户各用自己的微信和手机蜂窝网络独立完成授权、核对和保存。服务端回读各自工作区，交换链接、短语或确认指令不能绑定对方账本。任一用户依赖部署者的私网，或发生跨用户读写、投递，均阻断发布。
 
 ## 回归基线
 
-2026-12-22 在 `64f598e` 重跑以下四组测试，分别通过 Python 162 项、OpenClaw Node 23 项、Cloudflare 本地 Node 12 项、经本地 workerd 的 Python 回归 59 项。最后一组有重复覆盖，不累加。已安装锁定依赖，在仓库根目录执行。此次没有测试合并后的代码、真实同花顺或双人手机链路。
+2026-12-22 在 `4dec07a` 合入 `ad8190f` 后，首轮 62 项盯盘测试因 SQLite 连接接口不兼容而失败。修复后重跑下列四组测试，分别通过 Python 366 项、OpenClaw Node 23 项、Cloudflare 本地 Node 12 项、本地 workerd 的 Python 回归 59 项。最后一组有重复覆盖，不累加。测试使用独立的 `UV_PROJECT_ENVIRONMENT` 和合成数据，未更改日常服务共用的 `.venv`。未测试真实同花顺或双人手机链路。
 
 ```sh
 uv run --locked pytest -q
@@ -90,4 +90,4 @@ STOCK_TEST_CLOUDFLARE=1 uv run --locked pytest -q tests/test_mobile_ledger.py te
 
 ## 新会话提示词
 
-> 阅读 `AGENTS.md` 和 `docs/dev/2026-12-21-openclaw-weixin-handoff.md`，继续 PR #1 的微信 ClawBot 股票助手工作。先核对远端分支、合并冲突、未提交文件与日常部署版本，区分已上线、隔离验证和真人待验收的能力。保留本人账本、记忆、微信绑定与部署配置。阅读 `docs/dev/2026-12-22-openclaw-history-validation.md`，保留全局 SIWC 和历史隔离设置，不清理旧记录。暂不开放第三层、不切换公网回调、不新增全市场选股。先与我讨论本轮范围，再分阶段实现，每阶段经独立子代理审核通过后提交推送。
+> 阅读 `AGENTS.md` 和 `docs/dev/2026-12-21-openclaw-weixin-handoff.md`，继续 PR #1 的微信 ClawBot 股票助手工作。先核对远端分支、合并冲突、未提交文件与日常部署版本，区分已上线、隔离验证和真人待验收的能力。保留本人账本、记忆、微信绑定与部署配置。阅读 `docs/dev/2026-12-22-openclaw-history-validation.md`，保留全局 SIWC 和历史隔离设置，不清理旧记录。历史隔离已在 OpenClaw 侧修复。先与我讨论第三层实现和真人核验范围，再分阶段实现，每阶段经独立子代理审核通过后提交推送。未确认范围前保持日常服务和公网演练不变。

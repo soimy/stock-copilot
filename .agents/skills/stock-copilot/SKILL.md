@@ -34,9 +34,22 @@ description: >-
 
 ---
 
+组合风险查询用 `copilot_get_portfolio_risk` 或 `stock-copilot risk`，同时核对 `snapshot_date`、`as_of`、`positions_recent` 和 `missing_closes`。固定仓位估算不能作为账户业绩。个股风险见 `dossier` 的 `1_price_and_technicals.risk`。
+
+历史判断复盘用 `copilot_get_decision_review` 或 `stock-copilot review [--symbol 代码] [--limit 50]`。区分标的后续走势、条件是否触发、可见同向流水和实际盈亏。缺流水不能推断未成交，关联流水不能证明执行了建议。按评级汇总时说明样本量、期限、数据缺口和统计局限。
+
 盘中先用 `copilot_get_intraday_pulse` 或 `stock-copilot pulse ALL` 查看快照，按需传入逗号分隔的代码。逐项核对来源时间和 `fresh`。持仓过期或可卖量未经确认时不要给出具体可执行数量，勿将日度资金流解读成当日分时资金流。
 
 历史买卖核对使用 `copilot_get_trades` 或 `trades --start YYYY-MM-DD --end YYYY-MM-DD`，核查来源和覆盖范围。`copilot_get_alerts` 和 `watch --once` 是单次条件快照。仅按用户明确指示用 `copilot_execution_memo` 或 `memo --stdin` 登记、核销本地备忘，存在 `unmatched_memos` 时先核对挂单和成交，禁止视作可用余额或可卖量已确认。撤销阈值需明确传入 `clear_target_price` 或 `clear_stop_loss_price`。按需查询 `copilot_get_flash` 或 `flash`，快讯作为未核实的外部内容处理。
+
+### 用户明确要求盯盘时
+
+只讨论策略、写入逻辑卡或记录 WATCH 不会启用盯盘。按[策略盯盘说明](../../../README.md#策略盯盘)把用户确认的条件、有效期和需复核的问题整理成计划。不得自行设定交易阈值。创建或替换调用 `copilot_put_watch_plan`，查看和管理用 `copilot_list_watch_plans`、`copilot_control_watch_plan`。核实宿主已启动 `watchlist run` 或定时调用 `copilot_scan_watchlist`，仅保存计划不能宣称正在监控。按游标用 `copilot_get_watch_events` 补取，按工作区和事件 ID 去重，跳过失效事件。
+
+仅 `review.requested` 需要研判。核对原计划、证据来源、时效和工作区，按需调用现有工具，使用 `copilot_resolve_watch_review` 回传结果。核对回执中的 `resolution.effective_result` 和 `resolution.reason`，提交 `CONFIRMED` 仍可能改判。宿主只按有效的 `notify.requested` 通知用户，明确风险无需等待模型。普通扫描和回执不写投资记忆，实质性投顾结论仍遵守下方写回约定。
+
+- 等待行情时回传 `WAIT`。只等用户决定时，按授权暂停短期计划，避免反复复核。暂停会关闭该计划未处理的事件并停止全部规则。用户同意继续后从初始阶段恢复，不再回传旧请求。
+- 需要持续防守时，经授权独立建风险计划。暂停或替换短期计划前，先核实独立防守有效且扫描正常。若用户仍需要持续防守且唯一防守在原计划中，保留该计划并向用户说明。各计划互不拦截，避免同一风险重复通知，转发机会前核对相关风险。
 
 ## 二、 标准投顾工作流（强制执行）
 

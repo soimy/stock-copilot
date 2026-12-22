@@ -73,10 +73,18 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `brief` | `copilot_get_daily_brief` | 读取最新快照、跨账户敞口、买卖流水及记忆。可加 `--sync` |
 | `trades --start YYYY-MM-DD --end YYYY-MM-DD` | `copilot_get_trades` | 只读查询区间买卖流水，`--local` 仅查已保存日期 |
 | `watch --once` | `copilot_get_alerts` | 扫描最近持仓的行情条件 |
+| `watchlist put --stdin` | `copilot_put_watch_plan` | 按明确要求创建或替换多阶段计划 |
+| `watchlist list [--plan-id ID]` | `copilot_list_watch_plans` | 检查阶段、行情时刻、回调故障和当日扫描统计 |
+| `watchlist pause/resume/cancel --plan-id ID --revision N` | `copilot_control_watch_plan` | 暂停、恢复或取消指定版本 |
+| `watchlist run --once` | `copilot_scan_watchlist` | 推进当前工作区所有生效计划一次 |
+| `watchlist events --after 0 --limit 100` | `copilot_get_watch_events` | 按游标补取事件，检查 active |
+| `watchlist resolve --stdin` | `copilot_resolve_watch_review` | 回传一次外部研判结果 |
 | `flash [关键词,关键词]` | `copilot_get_flash` | 过滤财联社最近 20 条电报 |
 | `memo --stdin` | `copilot_execution_memo` | 只在本工作区登记或核销执行备忘 |
 | `pulse ALL` | `copilot_get_intraday_pulse` | 读取持仓标的或指定代码的盘口、分时、资金流和指数 |
 | `dossier ALL` | `copilot_get_stock_dossiers` | 获取持仓的行情和历史讨论，支持指定代码 |
+| `risk` | `copilot_get_portfolio_risk` | 按最近完整快照估算组合波动、相关性和风险贡献 |
+| `review [--symbol 600001.SH] [--limit 50]` | `copilot_get_decision_review` | 查看决策后表现、同向流水和分组统计 |
 | `memory show` | `memory_query` | 检索画像、计划和讨论记录 |
 | `memory set-profile --stdin` | `memory_update_profile` | 更新投资偏好 |
 | `memory set-thesis --stdin` | `memory_upsert_thesis` | 更新个股逻辑卡 |
@@ -85,11 +93,100 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 
 读取历史快照用 `brief --date YYYY-MM-DD` 或 `dossier ALL --date YYYY-MM-DD`。日期只选择本地持仓快照，行情仍按查询时点获取。实时同步不接受日期，`brief --sync` 也不能加 `--date`。
 
+## 风险与决策复盘
+
+```bash
+stock-copilot dossier 600001.SH
+stock-copilot risk
+stock-copilot review
+stock-copilot review --symbol 600001.SH --limit 100
+```
+
+这两个新查询只读本工作区，向东财查询公开日线，不触发券商同步或写入记忆。批量日线单次请求超时设为 4 秒，整批最多等待 30 秒，超时项按缺失处理。按北京时间已收盘的内地交易日对齐，盘中截至上一个交易日。检查行情截止日 `as_of`、持仓日期 `snapshot_date` 和券商同步时间。所有 `_pct` 使用百分数，回撤以正数表示损失幅度。
+
+**个股与组合风险**
+
+- `dossier` 的 `1_price_and_technicals.risk` 基于前复权收盘价，给出 20/60 个交易日的日收益样本标准差、最大回撤、相对沪深300的 Beta 和假设无风险利率为零的区间 Alpha。原有 `alpha_vs_csi300_20d_pct` 仍是简单收益差。20 日波动率分位取此前 60 个滚动窗口中不高于当前值的比例。
+- `risk` 用最近快照中各证券合并市值除以总资产，按这些固定权重估算 60 日风险，现金等剩余敞口按零波动处理。结果包括日波动率、Beta、两两收益相关性和各标的对组合波动率的贡献占比。负贡献表示对冲，零方差时相关性或贡献占比为 null。该估算不能用作历史账户业绩。
+- 同步失败或部分完成时暂停组合估算。日历未知、日线缺口、停牌缺价或暂不支持的市场不会补零，也不会剔除标的重算。缺少沪深300或基准无波动时 Beta 和风险调整后的 Alpha 留空。
+
+**历史决策与成交**
+
+- `review` 默认读取最近 50 轮讨论，`--limit` 允许 1 至 200，`--symbol` 只看该代码。以讨论日期和记录创建日期较晚者之后的首个交易日收盘为起点，用后复权日线计算再过 5、20、60 个交易日的标的收益、最大回撤和相对沪深300的超额。最多涉及 100 个标的。未到期、记录时间无效或缺数据时单独标记。
+- `conditional` 标识带触发条件的判断。统计包含这些判断，未验证条件是否触发。所有评级均按标的原方向展示，减仓后的负超额表示标的跑输。买入或减仓类判断还列出起点起五个交易日内可见的本地同向流水和首个成交日收盘后五日表现。多条判断可能对应同一笔流水。流水不能证明采纳了建议，缺少记录也无法证明未成交。
+- `by_verdict` 按评级和期限汇总完整样本。检验按起点先后保留互不重叠的窗口，去掉零超额，用双侧精确符号检验考察跑赢概率是否偏离 50%，并按本次分组数做 Bonferroni 校正。样本仍可能相关，检验仅供探索，不能证明预测能力。
+- 先检查 `ledger` 中的上次同步状态和快照日期，失败时沿用的历史快照可能已经过期。不指定代码时另列 `account_performance`。从最近收盘日向前取最多 60 个连续收益期，要求账户集合一致、查询及券商同步均在当日收盘后。以当日合计盈亏除以前一日合计总资产串联净值，假设出入金发生在日末。盘中资金变化会带来偏差。缺少连续快照或当日盈亏时停止回溯，样本不足时只给出原因。
+
 ## 盘中快照
 
 `stock-copilot pulse 600001.SH,510300.SH` 可独立查询行情，`pulse ALL` 使用最近已保存的持仓，不调用同步、搜索或记忆写回。一次最多 100 个标的。指数请传完整市场后缀，裸代码 000001 按深圳股票处理。用 `--no-breadth` 或 `include_market_breadth=false` 跳过广度和两市成交额对比。
 
 腾讯批量报价缓存 12 秒。新浪分钟线返回最近一分钟、滚动五分钟、分时均价和短时变化，乐咕广度和腾讯两市同期成交额与分钟线缓存 60 秒。东财分时资金流和所属板块缓存 90 秒，板块排名限该标的所属板块。各来源独立降级，超过 2.6 秒的任务不纳入本轮结果。仅连续交易时段 20 秒内有成交量的有效报价标为 `fresh`。分钟线缺口、过期或关闭交易时段不计算实时均价偏离。各来源日期以自身时间戳为准，缓存时间不代表交易时间。
+
+## 策略盯盘
+
+仅在用户要求时启用。每个计划观察一个代码，可以观察未持仓标的，也可为同一代码建立多个计划。保存逻辑卡、决策或 `WATCHING` 标签不会开启监控。宿主负责调度和用户通知，工具只处理行情与结构化事件，不下单、不调用模型、不自动同步账本。
+
+下面用合成数据演示独立风险计划。首次观测到价格不高于阈值时提醒一次，观测到回升至阈值上方后才重新启用提醒。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
+
+```sh
+stock-copilot status
+stock-copilot watchlist put --stdin <<'JSON'
+{
+  "request_id": "demo-001",
+  "plan": {
+    "symbol": "600001.SH",
+    "valid_from": "2026-12-21T09:30:00+08:00",
+    "valid_until": "2026-12-21T14:57:00+08:00",
+    "initial": "observe",
+    "states": {
+      "observe": {"transitions": [
+        {"when": {"lte": ["quote.price", 9.60]}, "to": "recovery", "notify": "risk"}
+      ]},
+      "recovery": {"transitions": [
+        {"when": {"gt": ["quote.price", 9.60]}, "to": "observe"}
+      ]}
+    }
+  }
+}
+JSON
+stock-copilot watchlist list
+stock-copilot watchlist run --interval 30
+```
+
+**等待行情与等待用户。** 等行情进一步确认时回传 `WAIT`。若防守规则未抢先跳转，工具执行该计划的 `WAIT` 分支。若只差用户决定，按授权暂停短期计划，避免冷却后反复唤起 Agent。暂停会关闭该计划的待复核和待通知事件，也会停止它的防守检查。用户决定继续时用 `resume` 从初始阶段重新观察，保留已消费的行情和尚未解除的全局 `guards` 触发记录。上例的 `recovery` 属于普通阶段，暂停后恢复会回到 `observe`。
+
+**保持风险提醒。** 需要持续防守时，经用户同意为风险规则单独建立计划。暂停或替换短期计划前，核对独立计划的有效期、运行状态和最近成功扫描。各计划互不干预，同一阈值指定一份计划发风险通知。短期计划可用相同条件的无通知 `guards` 阻止机会信号，宿主转发机会前仍须核对相关风险。
+
+**运行与恢复。** 最后一条命令在前台持续扫描，最短间隔 12 秒。无事件时标准输出静默，有事件时每行输出一条 JSON。默认从启动时的最新游标开始。宿主保存已处理的连续游标，重启时加 `--after 41` 从下一条补取。也可定时调用单次扫描，使用 `events` 读取其他进程产生的事件，按 `has_more` 和 `next_cursor` 分页。宿主停止调度后无新扫描，检查 `last_scan`、`missing`、`last_error` 和 `delivery_error`。两次采样之间的短暂触及可能漏掉。日历未知时暂停判断。单次扫描返回 `session=CALENDAR_UNKNOWN`，前台循环在每次进入该状态时向标准错误输出一次诊断，标准输出仍只包含 JSONL 事件。
+
+**运行统计。** `watchlist run --once` 返回本轮耗时 `duration_ms`、检查的计划数 `scanned` 及其中缺少行情的计划数 `missing_plans`。用 `watchlist list` 查看北京时间当天的工作区汇总 `scan_stats`。例如一轮检查三份计划，其中一份缺行情，计一轮、三次检查，缺失率为 33.33%。即使用 `--plan-id` 筛选，汇总仍覆盖整个工作区。每份计划另有当前版本的累计检查次数 `scan_count` 和缺失次数 `missing_scan_count`，升级前的次数不回填。
+
+**规则。** [完整多阶段示例和接口契约](docs/dev/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
+
+| 可比较字段 | 单位 |
+| --- | --- |
+| `quote.price`、`minute.vwap`、`levels.high`、`levels.low` | 价格，后两项为此前 20 个完整交易日高低点 |
+| `bar.close`、`bar.vwap` | 价格，仅在连续分钟条件内使用，各自截至对应分钟 |
+| `quote.change_pct`、`quote.etf_premium_discount_pct`、`minute.change_5m_pct`、`minute.change_15m_pct`、`minute.change_30m_pct` | 百分数，2 表示 2% |
+| `minute.volume_5m_vs_prior` | 最近五分钟成交量相对前五分钟的倍数 |
+
+**接收事件。** JSONL、Webhook 与查询共用 `event_id`，宿主按工作区和 ID 去重。仅处理有效期内仍生效的事件。复核截止时间不晚于本段连续交易结束。通知最长有效两分钟。补取时只处理 `active=true` 的记录，历史记录不代表用户执行了交易。
+
+- `notify.requested` 交由宿主通知用户，明确风险可直接转发。
+- `review.requested` 才唤起模型，参考 `question`、`evidence` 和原策略按需补查 `pulse`、`dossier`、记忆和快讯。用 `watchlist resolve --stdin` 回传 `{"event_id":"<事件ID>","revision":1,"result":"WAIT","rationale":"等待进一步确认"}`。结果可选 `CONFIRMED`、`WAIT`、`INVALIDATED` 或 `INSUFFICIENT_DATA`。等待期间继续检查风险。仅依据有效通知事件提醒用户。
+
+**复核追溯。** `resolve` 和 `events` 中已处理的复核请求都可查看 `resolution`。对照 `submitted_result` 与 `effective_result`，用 `reason`、`evidence`、`missing` 和 `guards` 核实改判原因。例如价格离开区间后，提交的 `CONFIRMED` 可能按 `WAIT` 执行。若防守规则抢先跳转，实际复核结果为 `null`。旧记录没有此字段。
+
+### 可选的 HTTP Webhook
+
+由运行方在**实际保存账本的工作区根目录**创建 `watch-webhook.json`，仅限文件所有者读写（权限 0600）。默认不发送。远程模式配置在服务器对应用户目录，CLI 和 MCP 参数均不能指定收件地址或密钥。不要把配置提交到仓库。
+
+```json
+{"url":"https://hooks.example.org/events","secret":"whsec_<至少32个随机字节的标准Base64编码>"}
+```
+
+每个工作区只认该文件配置的 HTTPS 端点，禁止凭证、查询参数、片段、重定向和非公网地址。宿主按 [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) 对原始请求体验签，校验 `webhook-id`、`webhook-timestamp`、`webhook-signature` 和时间窗，用事件 ID 去重，可靠接收后再返回 2xx。失败时以后续扫描驱动退避重试，可能重复投递。过期、撤销、密钥轮换或目标变化会阻止旧事件投递，宿主应保留游标用于核对。
 
 ## 预警和执行核对
 

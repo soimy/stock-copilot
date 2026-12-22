@@ -31,6 +31,7 @@ class AuthError(Exception):
 class Workspace:
     root: Path
     user_id: str
+    key_version: bytes = field(default=b"", repr=False)
 
     @property
     def mode(self) -> str:
@@ -108,11 +109,19 @@ class KeyStore:
             ]
 
     def authenticate(self, key: str | None) -> Workspace:
+        return self.resolver(key)()
+
+    def resolver(self, key: str | None) -> Callable[[], Workspace]:
+        """Allow revalidation after slow operations without retaining the bearer token."""
         if not key or len(key) > 256:
             raise AuthError("缺少或无效的 API Key，请执行 auth login")
+        digest = self._digest(key)
+        return lambda: self._lookup(digest)
+
+    def _lookup(self, digest: bytes) -> Workspace:
         with self._db() as db:
             row = db.execute(
-                "SELECT user_id FROM api_keys WHERE digest=?", (self._digest(key),)
+                "SELECT user_id FROM api_keys WHERE digest=?", (digest,)
             ).fetchone()
         if not row:
             raise AuthError("API Key 无效或已撤销")
@@ -122,7 +131,13 @@ class KeyStore:
         directory = self.root / "users" / uid
         if directory.is_symlink() or directory.parent.is_symlink():
             raise AuthError("工作区路径异常")
-        return Workspace(directory, uid)
+        return Workspace(directory, uid, hashlib.sha256(digest).digest())
+
+    def still_authorized(self, ws: Workspace) -> bool:
+        """Check an asynchronous delivery against the original key generation."""
+        with self._db() as db:
+            row = db.execute("SELECT digest FROM api_keys WHERE user_id=?", (ws.user_id,)).fetchone()
+        return bool(row and row[0] and hashlib.sha256(row[0]).digest() == ws.key_version)
 
 
 # The SDK copies ContextVars into synchronous tool workers. Never default an
