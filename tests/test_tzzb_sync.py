@@ -115,6 +115,8 @@ def test_normalization_and_paged_transactions():
     assert batch.passed_verification
     assert batch.source == "tzzb_mcp"
     (snap,) = batch.accounts
+    assert snap.total_asset == batch.total_asset_cny == 120
+    assert snap.cash_balance == batch.total_cash_cny == 20
     assert snap.daily_pnl_pct == 10
     assert snap.positions[0].symbol == "588200.SH"
     assert snap.positions[0].cost_price is None

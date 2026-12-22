@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from decimal import Decimal
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -814,6 +815,7 @@ def test_independent_weixin_portfolios_no_memory_required(pilot):
         a, b = pool.submit(guided, p, "盘后复盘"), pool.submit(friend, "账本分析")
         mine, other = a.result()["text"], b.result()["text"]
     assert "2 个账户" in mine and "1 个账户" in other
+    assert other.count("总资产 400.00 元 · 可用资金 0.00 元") == 1 and "合计" not in other
     assert "510888.SH 买入" in mine and "510888" not in other
     assert "成本 2" in mine and "集中度提醒" in mine
     for secret in ("private", "lab:", "模拟账户", "other-token"):
@@ -828,6 +830,33 @@ def test_independent_weixin_portfolios_no_memory_required(pilot):
     assert "已开启" in friend("确认分析 "+prompt["analysisAction"])["text"]
     assert lookup("portfolio") and not lookup("memory")
     assert not (p.users.parent / "memory-users").exists()
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_weixin_balances_use_reported_funds_and_keep_partial_totals_unknown(pilot):
+    p = pilot
+    first, second = p.batch.accounts
+    first.total_asset = Decimal("1510.26")
+    first.cash_balance = Decimal("110.25")
+    second.total_asset = Decimal("200.01")
+    assert "总资产" not in guided(p, "我的持仓")["text"]
+    onboard_portfolio(p)
+    for command in ("我的持仓", "同步账本", "盘后复盘", "账本分析"):
+        text = guided(p, command)["text"]
+        assert "合计 · 总资产 1,710.27 元 · 可用资金 110.25 元" in text
+        assert "总资产 1,510.26 元 · 可用资金 110.25 元" in text
+        assert "总资产 200.01 元 · 可用资金 0.00 元" in text
+    trades = guided(p, "今日流水")["text"]
+    assert "总资产" not in trades and "可用资金" not in trades
+    second.cash_balance = None
+    text = guided(p, "我的持仓")["text"]
+    assert "合计 · 总资产 1,710.27 元 · 可用资金 未知" in text
+    assert "总资产 200.01 元 · 可用资金 未知" in text
+    second.total_asset = None
+    second.cash_balance = Decimal("0")
+    assert "合计 · 总资产 未知 · 可用资金 110.25 元" in guided(p, "账本分析")["text"]
+    p.fault = "query"
+    assert "110.25" not in guided(p, "我的持仓")["text"]
 
 
 @pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)

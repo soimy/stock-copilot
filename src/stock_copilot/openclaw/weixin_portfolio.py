@@ -10,7 +10,7 @@ from ..sync import oauth, tzzb_adapter
 
 READ = {"我的持仓", "今日流水", "同步账本", "盘后复盘", "账本分析"}
 VERBS = READ | {"开启账本分析", "关闭账本分析", "确认分析", "确认变更", "取消变更"}
-CONSENT = "以后查询或复盘时，只读同步持仓、成本、盈亏和当日流水，助理可把去掉账户标识的数据交给模型分析。发「关闭账本分析」停用。"
+CONSENT = "以后查询或复盘时，只读同步总资产、可用资金、持仓、成本、盈亏和当日流水，助理可把去掉账户标识的数据交给模型分析。发「关闭账本分析」停用。"
 DISABLED = "账本分析未开启。请发「开启账本分析」并在原私聊确认。"
 RETRY = "同步未完成，保留原快照。请检查投资账本的授权与同步时间，再发「同步账本」。"
 EXPIRED = "授权或确认已失效，请重新发起。"
@@ -104,12 +104,25 @@ def render(batch, report, verb):
     def value(n):
         return "未知" if n is None else format(n, "f")
 
+    def money(n):
+        return "未知" if n is None else f"{n:,.2f} 元"
+
+    def balances(assets, funds):
+        return f"总资产 {money(assets)} · 可用资金 {money(funds)}"
+
+    if positions and len(batch.accounts) > 1:
+        # Batch totals skip missing amounts. Never label a partial sum as the full balance.
+        assets = batch.total_asset_cny if all(s.total_asset is not None for s in batch.accounts) else None
+        funds = batch.total_cash_cny if all(s.cash_balance is not None for s in batch.accounts) else None
+        lines.append("合计 · " + balances(assets, funds))
+
     for i, snap in enumerate(batch.accounts, 1):
         age = report["broker_age_seconds"][snap.account.account_key]
         stamp = "未知" if age is None else f"{age//60} 分钟前"
         lines.append(f"账户 {i} · 券商更新 {stamp} · 当日盈亏 {value(snap.daily_pnl)}")
         holdings = [p for p in snap.positions if p.shares > 0 and not p.is_cleared]
         if positions:
+            lines.append(balances(snap.total_asset, snap.cash_balance))
             lines.append(f"持仓 {len(holdings)} 项")
             for p in holdings:
                 if not re.fullmatch(r"[0-9]{5,6}(?:\.(?:SH|SZ|BJ|HK))?", p.symbol):
