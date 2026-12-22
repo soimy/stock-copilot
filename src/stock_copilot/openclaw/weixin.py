@@ -84,6 +84,8 @@ class WeixinInvites:
         except ValueError:
             return JSONResponse({}, 400)
         result = await run_in_threadpool(self.handle, event)
+        if result.get("slot"):
+            self.admission.load_invited()
         if actor := result.pop("disabled", None):
             await self.disabled(actor)
         return JSONResponse(result)
@@ -127,7 +129,7 @@ class WeixinInvites:
                     UPDATE wx_invites SET session_hash=NULL,account=?,sender=?,actor=?,expires=?
                     WHERE ref=?
                 """, (account, sender, actor, now + 1800, invite["ref"]))
-                return {"bound": True}
+                return self.bound(db, invite["ref"], actor, now)
 
             if abs(now - event.timestamp) > 60:
                 return {"text": "消息已过期，请重新发送。"}
@@ -138,6 +140,9 @@ class WeixinInvites:
             if actor == self.owner:
                 return self.admin(db, words, now)
             return {"text": self.applicant(db, actor, words, now)}
+
+    def bound(self, db, ref, actor, now):
+        return {"bound": True}
 
     def admin(self, db, words, now):
         active = db.execute("SELECT 1 FROM wx_admin WHERE owner=?", (self.owner,)).fetchone()

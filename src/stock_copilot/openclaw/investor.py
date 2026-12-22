@@ -27,11 +27,14 @@ class FriendPeer(Peer):
     name: str = Field(pattern=r"^wx:[a-f0-9]{64}$")
 
 
-class RouteKeys(BaseModel, extra="forbid", frozen=True):
-    account_sha256: Hash
-    sender_sha256: Hash
+class InviteSlot(BaseModel, extra="forbid", frozen=True):
     bridge_sha256: Hash = Field(repr=False)
     transport_sha256: Hash = Field(repr=False)
+
+
+class RouteKeys(InviteSlot):
+    account_sha256: Hash
+    sender_sha256: Hash
 
     @property
     def actor(self):
@@ -41,6 +44,7 @@ class RouteKeys(BaseModel, extra="forbid", frozen=True):
 class InvestorSettings(RouteKeys):
     invites_sha256: Hash | None = Field(default=None, repr=False)
     friends: tuple[RouteKeys, ...] = Field(default=(), max_length=31)
+    qr_slots: tuple[InviteSlot, ...] = Field(default=(), max_length=31)
     gateway_port: int = Field(ge=1024, le=65535)
     mobile: MobileConfig | None = Field(default=None, repr=False)
     trial_workspace: StrictBool = False
@@ -48,6 +52,8 @@ class InvestorSettings(RouteKeys):
     @model_validator(mode="after")
     def separate_keys(self):
         routes = (self, *self.friends)
+        if self.qr_slots and (not self.invites_sha256 or self.friends or not self.mobile or self.mobile.verify_only):
+            raise ValueError("扫码邀请需独立邀请凭证和手机授权，不能混用预登记好友")
         if self.trial_workspace and (not self.mobile or self.mobile.verify_only or self.friends or self.invites_sha256):
             raise ValueError("测试账本仅限已登记本人的首次接入，不可启用好友或仅验证模式")
         if self.friends and not self.invites_sha256:
@@ -55,7 +61,7 @@ class InvestorSettings(RouteKeys):
         if (len({r.account_sha256 for r in routes}) != len(routes) or
                 len({r.sender_sha256 for r in routes}) != len(routes)):
             raise ValueError("禁止重复登记机器人或发件人")
-        keys = [k for r in routes for k in (r.bridge_sha256, r.transport_sha256)]
+        keys = [k for r in (*routes, *self.qr_slots) for k in (r.bridge_sha256, r.transport_sha256)]
         if self.invites_sha256:
             keys.append(self.invites_sha256)
         if self.mobile:
@@ -102,6 +108,44 @@ class InvestorInvites(WeixinInvites):
         if ledger := self.admission.ledgers.get(actor):
             await ledger.cancel()
 
+    def admin(self, db, words, now):
+        if not self.admission.slots:
+            return super().admin(db, words, now)
+        if words and words[0] in {"通过", "拒绝"}:
+            return {"text": "当前仅支持一次性扫码邀请。"}
+        result = super().admin(db, words, now)
+        if "start" in result:
+            ref = db.execute("SELECT ref FROM wx_invites WHERE session_hash=?",
+                             (digest(result["start"]["session"]),)).fetchone()[0]
+            db.execute("""DELETE FROM wx_slots WHERE ref IN
+                (SELECT ref FROM wx_invites WHERE expires<=? AND actor IS NULL)""", (now,))
+            used = {r[0] for r in db.execute("SELECT bridge FROM wx_slots")}
+            slot = next((s for s in self.admission.slots if s.bridge_sha256 not in used), None)
+            if not slot:
+                db.execute("DELETE FROM wx_invites WHERE ref=?", (ref,))
+                return {"text": "邀请名额已满，请等旧码过期或联系部署者。"}
+            db.execute("INSERT INTO wx_slots VALUES(?,?,?)", (slot.bridge_sha256, slot.transport_sha256, ref))
+            result["text"] = (f"请私发这张二维码。5 分钟内，首位完成微信绑定的人可用。请勿发群。\n"
+                              f"取消邀请 {ref}\n重发 {ref}\n停用 {ref}")
+        return result
+
+    def bound(self, db, ref, actor, now):
+        if not self.admission.slots:
+            return super().bound(db, ref, actor, now)
+        row = db.execute("SELECT bridge,transport FROM wx_slots WHERE ref=?", (ref,)).fetchone()
+        if not row or not any((s.bridge_sha256, s.transport_sha256) == tuple(row) for s in self.admission.slots):
+            db.execute("UPDATE wx_invites SET expires=0 WHERE ref=?", (ref,))
+            return {"bound": False}
+        # The first verified binding grants admission only. Both OAuth consents are still required.
+        db.execute("INSERT INTO applications VALUES(?,?,'approved',?,?,?,?)",
+                   (ref, actor, now, self.consent, self.owner, secrets.token_hex(16)))
+        return {"bound": True, "slot": row["bridge"]}
+
+    def applicant(self, db, actor, words, now):
+        if self.admission.slots:
+            return "请使用邀请人私发的微信二维码。"
+        return super().applicant(db, actor, words, now)
+
 
 class Investor(Provider):
     directory = "openclaw-investor"
@@ -110,6 +154,7 @@ class Investor(Provider):
 
     def bind_peers(self):
         settings = self.settings
+        self.slots = settings.qr_slots
         if settings.trial_workspace:
             # Keep the authenticated user and isolate only the trial data.
             self.users_directory = "trial-users"
@@ -130,6 +175,37 @@ class Investor(Provider):
                 SELECT ?,?,'approved',?,'weixin-investor-v1','local-operator',?
                 WHERE NOT EXISTS (SELECT 1 FROM applications WHERE actor=?)""",
                        (secrets.token_hex(6), actor, int(time.time()), secrets.token_hex(16), actor))
+        if self.slots:
+            with self.db() as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS wx_slots(
+                    bridge TEXT PRIMARY KEY, transport TEXT UNIQUE, ref TEXT UNIQUE)""")
+                db.execute("""DELETE FROM wx_slots WHERE ref IN
+                    (SELECT ref FROM wx_invites WHERE expires<=unixepoch() AND actor IS NULL)""")
+                reserved = set(map(tuple, db.execute("SELECT bridge,transport FROM wx_slots")))
+                if not reserved.issubset({(s.bridge_sha256, s.transport_sha256) for s in self.slots}):
+                    raise AuthError("请保留已签发的邀请凭证对")
+                if db.execute("""SELECT 1 FROM applications LEFT JOIN wx_slots USING(ref)
+                        WHERE actor<>? AND status IN ('approved','pending') AND bridge IS NULL""",
+                              (settings.actor,)).fetchone():
+                    raise AuthError("已有好友或待审申请，请先完成迁移或使用独立邀请服务")
+            self.load_invited()
+        else:
+            super().bind_peers()
+
+    def load_invited(self):
+        with self.db() as db:
+            rows = db.execute("""SELECT bridge,transport,account,sender FROM wx_slots
+                JOIN wx_invites USING(ref) JOIN applications USING(ref)
+                WHERE owner=? AND status='approved' AND wx_invites.actor=applications.actor""",
+                              (self.invites.owner,)).fetchall()
+        keys = {s.bridge_sha256: s.transport_sha256 for s in self.slots}
+        friends = tuple(RouteKeys(account_sha256=a, sender_sha256=s, bridge_sha256=b, transport_sha256=t)
+                        for b, t, a, s in rows if keys.get(b) == t)
+        self.settings = self.settings.model_copy(update={"friends": friends, "qr_slots": ()})
+        self.routes = (self.settings, *friends)
+        for route in friends:
+            if route.actor not in self.ledgers:
+                self.ledgers[route.actor] = MobileLedger(self, route.actor)
         super().bind_peers()
 
     def ledger_text(self, text):
@@ -172,6 +248,9 @@ class Investor(Provider):
                 digest(message.sender) != route.sender_sha256):
             return JSONResponse({}, 403)
         ledger = self.ledgers[route.actor]
+        if self.slots and route.actor == self.settings.actor and message.text.strip().split(" ", 1)[0] in {
+                "投资接入", "确认连接", "授权账本", "核对授权", "确认账本"}:
+            return JSONResponse({"text": "仅限受邀微信接入。请使用邀请人私发的二维码。"})
         result = await run_in_threadpool(self.receive, route.actor, message)
         if "ledger" in result:
             proofs = request.headers.getlist("x-stock-access-sha256")

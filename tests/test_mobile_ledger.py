@@ -125,11 +125,15 @@ def pilot(tmp_path, monkeypatch, request):
             time.sleep(0.01)
         pytest.fail("verification timed out")
 
+    if settings.qr_slots:
+        with TestClient(create_investor_app(investor_settings(), 31940), base_url=ORIGIN) as daily:
+            case.token = login(daily, send=investor_dm)[1]["access_token"]
     with relay_client as browser, \
             TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as c:
         case.dm, case.phone, case.progress, case.client = dm, phone, progress, c
-        case.token = login(c, send=investor_dm)[1]["access_token"]
-        assert "投资接入" in dm("授权账本")
+        if not settings.qr_slots:
+            case.token = login(c, send=investor_dm)[1]["access_token"]
+            assert "投资接入" in dm("授权账本")
         hint = "仅验证授权" if verify else "尚未授权"
         assert hint in rpc(c, "alice", case.token).json()["result"]["structuredContent"]["text"]
         assert not case.calls and not case.users.exists()
@@ -621,3 +625,71 @@ def test_drill_key_is_private(tmp_path, monkeypatch, capsys):
     path.chmod(0o644)
     with pytest.raises(ValueError):
         drill["installation"](path, False)
+
+
+QR = dict(invites_sha256=digest(key("invites")), qr_slots=[
+    {k: FRIEND[k] for k in ("bridge_sha256", "transport_sha256")}])
+SCAN_HEADERS = {"Authorization": "Bearer " + key("invites")}
+
+
+def qr_invite(c, text="邀请"):
+    item = admission(c, "alice", text)
+    assert "5 分钟" in item["text"] and "首位" in item["text"]
+    ref = re.search(r"取消邀请 ([a-f0-9]{12})", item["text"])[1]
+    return ref, dict(kind="bound", session=item["start"]["session"], account="bob-bot", sender="bob")
+
+
+@pytest.mark.parametrize("pilot", [QR], indirect=True)
+def test_qr_only_admission(pilot):
+    c = pilot.client
+    assert "二维码" in pilot.dm("授权账本") and not pilot.calls
+    assert "管理员接入" in admission(c, "alice", "邀请")["text"]
+    admission(c, "alice", "管理员接入")
+    assert "start" not in admission(c, "bob", "邀请")
+    ref, first = qr_invite(c)
+    assert "start" not in admission(c, "alice", "邀请")
+    ref, second = qr_invite(c, "重发 " + ref)
+    assert "已取消" in admission(c, "alice", "取消邀请 " + ref)["text"]
+    ref, expired = qr_invite(c)
+    with sqlite3.connect(pilot.users.parent / "auth.sqlite3") as db:
+        db.execute("UPDATE wx_invites SET expires=unixepoch() WHERE ref=?", (ref,))
+    ref, active = qr_invite(c)
+
+    def scan(msg):
+        return c.post("/weixin", headers=SCAN_HEADERS, json=msg).json()
+
+    for msg in (first, second, expired, dict(active, sender="alice"), dict(active, account="one-bot")):
+        assert not scan(msg)["bound"]
+    assert c.post("/weixin", headers={"Authorization":"Bearer " + key("bob-wx")}, json=active).status_code == 401
+    assert scan(active) == {"bound": True, "slot": FRIEND["bridge_sha256"]}
+    assert not scan(active)["bound"] and not pilot.users.exists()
+    assert "start" not in admission(c, "alice", "邀请")
+    _, grant = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
+    changed = {**QR["qr_slots"][0], "bridge_sha256": digest("rotated")}
+    with pytest.raises(AuthError, match="凭证对"):
+        create_investor_app(InvestorSettings(**{**pilot.settings.model_dump(), "qr_slots": [changed]}), 31940)
+    with TestClient(create_investor_app(pilot.settings, 31940), base_url=ORIGIN) as fresh:
+        assert rpc(fresh, "bob", grant["access_token"]).status_code == 200
+        assert "已停用" in admission(fresh, "alice", "停用 " + ref)["text"]
+        assert rpc(fresh, "bob", grant["access_token"]).status_code == 401
+        assert rpc(fresh, "alice", pilot.token).status_code == 200
+
+
+@pytest.mark.parametrize("pilot", [QR], indirect=True)
+def test_qr_first_scan_wins(pilot):
+    c = pilot.client
+    admission(c, "alice", "管理员接入")
+    ref, scan = qr_invite(c)
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda m: c.post("/weixin", headers=SCAN_HEADERS, json=m).json(),
+                                (scan, dict(scan, account="other-bot", sender="other"))))
+    assert sum(r["bound"] for r in replies) == 1
+    with sqlite3.connect(pilot.users.parent / "auth.sqlite3") as db:
+        assert db.execute("SELECT count(*) FROM applications WHERE ref=? AND status='approved'", (ref,)).fetchone() == (1,)
+
+@pytest.mark.parametrize("pilot", [INVITES], indirect=True)
+def test_invites_do_not_revoke_legacy_friends(pilot):
+    _, token = approve_friend(pilot.client)
+    with pytest.raises(AuthError, match="迁移"):
+        create_investor_app(InvestorSettings(**{**pilot.settings.model_dump(), "friends": [], **QR}), 31940)
+    assert rpc(pilot.client, "bob", token).status_code == 200
