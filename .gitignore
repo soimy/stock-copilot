@@ -10,6 +10,7 @@
 credentials.json
 auth.json
 tzzb.json
+watch-webhook.json
 tzzb.lock
 *cookie*.json
 *chrome_profile*/
@@ -53,3 +54,6 @@ build/
 .idea/
 .vscode/
 *.swp
+
+# Local Git worktrees
+/.worktrees/

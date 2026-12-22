@@ -25,7 +25,7 @@ LIVE = {"MORNING", "AFTERNOON", "LATE_SESSION"}
 MISSING = {"error": "数据源不可用或超时"}
 
 
-def minute_metrics(rows, day):
+def minute_metrics(rows, day, *, series=False):
     bars, complete = validated_minutes(rows, day)
     if not bars:
         return {"error": "当日暂无分钟线"}
@@ -42,6 +42,18 @@ def minute_metrics(rows, day):
         "drawdown_pct": round((last["close"] / high - 1) * 100, 3) if high else None,
         "last_1m": last,
     }
+    if series and complete:
+        amount = volume = 0
+        running_low, running_high = float("inf"), 0
+        result["bars"] = []
+        for bar in bars:
+            amount += bar["amount"]
+            volume += bar["volume"]
+            running_low = min(running_low, bar["low"])
+            running_high = max(running_high, bar["high"])
+            average = amount / volume if volume else None
+            result["bars"].append({"day": bar["day"], "close": bar["close"],
+                                   "vwap": average if average and running_low <= average <= running_high else None})
     by_time = {b["day"]: b for b in bars}
     for n in (5, 15, 30):
         base = by_time.get((stamp - timedelta(minutes=n)).strftime("%Y-%m-%d %H:%M:%S"))
@@ -161,12 +173,13 @@ def cached(path: Path, ttl: int, phase, day, load, *args):
     return data
 
 
-def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False):
+def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False, *, sources=None):
     now = datetime.now(CN_TZ)
     phase = session_at(now)
     day = now.date().isoformat()
     cache_dir = cache_dir / "pulse"
-    targets = list(dict.fromkeys([*INDICES, *symbols]))
+    targets = (list(dict.fromkeys([*INDICES, *symbols])) if sources is None
+               else [s for s in symbols if "quote" in sources[s]])
     batch = sha256(",".join(targets).encode()).hexdigest()[:20]
     pool = ThreadPoolExecutor(max_workers=10)
     tasks = {}
@@ -175,8 +188,13 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False):
         path = cache_dir / f"{name}.json"
         tasks[name] = pool.submit(cached, path, ttl, phase, day, fn, *args)
 
+    def closed_minutes(symbol):
+        cutoff = now.strftime("%Y-%m-%d %H:%M:00")
+        return minute_metrics([r for r in minute_bars(symbol) if r["day"] <= cutoff], day, series=True)
+
     key = "quotes_" + batch
-    submit(key, 12, MarketDossierService.batch_quotes, targets)
+    if targets:
+        submit(key, 12, MarketDossierService.batch_quotes, targets)
     if include_market_breadth:
         submit("breadth", 60, breadth)
         submit("turnover", 60, turnover, now)
@@ -184,8 +202,16 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False):
         for symbol in symbols:
             if symbol in INDICES or not symbol.endswith((".SH", ".SZ", ".BJ")):
                 continue
+            if sources is not None and kind not in sources[symbol]:
+                continue
             if kind == "minute":
-                submit(kind + symbol, 60, lambda s: minute_metrics(minute_bars(s), day), symbol)
+                if sources is None:
+                    submit(kind + symbol, 60, lambda s: minute_metrics(minute_bars(s), day), symbol)
+                else:
+                    tasks[kind + symbol] = pool.submit(
+                        cached, cache_dir / f"closed_minutes_{symbol}.json", 60, phase, day,
+                        closed_minutes, symbol,
+                    )
             elif kind == "levels":
                 tasks[kind + symbol] = pool.submit(
                     cached, cache_dir / f"levels_{symbol}.json", 86400, "prior", day,

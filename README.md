@@ -71,6 +71,12 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `brief` | `copilot_get_daily_brief` | 读取最新快照、跨账户敞口、买卖流水及记忆。可加 `--sync` |
 | `trades --start YYYY-MM-DD --end YYYY-MM-DD` | `copilot_get_trades` | 只读查询区间买卖流水，`--local` 仅查已保存日期 |
 | `watch --once` | `copilot_get_alerts` | 扫描最近持仓的行情条件 |
+| `watchlist put --stdin` | `copilot_put_watch_plan` | 按明确要求创建或替换多阶段计划 |
+| `watchlist list [--plan-id ID]` | `copilot_list_watch_plans` | 检查阶段、上次成功扫描、行情时刻和回调故障 |
+| `watchlist pause/resume/cancel --plan-id ID --revision N` | `copilot_control_watch_plan` | 暂停、恢复或取消指定版本 |
+| `watchlist run --once` | `copilot_scan_watchlist` | 推进当前工作区所有生效计划一次 |
+| `watchlist events --after 0 --limit 100` | `copilot_get_watch_events` | 按游标补取事件，检查 active |
+| `watchlist resolve --stdin` | `copilot_resolve_watch_review` | 回传一次外部研判结果 |
 | `flash [关键词,关键词]` | `copilot_get_flash` | 过滤财联社最近 20 条电报 |
 | `memo --stdin` | `copilot_execution_memo` | 只在本工作区登记或核销执行备忘 |
 | `pulse ALL` | `copilot_get_intraday_pulse` | 读取持仓标的或指定代码的盘口、分时、资金流和指数 |
@@ -114,6 +120,61 @@ stock-copilot review --symbol 600001.SH --limit 100
 `stock-copilot pulse 600001.SH,510300.SH` 可独立查询行情，`pulse ALL` 使用最近已保存的持仓，不调用同步、搜索或记忆写回。一次最多 100 个标的。指数请传完整市场后缀，裸代码 000001 按深圳股票处理。用 `--no-breadth` 或 `include_market_breadth=false` 跳过广度和两市成交额对比。
 
 腾讯批量报价缓存 12 秒。新浪分钟线返回最近一分钟、滚动五分钟、分时均价和短时变化，乐咕广度和腾讯两市同期成交额与分钟线缓存 60 秒。东财分时资金流和所属板块缓存 90 秒，板块排名限该标的所属板块。各来源独立降级，超过 2.6 秒的任务不纳入本轮结果。仅连续交易时段 20 秒内有成交量的有效报价标为 `fresh`。分钟线缺口、过期或关闭交易时段不计算实时均价偏离。各来源日期以自身时间戳为准，缓存时间不代表交易时间。
+
+## 策略盯盘
+
+仅在用户要求时启用。每个计划观察一个代码，可以观察未持仓标的，也可为同一代码建立多个计划。保存逻辑卡、决策或 `WATCHING` 标签不会开启监控。宿主负责调度和用户通知，工具只处理行情与结构化事件，不下单、不调用模型、不自动同步账本。
+
+下面的价格和代码仅用于演示。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
+
+```sh
+stock-copilot status
+stock-copilot watchlist put --stdin <<'JSON'
+{
+  "request_id": "demo-001",
+  "plan": {
+    "symbol": "600001.SH",
+    "valid_from": "2026-12-21T09:30:00+08:00",
+    "valid_until": "2026-12-21T14:57:00+08:00",
+    "initial": "observe",
+    "states": {
+      "observe": {"transitions": [
+        {"when": {"lte": ["quote.price", 9.60]}, "to": "end", "notify": "risk"}
+      ]},
+      "end": {"terminal": true}
+    }
+  }
+}
+JSON
+stock-copilot watchlist list
+stock-copilot watchlist run --interval 30
+```
+
+**运行与恢复。** 最后一条命令在前台持续扫描，最短间隔 12 秒。无事件时标准输出静默，有事件时每行输出一条 JSON。默认从启动时的最新游标开始。宿主保存已处理的连续游标，重启时加 `--after 41` 从下一条补取。也可定时调用单次扫描，使用 `events` 读取其他进程产生的事件，按 `has_more` 和 `next_cursor` 分页。宿主停止调度后无新扫描，检查 `last_scan`、`missing`、`last_error` 和 `delivery_error`。两次采样之间的短暂触及可能漏掉。日历未知时暂停判断。单次扫描返回 `session=CALENDAR_UNKNOWN`，前台循环在每次进入该状态时向标准错误输出一次诊断，标准输出仍只包含 JSONL 事件。
+
+**规则。** [完整多阶段示例和接口契约](docs/superpowers/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
+
+| 可比较字段 | 单位 |
+| --- | --- |
+| `quote.price`、`minute.vwap`、`levels.high`、`levels.low` | 价格，后两项为此前 20 个完整交易日高低点 |
+| `bar.close`、`bar.vwap` | 价格，仅在连续分钟条件内使用，各自截至对应分钟 |
+| `quote.change_pct`、`quote.etf_premium_discount_pct`、`minute.change_5m_pct`、`minute.change_15m_pct`、`minute.change_30m_pct` | 百分数，2 表示 2% |
+| `minute.volume_5m_vs_prior` | 最近五分钟成交量相对前五分钟的倍数 |
+
+**接收事件。** JSONL、Webhook 与查询共用 `event_id`，宿主按工作区和 ID 去重。仅处理有效期内仍生效的事件。复核截止时间不晚于本段连续交易结束。通知最长有效两分钟。补取时只处理 `active=true` 的记录，历史记录不代表用户执行了交易。
+
+- `notify.requested` 交由宿主通知用户，明确风险可直接转发。
+- `review.requested` 才唤起模型，参考 `question`、`evidence` 和原策略按需补查 `pulse`、`dossier`、记忆和快讯。用 `watchlist resolve --stdin` 回传 `{"event_id":"<事件ID>","revision":1,"result":"WAIT","rationale":"等待进一步确认"}`。结果可选 `CONFIRMED`、`WAIT`、`INVALIDATED` 或 `INSUFFICIENT_DATA`。等待期间继续检查风险。仅依据有效通知事件提醒用户。
+
+### 可选的 HTTP Webhook
+
+由运行方在**实际保存账本的工作区根目录**创建 `watch-webhook.json`，仅限文件所有者读写（权限 0600）。默认不发送。远程模式配置在服务器对应用户目录，CLI 和 MCP 参数均不能指定收件地址或密钥。不要把配置提交到仓库。
+
+```json
+{"url":"https://hooks.example.org/events","secret":"whsec_<至少32个随机字节的标准Base64编码>"}
+```
+
+每个工作区只认该文件配置的 HTTPS 端点，禁止凭证、查询参数、片段、重定向和非公网地址。宿主按 [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) 对原始请求体验签，校验 `webhook-id`、`webhook-timestamp`、`webhook-signature` 和时间窗，用事件 ID 去重，可靠接收后再返回 2xx。失败时以后续扫描驱动退避重试，可能重复投递。过期、撤销、密钥轮换或目标变化会阻止旧事件投递，宿主应保留游标用于核对。
 
 ## 预警和执行核对
 
