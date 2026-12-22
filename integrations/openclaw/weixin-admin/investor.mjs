@@ -1,6 +1,7 @@
 // The issuer accepts consent from the original verified DM. No OAuth URL enters chat.
 import {createHash} from "node:crypto";
 import {pathToFileURL} from "node:url";
+import {pairedSender} from "../weixin.mjs";
 
 const ledgerCommand = /^(?:初始化进度|继续初始化|账本进度|授权账本|核对授权 [0-9]{8}|(?:确认账本|账户不符) [a-f0-9]{12}|取消账本)$/u;
 export const investorCommand = new RegExp(ledgerCommand.source + "|^(?:投资接入|取消连接|解绑|确认解绑 [a-f0-9]{12}|确认连接 [a-f0-9]{8})$", "u");
@@ -16,15 +17,9 @@ async function post(url, headers, data, timeout=10000) {
 export async function acceptedContact(ctx, file, runtime) {
   const {contacts, port, gatewayPort, identityModule, oauthModule} = file;
   const {AccountId:account, From:sender} = ctx;
-  if (!contacts || !/^[a-z0-9][a-z0-9_-]{0,127}$/.test(account) ||
-      !/^[a-zA-Z0-9_.@-]{1,128}$/.test(sender) || file.friends?.length ||
-      !Number.isInteger(port) || !contacts.accountsModule?.startsWith("/") ||
-      typeof contacts.secret !== "string" || contacts.secret.length < 32) return;
-  const {loadWeixinAccount} = await import(pathToFileURL(contacts.accountsModule).href);
-  const paired = loadWeixinAccount(account);
-  if (!paired?.token) return;
-  const allowed = await runtime.channel.pairing.readAllowFromStore({channel:"openclaw-weixin",accountId:account});
-  if (!Array.isArray(allowed) || !(allowed.length ? allowed.includes(sender) : paired.userId === sender)) return;
+  if (!contacts || file.friends?.length || !Number.isInteger(port) ||
+      typeof contacts.secret !== "string" || contacts.secret.length < 32 ||
+      !await pairedSender(account, sender, contacts.accountsModule, runtime)) return;
   const slots = contacts.channels;
   if (!Array.isArray(slots) || !slots.length || slots.length > 31 ||
       slots.some(r => !/^stock-investor-[a-z0-9-]+$/.test(r.name) || typeof r.secret !== "string" || r.secret.length < 32) ||

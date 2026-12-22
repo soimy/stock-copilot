@@ -1,8 +1,21 @@
 // Opt-in pilot only. Call from the channel's verified DM handler, before model dispatch.
 import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 const recipient = ({account, sender}) => "wx:" + hash(hash(account) + hash(sender));
+
+// An explicit sender list takes precedence over the account's original pairing.
+export async function pairedSender(account, sender, accountsModule, runtime) {
+  if (typeof account !== "string" || !/^[a-z0-9][a-z0-9_-]{0,127}$/.test(account) ||
+      typeof sender !== "string" || !/^[a-zA-Z0-9_.@-]{1,128}$/.test(sender) ||
+      !accountsModule?.startsWith("/")) return false;
+  const {loadWeixinAccount} = await import(pathToFileURL(accountsModule).href);
+  const paired = loadWeixinAccount(account);
+  if (!paired?.token) return false;
+  const allowed = await runtime.channel.pairing.readAllowFromStore({channel:"openclaw-weixin",accountId:account});
+  return Array.isArray(allowed) && (allowed.length ? allowed.includes(sender) : paired.userId === sender);
+}
 
 export function verifiedDirect(ctx) {
   const {AccountId: account, From: sender} = ctx;

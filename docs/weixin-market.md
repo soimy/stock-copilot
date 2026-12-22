@@ -1,0 +1,42 @@
+# 微信股票助理 · 公开行情
+
+已添加股票助理的好友，等管理员启用公开行情后，在自己的微信私聊里直接提问即可。无需注册 Stock-Copilot 投资工作区，也无需授权同花顺。
+
+- 「大盘怎么样？列出主要指数和数据时间。」
+- 「帮我分析宁德时代最近的走势和公告。」有重名或代码不确定时，请补充六位证券代码。
+- 「对比 510300 和 510500 的盘口和资金流。」
+- 「最近有哪些新能源快讯？」
+
+目前支持 A 股和场内 ETF。行情一次最多三只，详细研究一次一只。大盘含主要指数、涨跌家数和成交额。快讯在最近一批财联社电报中筛选，最多展示八条。新闻和公告可能缺失。请核对数据日期，休市、延迟和缺失数据不能当成实时行情。
+
+**这个功能不读取你的账户。** 它不能查询成本、持仓和交易流水，也不读写投资记忆。微信和模型仍会处理你的提问，请勿发送账户截图、密码或验证码。股票助理不代为交易。
+
+## 管理员启用
+
+仅在已核对版本和权限的专用网关上操作。已验证组合为 OpenClaw 2026.12.16 和腾讯微信插件 2.4.10。每个机器人账号单独绑定到 `stock-copilot`，使用 `per-account-channel-peer` 私聊和回环网关。新扫码后先核对实际新增的账号，登录输出可能仍显示默认账号。绑定前自动启动的连接可能继续使用旧路由，需单独重启该账号并核实新消息归属。
+
+1. 备份网关配置，限制备份仅本人可读。为行情安装创建全新的私有目录。不要使用个人投资环境或复制其缓存。仓库根目录执行以下命令，按实际情况指定新的安装路径。
+   ```sh
+   umask 077
+   market_home="$HOME/.local/share/stock-copilot-market"
+   mkdir "$market_home" &&
+   UV_PROJECT_ENVIRONMENT="$market_home/env" uv sync --locked --no-dev --no-editable --link-mode copy &&
+   cp -R integrations/openclaw/weixin-market integrations/openclaw/weixin.mjs "$market_home/"
+   ```
+2. 将 `$market_home/weixin-market/index.mjs` 的绝对路径追加到 `plugins.load.paths`，把 `stock-weixin-market` 追加到 `plugins.allow`。为 `plugins.entries` 新增以下条目。Python 路径来自上一步，账号模块使用当前已核验的腾讯插件安装路径。
+   ```json
+   {
+     "stock-weixin-market": {
+       "enabled": true,
+       "config": {
+         "python": "/absolute/path/to/stock-copilot-market/env/bin/python",
+         "accountsModule": "/absolute/path/to/openclaw-weixin/dist/src/auth/accounts.js"
+       }
+     }
+   }
+   ```
+3. 仅适用于原来所有工具关闭、只有 `main` 和 `stock-copilot` 的网关。全局保留 `tools.profile=minimal`，禁用提权、工具搜索、跨助理调用和文件访问。给 `main` 保留 `tools.deny=["*"]`，给 `stock-copilot` 设置 `tools.alsoAllow=["stock_market"]`。全局 `deny=["*"]` 会阻止这项工具，在同一次配置变更中替换为 `["group:openclaw","session_status","gateway","message","presence"]`。保留其余设置。其他部署需单独验证[工具权限](https://docs.openclaw.ai/gateway/config-tools/tool-policy)，切勿直接覆盖原配置。
+4. 用 `openclaw config patch --file <补丁文件> --dry-run` 校验，确认数组包含原有项目后再应用。重载后执行 `openclaw config validate` 和 `openclaw channels status --channel openclaw-weixin --probe`。确认默认助理无工具、股票助理微信私聊仅有 `stock_market`。若权限不符，恢复备份并重载。升级后重新核对。
+5. 让好友在原私聊查询大盘，确认回复带数据时间。核对专属缓存更新即可，无需收集聊天正文。插件按机器人与原发件人隔离缓存，位于网关状态目录下的 `stock-weixin-market/`。仅允许精确的配对用户或显式名单成员，授权账本另见[微信账本](mobile-ledger.md)。
+
+行情进程只接收固定查询类型、证券代码或本地筛选关键词。行情源会收到请求的证券代码。插件不发送微信身份或私聊原文给行情源，不提供网页抓取、通用搜索或券商凭证。详细研究可能使用 30 分钟内的缓存。安装中已有应用环境文件或 efinance 共享搜索缓存时，进程会拒绝启动。
