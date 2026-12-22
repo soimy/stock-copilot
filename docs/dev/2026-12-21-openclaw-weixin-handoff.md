@@ -1,5 +1,7 @@
 # 2026-12-21 OpenClaw 微信多人账本接入交接
 
+**最新方向**　按[统一 Agent 工具与账本接入](2026-12-22-unified-agent-tools.md)依次实施 R1 至 R6。先统一 MCP、数据和授权，再验证本人切换。暂缓旧 3C，不再扩展微信专用业务工具。以下为原试点记录。
+
 **2026-12-22 本人反馈 3B 真机核验通过，新增金额展示待复测。** 本人和一位好友的微信 ClawBot 均已路由到股票助手。保留公开行情、可选投资记忆、日常账本和独立测试账本。本轮只允许本人在原微信私聊核验已有账本，不开启好友账本或新授权，不切换公网演练。
 
 ## 已有账本试点
@@ -100,4 +102,4 @@ STOCK_TEST_CLOUDFLARE=1 uv run --locked pytest -q tests/test_mobile_ledger.py te
 
 ## 新会话提示词
 
-> 阅读 `AGENTS.md` 和 `docs/dev/2026-12-21-openclaw-weixin-handoff.md`，继续 PR #1 的微信 ClawBot 股票助手工作。先核对远端分支、合并冲突、未提交文件与日常部署版本，区分已上线、隔离验证和真人待验收的能力。保留本人账本、记忆、微信绑定与部署配置。阅读 `docs/dev/2026-12-22-openclaw-history-validation.md`，保留全局 SIWC 和历史隔离设置，不清理旧记录。历史隔离已在 OpenClaw 侧修复。本人已反馈 3B 真机通过，先核对新增资产金额展示。3C 和 3D 另议，每阶段经独立子代理审核通过后提交推送。保持公网演练模式和好友账本关闭状态。
+> 阅读 `AGENTS.md` 和 `docs/dev/2026-12-21-openclaw-weixin-handoff.md`，继续 PR #1 的微信 ClawBot 股票助手工作。先核对远端分支、合并冲突、未提交文件与日常部署版本，区分已上线、隔离验证和真人待验收的能力。保留本人账本、记忆、微信绑定与部署配置。阅读 `docs/dev/2026-12-22-openclaw-history-validation.md`，保留全局 SIWC 和历史隔离设置，不清理旧记录。历史隔离已在 OpenClaw 侧修复。本人已反馈 3B 真机通过。按 `docs/dev/2026-12-22-unified-agent-tools.md` 核对统一工具迁移进度，暂缓旧 3C，每阶段经独立子代理审核通过后提交推送。保持公网演练模式和好友账本关闭状态。
