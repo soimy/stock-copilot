@@ -253,3 +253,37 @@ test("two verified routes use distinct bridges and requester tokens, only owner 
   assert.match(await progress("one","Alice"),/暂不可用/);
   assert.equal(fetch.mock.callCount(),5);
 });
+
+test("only an exact paired or explicitly allowed contact gets its own channel", async t => {
+  const {acceptedContact} = await import("./weixin-admin/investor.mjs");
+  const dir = mkdtempSync(join(tmpdir(),"stock-contact-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const mod = join(dir,"accounts.mjs");
+  writeFileSync(mod,'export const loadWeixinAccount = id=>id==="legacy"?{token:"s"}:{token:"s",userId:"Bob"};');
+  const alice = "a".repeat(40), bob = "b".repeat(40);
+  const file = {port:31940,secret:alice,contacts:{secret:"x".repeat(40),accountsModule:mod,
+    channels:[{name:"stock-investor-1",secret:bob}]}};
+  let allowed=[];
+  const runtime = {channel:{pairing:{async readAllowFromStore(){return allowed;}}}};
+  const fetch=t.mock.method(globalThis,"fetch",async(url,{body,headers})=>{
+    assert.equal(url,"http://127.0.0.1:31940/weixin/contact");
+    assert.equal(headers.Authorization,"Bearer "+file.contacts.secret);
+    assert.deepEqual(JSON.parse(body),{account:"bot",sender:allowed[0] ?? "Bob"});
+    return Response.json({bridge:createHash("sha256").update(bob).digest("hex")});
+  });
+  const check=(From, AccountId="bot")=>acceptedContact({From,AccountId},file,runtime);
+  assert.equal(await check("Bob","legacy"),undefined);
+  assert.equal(await check("bob"),undefined);
+  allowed=["*"];
+  assert.equal(await check("Bob"),undefined);
+  allowed=["Other"];
+  assert.equal(await check("Bob"),undefined);
+  assert.equal(fetch.mock.callCount(),0);
+  allowed=["Other"];
+  assert.equal((await check("Other")).secret,bob);
+  allowed=[];
+  assert.equal((await check("Bob")).name,"stock-investor-1");
+  file.contacts.channels.push({...file.contacts.channels[0]});
+  assert.equal(await check("Bob"),undefined);
+  assert.equal(fetch.mock.callCount(),2);
+});

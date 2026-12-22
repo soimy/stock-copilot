@@ -1,9 +1,9 @@
-// Pre-enrolled routes only. Never send an administrative command to the ordinary chat model.
+// Never send an administrative command to the ordinary chat model.
 import {createHash} from "node:crypto";
 import {readFileSync, lstatSync} from "node:fs";
 import {isAbsolute} from "node:path";
 import {createWeixinInvites, verifiedDirect} from "../weixin.mjs";
-import {investorCommand, investorReply} from "./investor.mjs";
+import {acceptedContact, investorCommand, investorReply} from "./investor.mjs";
 import {createPhoneDrill, drillCommand} from "./drill.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -66,14 +66,19 @@ export default {
       let text = "仅限已登记的微信私聊。";
       try {
         // The pilot is opt-in for the original investor pair only, never friend routes.
-        const config = route(load(investor || drill ? api.pluginConfig.investorFile : api.pluginConfig.bridgeFile), investor, ctx);
-        if (config &&
+        const file = load(investor || drill ? api.pluginConfig.investorFile : api.pluginConfig.bridgeFile);
+        const known = route(file, investor, ctx);
+        if ((known || (investor && file.contacts)) &&
             !event.inboundAudio && !ctx.MediaPath && !ctx.MediaUrl && !ctx.ReplyToId &&
             !ctx.ReplyToBody && !ctx.ReplyToQuoteText && !ctx.ReplyToIsQuote &&
             !ctx.ForwardedFrom && event.sendPolicy === "allow" &&
             host.cfg.session?.dmScope === "per-account-channel-peer" && host.cfg.gateway?.bind === "loopback") {
+          const config = known ?? (verifiedDirect(ctx) && Math.abs(ctx.Timestamp-Date.now()) <= 60000 &&
+            await acceptedContact(ctx, file, api.runtime));
           if (!verifiedDirect(ctx)) {
             text = "无法验证原微信私聊。";
+          } else if (!config) {
+            text = "仅限已添加股票助理的微信好友。";
           } else if (drill) {
             text = await rehearse(ctx, config, load(api.pluginConfig.investorFile + ".drill.json"));
           } else if (investor) {

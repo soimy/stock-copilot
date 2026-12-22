@@ -18,7 +18,7 @@ from .admission import Peer, WeixinSettings, digest
 from .mobile_ledger import VERBS, MobileConfig, MobileLedger, ledger_status
 from .provider import Provider
 from .server import oauth_app
-from .weixin import Message, WeixinInvites, weixin_actor
+from .weixin import Message, Source, WeixinInvites, weixin_actor
 
 Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
@@ -27,18 +27,27 @@ class FriendPeer(Peer):
     name: str = Field(pattern=r"^wx:[a-f0-9]{64}$")
 
 
-class RouteKeys(BaseModel, extra="forbid", frozen=True):
-    account_sha256: Hash
-    sender_sha256: Hash
+class ChannelKeys(BaseModel, extra="forbid", frozen=True):
     bridge_sha256: Hash = Field(repr=False)
     transport_sha256: Hash = Field(repr=False)
+
+
+class RouteKeys(ChannelKeys):
+    account_sha256: Hash
+    sender_sha256: Hash
 
     @property
     def actor(self):
         return weixin_actor(self.account_sha256, self.sender_sha256)
 
 
+class Contacts(BaseModel, extra="forbid", frozen=True):
+    enrollment_sha256: Hash = Field(repr=False)
+    channels: tuple[ChannelKeys, ...] = Field(min_length=1, max_length=31)
+
+
 class InvestorSettings(RouteKeys):
+    contacts: Contacts | None = None
     invites_sha256: Hash | None = Field(default=None, repr=False)
     friends: tuple[RouteKeys, ...] = Field(default=(), max_length=31)
     gateway_port: int = Field(ge=1024, le=65535)
@@ -56,6 +65,11 @@ class InvestorSettings(RouteKeys):
                 len({r.sender_sha256 for r in routes}) != len(routes)):
             raise ValueError("禁止重复登记机器人或发件人")
         keys = [k for r in routes for k in (r.bridge_sha256, r.transport_sha256)]
+        if self.contacts:
+            if self.invites_sha256 or self.friends or self.trial_workspace:
+                raise ValueError("已添加好友接入不能混用邀请审批或本人测试目录")
+            keys.append(self.contacts.enrollment_sha256)
+            keys.extend(k for r in self.contacts.channels for k in (r.bridge_sha256, r.transport_sha256))
         if self.invites_sha256:
             keys.append(self.invites_sha256)
         if self.mobile:
@@ -83,7 +97,7 @@ class InvestorSettings(RouteKeys):
         try:
             path = Path(filename)
             settings = cls.model_validate_json(path.read_bytes())
-            if settings.mobile:
+            if settings.mobile or settings.contacts:
                 info = path.lstat()
                 if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid()):
                     raise AuthError("含手机接入凭证的配置必须是当前用户的私有文件")
@@ -130,7 +144,66 @@ class Investor(Provider):
                 SELECT ?,?,'approved',?,'weixin-investor-v1','local-operator',?
                 WHERE NOT EXISTS (SELECT 1 FROM applications WHERE actor=?)""",
                        (secrets.token_hex(6), actor, int(time.time()), secrets.token_hex(16), actor))
+        if settings.contacts:
+            with self.db() as db:
+                db.execute("""CREATE TABLE IF NOT EXISTS wx_contacts(
+                    actor TEXT PRIMARY KEY, account TEXT, sender TEXT UNIQUE, bridge TEXT UNIQUE, transport TEXT UNIQUE)""")
+                if db.execute("""SELECT 1 FROM applications LEFT JOIN wx_contacts USING(actor)
+                        WHERE actor<>? AND status IN ('approved','pending') AND bridge IS NULL""", (actor,)).fetchone():
+                    raise AuthError("请先核对旧版好友与待审申请")
+                for a, s, b, t in db.execute("SELECT account,sender,bridge,transport FROM wx_contacts"):
+                    if not any((k.bridge_sha256, k.transport_sha256) == (b, t) for k in settings.contacts.channels):
+                        raise AuthError("请保留已分配的好友连接凭证对")
+                    self.add_contact(RouteKeys(account_sha256=a, sender_sha256=s, bridge_sha256=b, transport_sha256=t))
         super().bind_peers()
+
+    @property
+    def peers(self):
+        if not self.settings.contacts:
+            return super().peers
+        return self.settings.peers + [FriendPeer(name=r.actor, role="user", bot_sha256=r.bridge_sha256,
+            transport_sha256=r.transport_sha256, gateway_port=self.settings.gateway_port) for r in self.routes[1:]]
+
+    def add_contact(self, route):
+        self.routes += (route,)
+        self.ledgers[route.actor] = MobileLedger(self, route.actor)
+
+    async def contact(self, request):
+        # Only the dedicated gateway can attest a paired, verified Weixin contact.
+        config = self.settings.contacts
+        auth = request.headers.getlist("authorization")
+        if (not config or "origin" in request.headers or len(auth) != 1 or not auth[0].startswith("Bearer ")
+                or len(auth[0][7:]) < 32 or not secrets.compare_digest(digest(auth[0][7:]), config.enrollment_sha256)):
+            return JSONResponse({}, 401)
+        try:
+            source = Source.model_validate_json(await request.body())
+        except ValueError:
+            return JSONResponse({}, 400)
+        account, sender = digest(source.account), digest(source.sender)
+        actor = weixin_actor(account, sender)
+        if sender == self.settings.sender_sha256:
+            return JSONResponse({}, 403)
+        with self.db() as db:
+            row = db.execute("""SELECT actor,bridge,status FROM wx_contacts JOIN applications USING(actor)
+                WHERE sender=?""", (sender,)).fetchone()
+            if row:
+                if row["actor"] != actor or row["status"] != "approved":
+                    return JSONResponse({}, 403)
+                return JSONResponse({"bridge": row["bridge"]})
+            if db.execute("SELECT 1 FROM applications WHERE actor=?", (actor,)).fetchone():
+                return JSONResponse({}, 403)
+            used = {r[0] for r in db.execute("SELECT bridge FROM wx_contacts")}
+            channel = next((r for r in config.channels if r.bridge_sha256 not in used), None)
+            if not channel:
+                return JSONResponse({}, 409)
+            route = RouteKeys(account_sha256=account, sender_sha256=sender, **channel.model_dump())
+            db.execute("INSERT INTO wx_contacts VALUES(?,?,?,?,?)",
+                       (actor, account, sender, route.bridge_sha256, route.transport_sha256))
+            db.execute("INSERT INTO applications VALUES(?,?,'approved',?,'weixin-contact-v1','gateway',?)",
+                       (secrets.token_hex(6), actor, int(time.time()), secrets.token_hex(16)))
+        self.add_contact(route)
+        super().bind_peers()
+        return JSONResponse({"bridge": route.bridge_sha256})
 
     def ledger_text(self, text):
         return "【独立测试账本】" + text if self.settings.trial_workspace else text
@@ -223,4 +296,7 @@ def create_investor_app(settings: InvestorSettings, port: int):
         return {"mode": "server", "environment": "weixin", "connected": True,
                 "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(workspace(), settings.mobile))}
 
-    return oauth_app(service, server, [Route("/weixin", service.direct, methods=["POST"])])
+    endpoints = [Route("/weixin", service.direct, methods=["POST"])]
+    if settings.contacts:
+        endpoints.append(Route("/weixin/contact", service.contact, methods=["POST"]))
+    return oauth_app(service, server, endpoints)

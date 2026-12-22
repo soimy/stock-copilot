@@ -58,10 +58,14 @@ class Provider(Admission):
             db.executescript(_SCHEMA)
         self.bind_peers()
 
+    @property
+    def peers(self):
+        return self.settings.peers
+
     def bind_peers(self):
         # A changed Gateway, credential or issuer invalidates all outstanding grants.
         with self.db() as db:
-            active = {p.name: digest(self.origin + p.model_dump_json()) for p in self.settings.peers}
+            active = {p.name: digest(self.origin + p.model_dump_json()) for p in self.peers}
             before = dict(db.execute("SELECT actor,fingerprint FROM bindings"))
             for name in active.keys() | before.keys():
                 if before.get(name) != active.get(name):
@@ -75,7 +79,7 @@ class Provider(Admission):
     def approved(self, db, row, verb, ref, now):
         name = row["actor"]
         ticket = row["ref"]
-        if not any(p.name == name and p.transport_sha256 for p in self.settings.peers):
+        if not any(p.name == name and p.transport_sha256 for p in self.peers):
             return super().approved(db, row, verb, ref, now)
         if verb == "连接" and not ref:
             db.execute("INSERT OR REPLACE INTO consent(actor,expires) VALUES(?,?)", (name, now+300))
@@ -133,7 +137,7 @@ class Provider(Admission):
         with self.db() as db:
             row = db.execute("SELECT * FROM clients WHERE client=?", (client_id,)).fetchone()
         if row:
-            for peer in self.settings.peers:
+            for peer in self.peers:
                 if peer.name == row["actor"] and peer.gateway_port:
                     client = OAuthClientInformationFull.model_validate_json(row["metadata"])
                     if str(client.redirect_uris[0]) == peer.callback:

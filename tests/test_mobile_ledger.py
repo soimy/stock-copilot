@@ -621,3 +621,51 @@ def test_drill_key_is_private(tmp_path, monkeypatch, capsys):
     path.chmod(0o644)
     with pytest.raises(ValueError):
         drill["installation"](path, False)
+
+
+CONTACTS = dict(contacts=dict(enrollment_sha256=digest(key("enroll")), channels=[
+    {k: FRIEND[k] for k in ("bridge_sha256", "transport_sha256")}]))
+
+
+def enroll(c, sender="bob", account="bob-bot", secret="enroll", **headers):
+    return c.post("/weixin/contact", headers={"Authorization": "Bearer " + key(secret), **headers},
+                  json={"account": account, "sender": sender})
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_added_contact_needs_no_other_approval_but_still_needs_consent(pilot):
+    c = pilot.client
+    for bad in ("bob-wx", "wx", "invites", "bob-transport"):
+        assert enroll(c, secret=bad).status_code == 401
+    assert enroll(c, Origin="https://example.org").status_code == 401
+    assert enroll(c, sender="alice").status_code == 403
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda _: enroll(c).json(), range(2)))
+    assert replies == [{"bridge": FRIEND["bridge_sha256"]}] * 2
+    assert enroll(c, account="wrong-bot").status_code == 403
+    assert enroll(c, sender="another").status_code == 409
+    assert "投资接入" in friend_dm(c, "bob", "授权账本", pilot.token)
+    assert not pilot.calls and not pilot.users.exists()
+    _, grant = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941)
+    assert rpc(c, "alice", grant["access_token"]).status_code == 401
+    with TestClient(create_investor_app(pilot.settings, 31940), base_url=ORIGIN) as fresh:
+        assert enroll(fresh).json() == replies[0]
+        assert rpc(fresh, "bob", grant["access_token"]).status_code == 200
+        assert rpc(fresh, "alice", pilot.token).status_code == 200
+    with sqlite3.connect(pilot.users.parent / "auth.sqlite3") as db:
+        assert db.execute("SELECT count(DISTINCT uid) FROM applications").fetchone() == (2,)
+        db.execute("UPDATE applications SET status='disabled' WHERE consent='weixin-contact-v1'")
+    assert enroll(c).status_code == 403
+    assert rpc(c, "bob", grant["access_token"]).status_code == 401
+
+
+@pytest.mark.parametrize("pilot", [INVITES], indirect=True)
+def test_contacts_cannot_replace_old_approval_routes(pilot):
+    assert enroll(pilot.client).status_code == 404
+    _, token = approve_friend(pilot.client)
+    with pytest.raises(ValueError):
+        InvestorSettings(**{**pilot.settings.model_dump(), **CONTACTS})
+    changed = InvestorSettings(**{**pilot.settings.model_dump(), "friends": [], "invites_sha256": None, **CONTACTS})
+    with pytest.raises(AuthError):
+        create_investor_app(changed, 31940)
+    assert rpc(pilot.client, "bob", token).status_code == 200

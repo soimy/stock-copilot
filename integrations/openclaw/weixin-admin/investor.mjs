@@ -12,6 +12,30 @@ async function post(url, headers, data) {
   return response.json();
 }
 
+// The channel accepts some legacy accounts without a sender list. Never enroll those implicitly.
+export async function acceptedContact(ctx, file, runtime) {
+  const {contacts, port, gatewayPort, identityModule, oauthModule} = file;
+  const {AccountId:account, From:sender} = ctx;
+  if (!contacts || !/^[a-z0-9][a-z0-9_-]{0,127}$/.test(account) ||
+      !/^[a-zA-Z0-9_.@-]{1,128}$/.test(sender) || file.friends?.length ||
+      !Number.isInteger(port) || !contacts.accountsModule?.startsWith("/") ||
+      typeof contacts.secret !== "string" || contacts.secret.length < 32) return;
+  const {loadWeixinAccount} = await import(pathToFileURL(contacts.accountsModule).href);
+  const paired = loadWeixinAccount(account);
+  if (!paired?.token) return;
+  const allowed = await runtime.channel.pairing.readAllowFromStore({channel:"openclaw-weixin",accountId:account});
+  if (!Array.isArray(allowed) || !(allowed.length ? allowed.includes(sender) : paired.userId === sender)) return;
+  const slots = contacts.channels;
+  if (!Array.isArray(slots) || !slots.length || slots.length > 31 ||
+      slots.some(r => !/^stock-investor-[a-z0-9-]+$/.test(r.name) || typeof r.secret !== "string" || r.secret.length < 32) ||
+      new Set(slots.map(r => r.name)).size !== slots.length ||
+      new Set([file.secret,contacts.secret,...slots.map(r => r.secret)]).size !== slots.length + 2) return;
+  const {bridge} = await post("http://127.0.0.1:"+port+"/weixin/contact",
+    {Authorization:"Bearer "+contacts.secret}, {account,sender});
+  const match = slots.find(r => createHash("sha256").update(r.secret).digest("hex") === bridge);
+  if (match) return {port,gatewayPort,identityModule,oauthModule,secret:match.secret,name:match.name};
+}
+
 export async function investorReply(ctx, pin, cfg) {
   const name = pin.name ?? "stock-investor", server = cfg.mcp?.servers?.[name];
   const origin = "http://127.0.0.1:" + pin.port;

@@ -55,7 +55,7 @@ def create_lab_app(settings: Settings, port: int = 31940):
 
 
 def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route]):
-    origin, settings = service.origin, service.settings
+    origin = service.origin
     urls = AuthSettings(issuer_url=origin, resource_server_url=service.resource,
                         validate_token_resource=True)
     registration = ClientRegistrationOptions(enabled=True, valid_scopes=SCOPES, default_scopes=SCOPES)
@@ -98,7 +98,7 @@ def oauth_app(service: Provider, server: MCPServer, endpoints: list[Route]):
         if (len(proofs) != 1 or len(proofs[0]) < 32 or "origin" in headers or
                 "x-api-key" in headers):
             return unauthorized
-        peer = next((p for p in settings.peers if p.transport_sha256 and
+        peer = next((p for p in service.peers if p.transport_sha256 and
                      secrets.compare_digest(p.transport_sha256, digest(proofs[0]))), None)
         if peer is None:
             return unauthorized
