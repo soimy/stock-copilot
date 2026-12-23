@@ -1,6 +1,4 @@
-# 多阶段盯盘 Implementation Plan
-
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox tracking.
+# 多阶段盯盘实施计划
 
 **Goal:** 实现[已批准的策略、事件和验收契约](../specs/2026-12-21-watch-plan-design.md)，保留旧 watch 行为。
 

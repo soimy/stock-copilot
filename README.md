@@ -71,6 +71,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `brief` | `copilot_get_daily_brief` | 读取最新快照、跨账户敞口、买卖流水及记忆。可加 `--sync` |
 | `trades --start YYYY-MM-DD --end YYYY-MM-DD` | `copilot_get_trades` | 只读查询区间买卖流水，`--local` 仅查已保存日期 |
 | `watch --once` | `copilot_get_alerts` | 扫描最近持仓的行情条件 |
+| `watchlist preview --stdin` | `copilot_preview_watch_plan` | 只读校验并预览执行范围 |
 | `watchlist put --stdin` | `copilot_put_watch_plan` | 按明确要求创建或替换多阶段计划 |
 | `watchlist list [--plan-id ID]` | `copilot_list_watch_plans` | 检查阶段、行情时刻、回调故障和当日扫描统计 |
 | `watchlist pause/resume/cancel --plan-id ID --revision N` | `copilot_control_watch_plan` | 暂停、恢复或取消指定版本 |
@@ -125,6 +126,12 @@ stock-copilot review --symbol 600001.SH --limit 100
 
 仅在用户要求时启用。每个计划观察一个代码，可以观察未持仓标的，也可为同一代码建立多个计划。保存逻辑卡、决策或 `WATCHING` 标签不会开启监控。宿主负责调度和用户通知，工具只处理行情与结构化事件，不下单、不调用模型、不自动同步账本。
 
+**启用前预览。** 给 `watchlist preview --stdin` 或 `copilot_preview_watch_plan` 传入 `{"plan": ...}`，不带请求 ID。预览不写入计划、不请求行情。检查 `expired` 和规范化的 `plan`，逐项核对全局 `guards`、复核问题和出口、超时及终止阶段。
+
+- `scan_fields` 列出各非终止阶段常规扫描使用的字段，包含全局防守。复核确认时还会复查实际来源条件。
+- `stage_notifications` 按条件和通知类型列出普通阶段直推。全局防守和复核出口另见 `plan`。`stage_limited` 提醒该直推只在列出的阶段检查。若要求等待复核和冷却时仍可直推，参考[独立直推示例](docs/dev/specs/2026-12-21-watch-plan-design.md#独立直推)。
+- `check_volume` 提醒摘要提到放量、缩量、量比或成交量，而这条直推条件未引用 `minute.volume_5m_vs_prior`。提示只供核对，不能证明语义一致。摘要不会自动生成规则。
+
 下面用合成数据演示独立风险计划。首次观测到价格不高于阈值时提醒一次，观测到回升至阈值上方后才重新启用提醒。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
 
 ```sh
@@ -160,7 +167,9 @@ stock-copilot watchlist run --interval 30
 
 **运行统计。** `watchlist run --once` 返回本轮耗时 `duration_ms`、检查的计划数 `scanned` 及其中缺少行情的计划数 `missing_plans`。用 `watchlist list` 查看北京时间当天的工作区汇总 `scan_stats`。例如一轮检查三份计划，其中一份缺行情，计一轮、三次检查，缺失率为 33.33%。即使用 `--plan-id` 筛选，汇总仍覆盖整个工作区。每份计划另有当前版本的累计检查次数 `scan_count` 和缺失次数 `missing_scan_count`，升级前的次数不回填。
 
-**规则。** [完整多阶段示例和接口契约](docs/superpowers/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
+**排查漏扫。** 查看 `scan_stats.first_scan_at`、`last_scan_at` 和 `max_scan_gap_seconds`。最大间隔按相邻有效扫描的判断时间计算，跨午休扣除 90 分钟。只有一轮时最大间隔为空。计划上的 `last_missing_at` 和 `last_missing_fields` 在行情恢复后仍保留，`max_consecutive_missing` 记录该版本连续缺行情的最多检查次数。复核取数不计入这些扫描指标。
+
+**规则。** [完整多阶段示例和接口契约](docs/dev/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
 
 | 可比较字段 | 单位 |
 | --- | --- |
@@ -215,7 +224,7 @@ stock-copilot watchlist run --interval 30
 
 ## 开发与限制
 
-运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。设计设想见[系统设计](docs/design.md)，当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
+运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。[开发文档](docs/dev/README.md)收录[系统设计](docs/dev/design.md)、功能规格、实施计划和开发日志。当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
 
 `positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。可卖数量仍未经券商确认，不能只凭持仓总数推断。
 

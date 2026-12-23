@@ -38,6 +38,33 @@ def command(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("remote", [False, True])
+def test_preview_exposes_direct_alert_scope_without_enabling(command, remote, sdk_remote, monkeypatch):
+    if remote:
+        monkeypatch.setenv("STOCK_COPILOT_API_KEY", KeyStore().issue()["api_key"])
+        monkeypatch.setenv("STOCK_COPILOT_SERVER", "http://127.0.0.1:8000/mcp")
+    monkeypatch.setattr(store.market, "fetch", lambda needs: pytest.fail("unexpected market fetch"))
+    plan = dict(example(), symbol="sh600001", summary="放量突破时直推")
+    direct = {"when": {"gt": ["quote.price", 11]}, "to": "done", "notify": "opportunity"}
+    plan["states"]["seek"]["transitions"].insert(0, direct)
+    plan["states"]["cooldown"]["transitions"] = [direct]
+    result = command("preview", "--stdin", plan=plan)
+    assert result["plan"]["symbol"] == "600001.SH" and not result["expired"]
+    assert result["review_states"] == ["review"] and result["terminal_states"] == ["done"]
+    assert result["scan_fields"]["review"] == ["quote.price"]  # Guard only while pending.
+    assert "minute.volume_5m_vs_prior" in result["scan_fields"]["confirm"]
+    alert, = result["stage_notifications"]
+    assert set(alert["states"]) == {"seek", "cooldown"}
+    assert alert["when"] == direct["when"] and alert["fields"] == ["quote.price"]
+    assert set(alert["warnings"]) == {"stage_limited", "check_volume"}
+    assert result["plan"]["guards"] == plan["guards"]
+    assert not command("list")["plans"] and not command("events")["events"]
+    with pytest.raises(ValueError, match="计划有效期"):
+        command("preview", "--stdin", plan=dict(plan, valid_until=plan["valid_from"]))
+    with pytest.raises(ValueError):
+        command("preview", "--stdin", plan=plan, user_id="other")
+
+
+@pytest.mark.parametrize("remote", [False, True])
 def test_cli_lifecycle_and_review(command, remote, sdk_remote, monkeypatch):
     if remote:
         monkeypatch.setenv("STOCK_COPILOT_API_KEY", KeyStore().issue()["api_key"])
@@ -63,6 +90,9 @@ def test_cli_lifecycle_and_review(command, remote, sdk_remote, monkeypatch):
     assert answer["resolution"]["effective_result"] == "CONFIRMED"
     data = command("list")
     assert data["scan_stats"]["last_duration_ms"] == summary["duration_ms"]
+    assert data["scan_stats"]["first_scan_at"] == START.isoformat()
+    assert data["scan_stats"]["max_scan_gap_seconds"] is None
+    assert data["plans"][0]["max_consecutive_missing"] == 0
     assert data["scan_stats"]["rounds"] == data["plans"][0]["scan_count"] == 1
     page = command("events", "--after", str(history["next_cursor"]))
     assert page["events"] == [dict(alert, active=True, inactive_reason=None)]
@@ -81,9 +111,12 @@ def test_stdio_sdk_rejects_overrides_and_shares_personal_workspace(monkeypatch, 
         async with ClientSession(*streams) as session:
             await session.initialize()
             tools = {t.name: t for t in (await session.list_tools()).tools}
-            for name in ("put_watch_plan", "list_watch_plans", "control_watch_plan",
+            for name in ("preview_watch_plan", "put_watch_plan", "list_watch_plans", "control_watch_plan",
                          "scan_watchlist", "get_watch_events", "resolve_watch_review"):
                 assert tools["copilot_" + name].input_schema["additionalProperties"] is False
+            preview = await session.call_tool("copilot_preview_watch_plan", {"plan": example()})
+            assert preview.structured_content["plan"] == example()
+            assert (await session.call_tool("copilot_preview_watch_plan", {"plan": "{}"})).is_error
             result = await session.call_tool("copilot_list_watch_plans", {})
             assert result.structured_content["plans"] == [created]
             for key in ("user_id", "workspace", "webhook_url", "key"):
@@ -93,6 +126,8 @@ def test_stdio_sdk_rejects_overrides_and_shares_personal_workspace(monkeypatch, 
             result = await session.call_tool("copilot_scan_watchlist", {})
             data = await session.call_tool("copilot_list_watch_plans", {})
             assert data.structured_content["scan_stats"]["last_duration_ms"] == result.structured_content["duration_ms"]
+            assert data.structured_content["scan_stats"]["first_scan_at"] == START.isoformat()
+            assert data.structured_content["plans"][0]["last_missing_at"] is None
             event, = result.structured_content["events"]
             assert event["type"] == "review.requested"
             answer = await session.call_tool("copilot_resolve_watch_review", {
