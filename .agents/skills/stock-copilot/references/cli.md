@@ -32,4 +32,5 @@
 | 记录本轮投资决策 | `memory_record_turn` | `memory record-turn --stdin` |
 
 - 隐藏结构化账户标识用 `brief --redact-identifiers`。实时同步不得指定日期。只在本人明确确认本次账户差异后使用 `sync --confirm-accounts <确认码>`。
+- `status` 显示 `broker_auth=needs_reauthorization` 时，本人可用 `broker connect` 更新只读授权，无需先断开。随后用 `brief --sync` 核实快照与券商时间。
 - `review` 可选 `--symbol` 和 `--limit`。带 `--stdin` 的命令从标准输入读取 JSON，决策记录可加 `--harness` 标明来源。

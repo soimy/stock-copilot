@@ -1,4 +1,4 @@
-"""First investment ledger from a verified DM. All network calls are outbound."""
+"""Initial and renewed ledger authorization from a verified DM. All network calls are outbound."""
 
 import asyncio
 import json
@@ -51,12 +51,27 @@ class Pending:
     pkce: PKCEParameters = field(default_factory=PKCEParameters.generate)
     ticket: str = ""
     action: str = ""
+    renewal: tuple[str, frozenset[str]] | None = None
     workspace_access: bool = False
     job: asyncio.Task | None = None
     record: dict | None = None
     batch: SyncBatchResult | None = None
     report: dict | None = None
     message: str = ""
+
+
+def differences(report):
+    def labels(keys):
+        result = []
+        for key in keys:
+            kind, _, value = key.partition(":")
+            name = {"common":"普通", "rzrq":"两融", "manual":"手工"}.get(kind, "其他")
+            tail = "尾号 " + value[-4:] if re.fullmatch(r"[0-9]{8,}", value) else "（标识隐藏）"
+            result.append(name + tail)
+        return "、".join(result) or "无"
+
+    return ("账户有变化，保留原快照。\n减少：" + labels(report["missing_accounts"])
+            + "\n新增：" + labels(report["added_accounts"]))
 
 
 def summary(flow, guided=False):
@@ -76,6 +91,17 @@ def summary(flow, guided=False):
     if not position_freshness(flow.report)["positions_recent"]:
         lines.append("券商时间滞后或未知，不能当作当前持仓。")
     if guided:
+        if flow.renewal:
+            previous = flow.renewal[1]
+            current = flow.report["last_broker_sync_at"].keys()
+            if current != previous:
+                lines.append(differences({"missing_accounts": sorted(previous - current),
+                                          "added_accounts": sorted(current - previous)}))
+            else:
+                lines.append("账户与原账本一致。")
+            lines.append("本次仅更换同花顺只读授权，保留原快照和记忆。同步时如有账户减少或替换，还需核对。"
+                         "\n以上全是你的账户吗？回复「确认」更新授权，不确定请回复「取消」。")
+            return {"text": "\n".join(lines), "action": flow.action}
         if flow.workspace_access:
             lines.append("保存后工作区自动启用全部工具，包括账本分析和投资记忆。信息可交给模型处理。")
         lines.append("以上全是你的账户吗？\n回复「确认」保存只读授权和账本。不确定请回复「取消」。")
@@ -89,7 +115,23 @@ def broker_files(ws):
     files = (ws.db_path, ws.root / "tzzb.json")
     return (not ws.root.is_symlink() and not ws.root.parent.is_symlink()
             and not (ws.root / "tzzb.lock").is_symlink()
+            and not any(Path(str(ws.db_path) + suffix).is_symlink() for suffix in ("-wal", "-shm", "-journal"))
             and all(not f.is_symlink() and f.is_file() and f.stat().st_size for f in files))
+
+
+def renewal_baseline(ws):
+    """Bind a recovery card to the failed grant and the last saved account set."""
+    path = ws.root / "tzzb.json"
+    try:
+        if not broker_files(ws) or oauth.broker_auth(path) != "needs_reauthorization":
+            return None
+        with closing(sqlite3.connect(ws.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            keys = frozenset(row[0] for row in db.execute("""SELECT account_key FROM daily_account_snapshots
+                WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM daily_account_snapshots)"""))
+        if keys:
+            return digest(path.read_text(encoding="utf-8")), keys
+    except (OSError, ValueError, sqlite3.Error):
+        return None
 
 
 def may_enroll(ws):
@@ -214,17 +256,19 @@ class MobileLedger:
                         return "checking"
                     if flow.ticket:
                         return "waiting_for_broker"
-        return "needs_broker"
 
     def current(self, flow):
         if self.pending is not flow or time.monotonic() >= flow.deadline:
             return False
         with self.service.db() as db:
-            return self.session(db) == (flow.ws, flow.family) and (
-                self.config.verify_only or may_enroll(flow.ws))
+            if self.session(db) != (flow.ws, flow.family):
+                return False
+            if flow.renewal:
+                return renewal_baseline(flow.ws) == flow.renewal
+            return self.config.verify_only or may_enroll(flow.ws)
 
-    async def start(self, ws, family, guided=False):
-        flow = self.pending = Pending(ws, family, time.monotonic() + 300)
+    async def start(self, ws, family, guided, renewal):
+        flow = self.pending = Pending(ws, family, time.monotonic() + 300, renewal=renewal)
         asyncio.get_running_loop().call_later(300, self.drop, flow.state)
         try:
             purpose = {"purpose": "verify"} if self.config.verify_only else {}
@@ -316,13 +360,20 @@ class MobileLedger:
             if flow and (session != (flow.ws, flow.family) or time.monotonic() >= flow.deadline):
                 self.drop(flow.state)
                 flow = None
+            renewal = None
             if self.config and self.config.verify_only:
                 if verb in {"确认账本", "账户不符"}:
                     return "本次仅验证授权，不保存账本。"
             elif not may_enroll(ws):
-                if flow:
-                    self.drop(flow.state)
-                return ledger_status(ws, self.config)
+                if guided and self.service.settings.contacts and self.config:
+                    renewal = renewal_baseline(ws)
+                if not renewal or (flow and flow.renewal != renewal):
+                    if flow:
+                        self.drop(flow.state)
+                    return ledger_status(ws, self.config)
+            elif flow and flow.renewal:
+                self.drop(flow.state)
+                return RETRY
             if not self.config:
                 return "独立投资工作区已连接。" + ledger_status(ws, self.config)
             if verb in {"确认账本", "账户不符"}:
@@ -334,9 +385,17 @@ class MobileLedger:
                 try:
                     if flow.record["expires_at"] is not None and flow.record["expires_at"] <= time.time():
                         return RETRY
+                    if flow.renewal:
+                        # Only replace credentials. The regular sync still checks account changes.
+                        with FileLock(ws.root / "tzzb.lock", timeout=0):
+                            if (renewal_baseline(ws) != flow.renewal or self.session(db, proof) != session
+                                    or time.monotonic() >= flow.deadline):
+                                return RETRY
+                            save_private_json(ws.root / "tzzb.json", flow.record)
+                        return "已更新同花顺只读授权，保留原账本和记忆。尚未同步新快照，请重新查询持仓。"
                     publish(flow, lambda: self.session(db, proof) == session)
                 except Exception:
-                    return "首次保存未完成，未替换已有数据。请重新申请接入投资账本。"
+                    return "保存未完成，未替换已有数据。请重新申请接入投资账本。"
                 if flow.workspace_access:
                     return f"已核验并保存 {flow.batch.snapshot_date} 首批账本，工作区已就绪。可以直接询问持仓和投资记忆。"
                 return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。快照不代表最新持仓。"
@@ -344,7 +403,7 @@ class MobileLedger:
             await self.cancel()
             return "已取消本次接入，未保存账本。同花顺侧的授权请在官方页面管理。"
         if verb == "授权账本" and not ref and (not flow or (flow.message and not flow.ticket)):
-            return await self.start(ws, family, guided)
+            return await self.start(ws, family, guided, renewal)
         if not flow:
             if verb == "核对授权":
                 return RETRY
@@ -376,11 +435,14 @@ class MobileLedger:
         return "正在验证授权，稍后发「账本进度」查看结果。" if self.config.verify_only else CHECKING
 
 
-def ledger_status(ws, config):
+def ledger_status(ws, config, auth=None):
     if config and config.verify_only:
         return "仅验证授权，不查询或保存账本。"
     if not may_enroll(ws):
         if broker_files(ws):
-            return "已保存首批账本文件。此状态不代表当前持仓。"
+            if auth == "needs_reauthorization":
+                return "同花顺只读授权需本人重新办理。原账本和记忆已保留。"
+            if auth != "unavailable":
+                return "已保存首批账本文件。此状态不代表当前持仓。"
         return "工作区已有数据，已停止首次接入。请联系管理员核实。"
     return "同花顺账本尚未授权。仍可使用行情等无需持仓的功能。" if config else UNAVAILABLE

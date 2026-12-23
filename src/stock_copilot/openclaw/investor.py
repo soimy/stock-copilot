@@ -17,10 +17,13 @@ from starlette.routing import Route
 
 from ..auth import AuthError, ToolAccess, Workspace, bind_workspace
 from ..ledger_db import LedgerDatabase
+from ..sync.oauth import broker_auth
 from ..sync.tzzb_adapter import sync_portfolio
 from ..mcp_server import mcp
 from .admission import Peer, WeixinSettings, digest
-from .mobile_ledger import VERBS, MobileConfig, MobileLedger, broker_files, ledger_status, may_enroll
+from .mobile_ledger import (
+    VERBS, MobileConfig, MobileLedger, broker_files, differences, ledger_status, may_enroll, renewal_baseline,
+)
 from .provider import SCOPES, Provider
 from .server import oauth_app
 from .weixin import Message, Source, WeixinInvites, weixin_actor
@@ -41,20 +44,6 @@ class PublicQuery(Source):
 def safe_root(base):
     return not (base.parent.is_symlink() or base.is_symlink() or any((base / path).is_symlink() for path in
                 ("memory.sqlite3", "memory", "memory/theses", "memory/journal", "memory/.write.lock")))
-
-
-def differences(report):
-    def labels(keys):
-        result = []
-        for key in keys:
-            kind, _, value = key.partition(":")
-            name = {"common":"普通", "rzrq":"两融", "manual":"手工"}.get(kind, "其他")
-            tail = "尾号 " + value[-4:] if re.fullmatch(r"[0-9]{8,}", value) else "（标识隐藏）"
-            result.append(name + tail)
-        return "、".join(result) or "无"
-
-    return ("账户有变化，保留原快照。\n减少：" + labels(report["missing_accounts"])
-            + "\n新增：" + labels(report["added_accounts"]))
 
 
 class FriendPeer(Peer):
@@ -463,19 +452,24 @@ class Investor(Provider):
 
         def status():
             service.check_connection()
+            auth = broker_auth(ws.root / "tzzb.json") if connected else None
+            ready = auth in ("saved", "refresh_pending") and broker_files(ws)
+            mobile = settings.mobile and not settings.mobile.verify_only
+            available = bool(mobile and may_enroll(ws))
             state = "needs_workspace"
-            ready = connected and broker_files(ws)
-            available = bool(settings.mobile and not settings.mobile.verify_only and may_enroll(ws))
             if ready:
                 state = "ready"
             elif connected:
-                state = "unavailable"
+                state = "needs_broker" if available else "unavailable"
+                if auth == "needs_reauthorization" and broker_files(ws):
+                    state = auth
+                    available = bool(mobile and settings.contacts and renewal_baseline(ws))
                 if available:
-                    state = self.ledgers[actor].progress(ws, proof)
+                    state = self.ledgers[actor].progress(ws, proof) or state
             return {"mode": ws.mode, "environment": "weixin", "connected": True, "connection_state": state,
                     "workspace_access": connected, "ready": ready,
-                    "broker_available": ready or available,
-                    "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(ws, settings.mobile))}
+                    "broker_available": ready or available, "broker_auth": auth,
+                    "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(ws, settings.mobile, auth))}
 
         public = PUBLIC | {"copilot_status", "copilot_connection"}
         route = next(r for r in self.routes if r.actor == actor)

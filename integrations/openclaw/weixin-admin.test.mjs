@@ -112,6 +112,7 @@ test("DM consent keeps the authorization request and callback on the two pinned 
     url:origin+"/mcp",auth:"oauth",oauth:{identity:"per-requester",scope:"workspace"},headers:{"X-Stock-Transport":"p".repeat(40)}}}}};
   const ctx={AccountId:"bot",From:"user",MessageSidFull:"evt",Timestamp:Date.now(),Body:"投资接入"};
   let callback = "https://wrong.invalid";
+  const status = {workspace_access:true,connected:true,ready:true,mode:"server",environment:"weixin"};
   const fetch = t.mock.method(globalThis,"fetch",async (url,opts)=>{
     const u=new URL(url);
     if (u.origin === gateway) {
@@ -124,7 +125,7 @@ test("DM consent keeps the authorization request and callback on the two pinned 
       if (opts.headers["X-Stock-Access-SHA256"]) {
         assert.equal(opts.headers["X-Stock-Access-SHA256"], createHash("sha256").update("test-token").digest("hex"));
         assert.equal(opts.headers.Authorization, "Bearer "+pin.secret);
-        assert.equal(JSON.parse(opts.body).text,ctx.Body);
+        assert.equal(JSON.parse(opts.body).text,ctx.Body.startsWith("确认连接 ") ? "授权账本" : ctx.Body);
         return Response.json({text:"账本核验"});
       }
       return Response.json(ctx.Body==="投资接入"?{connect:"attempt"}:{callback});
@@ -139,7 +140,7 @@ test("DM consent keeps the authorization request and callback on the two pinned 
     }
     assert.equal(u.pathname,"/mcp");
     assert.equal(opts.headers.Authorization,"Bearer test-token");
-    return Response.json({result:{structuredContent:{workspace_access:true,connected:true,ready:true,mode:"server",environment:"weixin",text:"已连接"}}});
+    return Response.json({result:{structuredContent:status}});
   });
   assert.equal((await investorReply(ctx,pin,cfg)).text,"核对请求");
   ctx.Body="确认连接 12345678";
@@ -147,6 +148,11 @@ test("DM consent keeps the authorization request and callback on the two pinned 
   assert.equal(fetch.mock.callCount(),4);
   callback=redirect+"?code=test&state=mock&iss="+encodeURIComponent(origin);
   assert.match((await investorReply(ctx,pin,cfg)).text,/已连接/);
+  Object.assign(status,{ready:false,connection_state:"needs_reauthorization",broker_available:true});
+  assert.match((await investorReply(ctx,pin,cfg,"workspace_only")).text,/投资记忆/);
+  assert.equal((await investorReply(ctx,pin,cfg)).text,"账本核验");
+  status.broker_available=false;
+  assert.match((await investorReply(ctx,pin,cfg)).text,/投资记忆/);
   for (ctx.Body of ["授权账本","核对授权 12345678","初始化进度","账本进度","继续初始化",
     "账户不符 123abc123abc","确认账本 456def456def","取消账本"]) {
     const count = fetch.mock.callCount();

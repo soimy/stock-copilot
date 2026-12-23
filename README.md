@@ -200,6 +200,18 @@ stock-copilot watchlist run --interval 30
 
 ## 同步结果与账户变更
 
+用 `status` 或 `copilot_status` 核对工作区和最近同步。`broker_credentials_saved` 只表示凭证文件存在。`broker_auth` 来自本地检查，查询本身不会联网刷新。工作区已连接、已有凭证或 `connection_state=ready` 都不能证明持仓已更新。
+
+| `broker_auth` | 下一步 |
+| --- | --- |
+| `missing` | 未找到凭证。按需接入，已有账本的微信工作区缺文件时请管理员核实。 |
+| `saved` | 保存过只读授权。要查最新持仓，请同步并核对券商时间。 |
+| `refresh_pending` | 下次向同花顺取数时尝试刷新。网络中断可稍后重试，避免重复申请。 |
+| `needs_reauthorization` | 需要本人更新只读授权。本机或 API Key 用户执行 `stock-copilot broker connect`，微信用户在原私聊主动申请重连。无需先断开或删除原文件。 |
+| `unavailable` | 凭证无法安全读取。保留原文件并核实安装和权限。 |
+
+更新授权只更换凭证。随后用 `brief --sync` 或 `copilot_get_daily_brief` 的 `sync_first=true` 重新同步，按下方规则核对账户差异。认证失败时不能切换到其他工作区。
+
 用 `stock-copilot status` 查看最近一次同步。首次同步请核对账户列表。之后每次同步都与本工作区最近一次成功的账户集合比较，跨日也会检查。新增账户自动纳入。
 
 | `status` | 含义与处理 |

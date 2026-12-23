@@ -27,6 +27,7 @@ description: >-
 - **继续帮忙**　没有持仓不代表空仓。改用用户给出的代码、行情、公告和快讯回答能核实的部分，缺成本、资金或仓位时不推算。已连接工作区仍可读写投资记忆、按指定标的管理盯盘。若只需这些功能，用户同意后用 `copilot_connection({"action":"connect_workspace"})`，无需同花顺授权。
 - **发起接入**　用户主动申请接入账本（包括以前拒绝过），或明确答应刚才的接入询问，如“好啊”，可用时调用 `copilot_connection({"action":"connect"})`。无需复述口令。已有账本可复用。只有本人决定是否授权，拒绝后不要重试。
 - **等待本人确认**　`host_action` 是交给宿主的请求。`pending` 或 `prompt_sent` 表示仍需等待本人按单独送达的提示操作，普通答复只能发起申请。核实状态后再说已完成。工具报错或 `unavailable` 时说明暂不可用，勿误报为未授权。
+- **恢复授权**　工作区连接与同花顺授权分别核对。`copilot_status` 的 `broker_auth=saved` 仅表示本地有凭证，`refresh_pending` 会在取数时尝试刷新。网络异常不重开授权。`needs_reauthorization` 时说明旧账本仍保留，仅本人主动要求且可办理时用 `connect`。换授权后重新同步，按原规则核对账户差异。
 - **继续原问题**　就绪后用 `copilot_status({})` 核对工作区。查询最新持仓用 `copilot_get_daily_brief({"sync_first":true})`。按需列出合并总资产、可用资金、持仓市值、快照日期和券商更新时间。现金按可用资金展示，缺失值不推算。隐藏结构化账户标识可加 `redact_identifiers=true`。
 - **查历史**　“以前为什么关注这只 ETF？”用 `memory_query({"symbol":"510300","limit":5})` 查历史记录。只查接入进度或取消申请不用写投资记忆。
 

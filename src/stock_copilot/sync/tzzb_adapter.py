@@ -25,7 +25,10 @@ from ..models import (
     SyncBatchResult,
     TradeItem,
 )
-from .oauth import MCP_URL, BrokerError, access_token, broker_lock
+from .oauth import (
+    MCP_URL, BrokerError, ReauthorizationRequired, access_token, broker_lock,
+    mark_reauthorization_required,
+)
 
 CN_TZ = timezone(timedelta(hours=8))
 GROUPS = {
@@ -220,6 +223,10 @@ async def _snapshot(
     )
 
 
+class BrokerUnauthorized(Exception):
+    """Only a broker HTTP 401 warrants a refresh, never a local permission error."""
+
+
 async def _fetch(token: str, dates: tuple[str, str] | None = None) -> SyncBatchResult | dict:
     now = datetime.now(CN_TZ)
     rejected = False
@@ -255,7 +262,7 @@ async def _fetch(token: str, dates: tuple[str, str] | None = None) -> SyncBatchR
                     ]
     except Exception:
         if rejected:
-            raise PermissionError from None
+            raise BrokerUnauthorized from None
         raise
     return SyncBatchResult(
         snapshot_date=now.date().isoformat(),
@@ -267,10 +274,20 @@ async def _fetch(token: str, dates: tuple[str, str] | None = None) -> SyncBatchR
 def _authorized_fetch(*args):
     """Caller holds broker_lock. Never expose transport exceptions to clients."""
     try:
+        token, refreshed = access_token()
         try:
-            return asyncio.run(_fetch(access_token(), *args))
-        except PermissionError:
-            return asyncio.run(_fetch(access_token(refresh=True), *args))
+            return asyncio.run(_fetch(token, *args))
+        except BrokerUnauthorized:
+            if refreshed:
+                raise
+            token, _ = access_token(refresh=True)
+            return asyncio.run(_fetch(token, *args))
+    except (BrokerUnauthorized, ReauthorizationRequired):
+        try:
+            mark_reauthorization_required()
+        except (OSError, ValueError, KeyError, OverflowError):
+            raise BrokerError("未能保存授权失效状态，请检查本地授权文件。") from None
+        raise ReauthorizationRequired() from None
     except Exception as exc:
         while isinstance(exc, ExceptionGroup) and len(exc.exceptions) == 1:
             exc = exc.exceptions[0]

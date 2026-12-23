@@ -132,7 +132,7 @@ def test_all_storage_and_worker_caches_are_private(monkeypatch, tmp_path):
     for user, amount in zip(users, [10, 20]):
         with bind_workspace(lambda: store.authenticate(user["api_key"])):
             ws = workspace()
-            assert access_token() == str(amount)
+            assert access_token() == (str(amount), False)
             svc = CopilotContextService()
             brief = svc.get_portfolio_context()
             assert brief["combined_portfolio_overview"]["total_asset_cny"] == amount

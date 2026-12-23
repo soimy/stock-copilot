@@ -141,8 +141,9 @@ export async function investorReply(ctx, pin, cfg, purpose="workspace") {
   if (!status?.connected || status.mode !== "server" || status.environment !== "weixin") throw Error("Not verified");
   if (!status.workspace_access) throw Error("Workspace unavailable");
   if (!protectedCommand) {
-    if (status.ready) return {text:"已连接工作区。账本与投资记忆已就绪，可直接提问。"};
-    if (purpose === "workspace_only" || status.connection_state !== "needs_broker")
+    if (status.ready) return {text:"已连接工作区，可沿用已有账本和投资记忆。查询持仓时再核实同步结果。"};
+    if (purpose === "workspace_only" || status.broker_available === false ||
+        !["needs_broker","needs_reauthorization"].includes(status.connection_state))
       return {text:"已连接独立工作区。可以使用投资记忆和盯盘计划。需要时再申请接入投资账本。"};
     command.event = createHash("sha256").update("mobile:"+command.event).digest("hex");
     command.text = "授权账本";

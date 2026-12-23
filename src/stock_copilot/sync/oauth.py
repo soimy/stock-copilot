@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sys
 import time
@@ -31,6 +32,11 @@ class BrokerError(Exception):
 
     def as_result(self) -> dict:
         return {**self.report, "error": str(self)}
+
+
+class ReauthorizationRequired(BrokerError):
+    def __init__(self):
+        super().__init__("同花顺只读授权已失效，需要本人重新授权。原账本和记忆已保留。")
 
 
 class Grant(BaseModel, extra="forbid"):
@@ -161,6 +167,56 @@ def broker_lock() -> FileLock:
     return FileLock(private_dir(workspace().root) / "tzzb.lock", timeout=120)
 
 
+def _credential(path: Path) -> dict:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(record, dict) or not isinstance(record.get("access_token"), str)
+            or not record["access_token"].strip()):
+        raise ValueError
+    expires = record["expires_at"]
+    if expires is not None and (type(expires) not in (int, float) or not math.isfinite(expires)):
+        raise ValueError
+    if type(record.get("reauthorization_required", False)) is not bool:
+        raise ValueError
+    if record.get("refresh_token") is not None and not all(
+        isinstance(record.get(k), str) and record[k].strip() for k in ("client_id", "refresh_token")
+    ):
+        raise ValueError
+    return record
+
+
+def _credential_state(record: dict) -> str:
+    if record.get("reauthorization_required"):
+        return "needs_reauthorization"
+    expires = record["expires_at"]
+    if expires is not None:
+        now = time.time()
+        if record.get("refresh_token") and expires <= now + 30:
+            return "refresh_pending"
+        if expires <= now:
+            return "needs_reauthorization"
+    return "saved"
+
+
+def broker_auth(path: Path) -> str:
+    """Local evidence only. A status query must never refresh or contact the broker."""
+    try:
+        return _credential_state(_credential(path))
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, KeyError, OverflowError):
+        return "unavailable"
+
+
+def mark_reauthorization_required():
+    # The caller holds broker_lock. A new grant atomically replaces this flag with its credentials.
+    with authorized_write():
+        record = _credential(token_path())
+        if _credential_state(record) != "needs_reauthorization":
+            save_private_json(token_path(), {**record, "reauthorization_required": True})
+
+
 def _request_token(client_id: str, **params: str) -> OAuthToken:
     try:
         with httpx2.Client(timeout=20, trust_env=False) as client:
@@ -172,13 +228,18 @@ def _request_token(client_id: str, **params: str) -> OAuthToken:
                     **params,
                 },
             )
+            if params["grant_type"] == "refresh_token" and response.status_code in (400, 401):
+                error = response.json()
+                if isinstance(error, dict) and error.get("error") == "invalid_grant":
+                    raise ReauthorizationRequired()
             token = OAuthToken.model_validate(response.raise_for_status().json())
-        if (not token.access_token.strip() or ("scope" in token.model_fields_set and token.scope != SCOPE)
+        if (not token.access_token.strip() or (token.refresh_token is not None and not token.refresh_token.strip())
+                or ("scope" in token.model_fields_set and token.scope != SCOPE)
                 or (token.expires_in is not None and token.expires_in <= 0)):
             raise BrokerError("投资账本返回的令牌或授权范围异常")
         return token
     except (httpx2.HTTPError, ValueError):
-        raise BrokerError("投资账本令牌获取失败，请检查网络或重新执行 broker connect") from None
+        raise BrokerError("暂时无法获取投资账本授权，请检查网络后重试。") from None
 
 
 def verify_code_scope(client_id: str, redirect: str, code: str, verifier: str) -> bool:
@@ -213,17 +274,18 @@ def manage_broker(grant: Grant | None) -> dict:
         return {"broker_credentials_saved": True}
 
 
-def access_token(*, refresh: bool = False) -> str:
-    """Caller holds the workspace lock until the complete snapshot has been saved."""
+def access_token(*, refresh: bool = False) -> tuple[str, bool]:
+    """Return the token and whether this request already refreshed it under broker_lock."""
     access = tool_access.get()
     if access and not access.valid():
         raise BrokerError("工作区连接已失效")
     try:
-        record = json.loads(token_path().read_text(encoding="utf-8"))
-        expires = record["expires_at"]
-        if refresh or (expires is not None and expires <= time.time() + 30):
-            if not record.get("refresh_token"):
-                raise BrokerError("投资账本授权已过期，需要本人重新授权。")
+        record = _credential(token_path())
+        state = _credential_state(record)
+        if state == "needs_reauthorization" or (refresh and not record.get("refresh_token")):
+            raise ReauthorizationRequired()
+        refreshed = refresh or state == "refresh_pending"
+        if refreshed:
             record = _exchange(
                 record["client_id"],
                 grant_type="refresh_token",
@@ -231,6 +293,6 @@ def access_token(*, refresh: bool = False) -> str:
             )
             with authorized_write():
                 save_private_json(token_path(), record)
-        return record["access_token"]
-    except (OSError, ValueError, KeyError, TypeError):
+        return record["access_token"], refreshed
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         raise BrokerError("没有可用的投资账本授权，无法同步持仓。仍可查询公开行情。") from None

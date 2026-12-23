@@ -295,7 +295,7 @@ def test_revocation_during_first_query_prevents_refresh(pilot, monkeypatch):
 
     async def expired(token):
         revoke(p)
-        raise PermissionError
+        raise mobile_ledger.tzzb_adapter.BrokerUnauthorized
 
     monkeypatch.setattr(mobile_ledger.tzzb_adapter, "_fetch", expired)
     result = request(p.client, "alice", p.token, "copilot_sync_portfolio")
@@ -554,3 +554,103 @@ def test_workspace_without_mobile_service(pilot):
             "state":"unavailable", "broker_prompt_deferred":True, "broker_available":False, "host_action":None}
         assert call(pilot, "memory_update_profile", notes="未部署")["status"] == "saved"
         assert not pilot.calls
+
+
+@pytest.mark.parametrize("outcome", ["same", "replace", "cancel", "reconnect", "credentials", "accounts",
+                                    "network", "write", "expired"])
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_workspace_broker_renewal_only_replaces_confirmed_credentials(pilot, outcome, monkeypatch):
+    p = pilot
+    connect(p)
+    p.batch.accounts[0].account.account_key = "common:123456789"
+    save_first(p)
+    assert call(p, "memory_update_profile", notes="保留记忆")["status"] == "saved"
+    root, = p.users.iterdir()
+    credentials = root / "tzzb.json"
+    saved = {**json.loads(credentials.read_text()), "access_token": "old-secret", "expires_at": 0,
+             "refresh_token": None}
+    mobile_ledger.save_private_json(credentials, saved)
+    before = credentials.read_bytes()
+    assert call(p, "copilot_sync_portfolio")["status"] == "failed"
+    status = call(p, "copilot_status")
+    assert status["workspace_access"] and not status["ready"] and status["stale"]
+    assert status["broker_auth"] == "needs_reauthorization"
+    assert "old-secret" not in json.dumps(status)
+    assert call(p, "copilot_connection")["host_action"] is None
+    assert call(p, "copilot_connection", action="connect") == {
+        "state": "needs_reauthorization", "host_action": "connect_broker"}
+    assert "https://" not in p.dm("授权账本")
+    if outcome == "replace":
+        p.batch.accounts[0].account.account_key = "common:987654321"
+    if outcome == "network":
+        p.fault = "query"
+    phrase = p.phone(lambda text: guided(p, text)["text"])
+    assert call(p, "copilot_connection")["state"] == "waiting_for_broker"
+    card = guided(p, phrase)
+    if outcome == "network":
+        assert "action" not in card and "未保存" in card["text"]
+    else:
+        assert "仅更换" in card["text"] and card["action"] not in card["text"]
+        assert "123456789" not in card["text"] and "987654321" not in card["text"]
+        assert call(p, "copilot_connection")["state"] == "confirm_accounts"
+        if outcome == "replace":
+            assert "减少：普通尾号 6789" in card["text"] and "新增：普通尾号 4321" in card["text"]
+        else:
+            assert "账户与原账本一致" in card["text"]
+        confirm = "确认账本 " + card["action"]
+        if outcome == "cancel":
+            assert "已取消" in guided(p, "取消账本")["text"]
+        elif outcome == "reconnect":
+            connect(p)
+        elif outcome == "credentials":
+            mobile_ledger.save_private_json(credentials, {**saved, "access_token": "updated-secret"})
+            before = credentials.read_bytes()
+        elif outcome == "accounts":
+            p.batch.accounts[0].account.account_key = "common:87654321"
+            db = LedgerDatabase(root / "portfolio_ledger.db")
+            p.batch.accounts.append(p.batch.accounts[1].model_copy(deep=True))
+            p.batch.accounts[-1].account.account_key = "common:123456789"
+            db.save_batch(p.batch)
+        elif outcome == "write":
+            def fail(*args):
+                raise OSError("private details")
+            monkeypatch.setattr(mobile_ledger, "save_private_json", fail)
+        elif outcome == "expired":
+            monkeypatch.setattr(mobile_ledger, "time", type("Clock", (), {"monotonic": lambda: float("inf")}))
+        reply = guided(p, confirm)["text"]
+        assert "private" not in reply and "已更新" not in guided(p, confirm)["text"]
+        assert ("已更新" in reply) == (outcome in ("same", "replace"))
+    assert call(p, "memory_query")["investor_profile"]["notes"] == "保留记忆"
+    original = call(p, "copilot_get_daily_brief")
+    assert len(original["accounts"]) == (3 if outcome == "accounts" else 2)
+    if outcome in ("same", "replace"):
+        assert json.loads(credentials.read_text())["access_token"] == "private-token"
+        assert original["stale"] and "123456789" in json.dumps(original)
+        assert call(p, "copilot_status")["broker_auth"] == "saved"
+        result = call(p, "copilot_sync_portfolio")
+        if outcome == "replace":
+            assert result["status"] == "partial" and "confirmation_token" not in result
+            assert call(p, "copilot_connection")["state"] == "review_accounts"
+        else:
+            assert result["status"] == "complete"
+    else:
+        assert before == credentials.read_bytes()
+
+
+def test_broker_status_across_cli_stdio_and_http(sdk_remote, capsys, monkeypatch):
+    key = KeyStore().issue()["api_key"]
+    monkeypatch.setenv("STOCK_COPILOT_API_KEY", key)
+    with local_workspace(Credentials(key)) as ws:
+        mobile_ledger.save_private_json(ws.root / "tzzb.json", {"access_token": "secret", "expires_at": 0})
+        expected = mcp_server.copilot_status()
+        assert expected["broker_auth"] == "needs_reauthorization" and expected["status"] == "no_snapshot"
+        assert "secret" not in json.dumps(expected)
+        assert asyncio.run(mcp_server.mcp.call_tool("copilot_status", {})).structured_content == expected
+    for remote in (False, True):
+        if remote:
+            monkeypatch.setenv("STOCK_COPILOT_SERVER", "http://127.0.0.1:8000/mcp")
+        assert cli.dispatch(cli.build_parser().parse_args(["status"])) == 0
+        assert json.loads(capsys.readouterr().out) == expected
+        assert cli.dispatch(cli.build_parser().parse_args(["connection", "connect"])) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "state": "needs_reauthorization", "host_action": "connect_broker"}

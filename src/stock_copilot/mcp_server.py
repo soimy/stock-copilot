@@ -28,7 +28,7 @@ from .market.risk import portfolio_risk
 from .market.web_search import FinancialWebSearchService
 from .review import decision_review
 from .sync.tzzb_adapter import trade_history
-from .sync.oauth import BrokerError, token_path
+from .sync.oauth import BrokerError, broker_auth, token_path
 from .watch import store as watch
 
 
@@ -90,14 +90,22 @@ def _service() -> CopilotContextService:
     return CopilotContextService()
 
 
+def _connection_status() -> dict:
+    if access := tool_access.get():
+        return access.status()
+    auth = broker_auth(token_path())
+    state = {"missing": "needs_broker", "saved": "ready", "refresh_pending": "ready"}.get(auth, auth)
+    return {"connection_state": state, "broker_auth": auth}
+
+
 @mcp.tool(
     name="copilot_status",
-    description="返回个人或服务器模式、当前工作区及账本状态，不含凭证或服务器路径。",
+    description="查看工作区、同花顺本地授权状态 broker_auth、最近同步与持仓时效。查询不联网验权，saved 或 ready 不能证明持仓最新。",
 )
 def copilot_status() -> dict[str, Any]:
     ws = workspace()
     access = tool_access.get()
-    status = access.status() if access else {}
+    status = _connection_status()
     preference = access.connection_preference if access else ws.root / "broker-prompt-deferred.json"
     if preference.is_file():
         status["broker_prompt_deferred"] = True
@@ -124,8 +132,8 @@ def copilot_connection(
 ) -> dict[str, Any]:
     ws = workspace()
     access = tool_access.get()
-    status = access.status() if access else {}
-    state = status.get("connection_state") if access else ("ready" if token_path().is_file() else "needs_broker")
+    status = _connection_status()
+    state = status["connection_state"]
     preference = access.connection_preference if access else ws.root / "broker-prompt-deferred.json"
     if preference.parent.is_symlink() or preference.is_symlink():
         raise ToolError("连接偏好路径异常")
@@ -136,7 +144,8 @@ def copilot_connection(
         state = "review_accounts"
     host_action = None
     if action == "connect" and status.get("broker_available") is not False:
-        host_action = {"needs_workspace": "connect_workspace", "needs_broker": "connect_broker"}.get(state)
+        host_action = {"needs_workspace": "connect_workspace", "needs_broker": "connect_broker",
+                       "needs_reauthorization": "connect_broker"}.get(state)
     elif action == "connect_workspace" and state == "needs_workspace":
         host_action = "connect_workspace"
     elif action == "disconnect" and (access or state != "needs_broker"):
