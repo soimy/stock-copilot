@@ -44,6 +44,8 @@ description: >-
 
 只讨论策略、写入逻辑卡或记录 WATCH 不会启用盯盘。按[策略盯盘说明](../../../README.md#策略盯盘)把用户确认的条件、有效期和需复核的问题整理成计划。不得自行设定交易阈值。创建或替换调用 `copilot_put_watch_plan`，查看和管理用 `copilot_list_watch_plans`、`copilot_control_watch_plan`。核实宿主已启动 `watchlist run` 或定时调用 `copilot_scan_watchlist`，仅保存计划不能宣称正在监控。按游标用 `copilot_get_watch_events` 补取，按工作区和事件 ID 去重，跳过失效事件。
 
+创建或替换前用 `copilot_preview_watch_plan` 核对摘要与实际条件。向用户说明量化阈值、复核问题、全局防守、冷却期间仍检查的条件及终止出口。核实 `check_volume`，不得将单纯价格条件描述成放量确认。对 `stage_limited` 检查未覆盖的阶段。若强信号须在等待复核或冷却时直推，经授权按[独立直推示例](../../../docs/superpowers/specs/2026-12-21-watch-plan-design.md#独立直推)拆分，核实两份计划均在运行并处理信号冲突。
+
 仅 `review.requested` 需要研判。核对原计划、证据来源、时效和工作区，按需调用现有工具，使用 `copilot_resolve_watch_review` 回传结果。核对回执中的 `resolution.effective_result` 和 `resolution.reason`，提交 `CONFIRMED` 仍可能改判。宿主只按有效的 `notify.requested` 通知用户，明确风险无需等待模型。普通扫描和回执不写投资记忆，实质性投顾结论仍遵守下方写回约定。
 
 - 等待行情时回传 `WAIT`。只等用户决定时，按授权暂停短期计划，避免反复复核。暂停会关闭该计划未处理的事件并停止全部规则。用户同意继续后从初始阶段恢复，不再回传旧请求。

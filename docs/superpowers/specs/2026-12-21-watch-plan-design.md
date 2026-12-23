@@ -78,6 +78,49 @@
 
 这份计划里，只有进入 `review` 和执行 `notify` 会产生对外业务事件。`seek → confirm`、等待新分钟线、超时和冷却全由工具处理。纯量化策略可直接在跳转上声明 `notify`，省去复核阶段。全局防守条件与机会观察时段分开。
 
+### 独立直推
+
+合成示例中，达到 10 时进入复核，达到 11 时应立即提醒，即使正在复核或冷却。将下列两个对象分别作为 `plan` 预览，经授权后用不同的 `request_id` 保存。第一份负责直推。第二份用相同的无通知防守条件关闭低优先级复核，避免继续处理旧请求。
+
+```json
+[
+  {
+    "symbol": "600001.SH",
+    "valid_from": "2026-12-21T09:30:00+08:00",
+    "valid_until": "2026-12-21T14:57:00+08:00",
+    "initial": "watch",
+    "states": {
+      "watch": {"transitions": [{"when": {"gte": ["quote.price", 11]}, "to": "done", "notify": "opportunity"}]},
+      "done": {"terminal": true}
+    }
+  },
+  {
+    "symbol": "600001.SH",
+    "valid_from": "2026-12-21T09:30:00+08:00",
+    "valid_until": "2026-12-21T14:57:00+08:00",
+    "initial": "watch",
+    "guards": [{"when": {"gte": ["quote.price", 11]}, "to": "done"}],
+    "states": {
+      "watch": {"transitions": [{"when": {"gte": ["quote.price", 10]}, "to": "review"}]},
+      "review": {
+        "question": "是否符合约定的复核条件？",
+        "on_result": {
+          "CONFIRMED": {"to": "done", "notify": "opportunity"},
+          "WAIT": {"to": "cooldown"},
+          "INSUFFICIENT_DATA": {"to": "cooldown"},
+          "INVALIDATED": {"to": "done"}
+        },
+        "timeout": {"seconds": 120, "to": "cooldown"}
+      },
+      "cooldown": {"timeout": {"seconds": 300, "to": "watch"}},
+      "done": {"terminal": true}
+    }
+  }
+]
+```
+
+仅在高优先级触发后应结束低优先级计划时使用上述防守跳转。两份计划各自取决于自己的扫描和生命周期。单独回传复核只推进原计划，不能代替扫描另一份计划。跨计划不保证原子执行，宿主应核实独立计划已生效，核对旧事件的有效性并避免重复转发。
+
 ### 条件、时间和优先级
 
 1. **校验后启用。** 必须有明确有效期、存在的初始阶段和跳转目标。行情阶段须提供按顺序排列的 `transitions` 或 `timeout`。复核阶段必须定义问题、四种结果分支和超时出口。结束阶段无出口。拒绝未知字段、无效区间、非有限数值、非正时长和无法到达的阶段。允许回到先前阶段。
@@ -107,6 +150,7 @@
 
 | CLI | MCP | 行为 |
 | --- | --- | --- |
+| `watchlist preview --stdin` | `copilot_preview_watch_plan` | 只传 `plan`，校验结构并预览执行范围，不保存或扫描。 |
 | `watchlist put --stdin` | `copilot_put_watch_plan` | 传入 `request_id` 和 `plan`（上节的 JSON），替换时另传 `plan_id` 和 `revision`。同一请求重试返回原结果，同 ID 不同内容报错。返回 ID、版本和生效规则。 |
 | `watchlist list` | `copilot_list_watch_plans` | 查看计划、当前阶段、进入时间、最后扫描及数据时间、缺失项、待复核和投递故障。可按计划 ID 筛选。 |
 | `watchlist pause / resume / cancel` | `copilot_control_watch_plan` | 按计划 ID、版本和操作修改生命周期，取消及到期不可恢复。 |

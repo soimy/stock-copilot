@@ -163,6 +163,40 @@ def test_expiry_and_cancel_disallow_old_reviews(watch):
     assert not store.events()["events"][0]["active"]
 
 
+def test_preview_has_no_storage_dependency_and_reports_expiry(watch, monkeypatch):
+    store, clock = watch
+    monkeypatch.setattr(store, "_db", lambda: pytest.fail("preview touched the ledger"))
+    plan = dict(example(), summary="放量", guards=[], states={
+        "seek": {"transitions": [{"when": {"all": [{"gt": ["quote.price", 11]},
+                {"gte": ["minute.volume_5m_vs_prior", 1.5]}]}, "to": "done", "notify": "opportunity"}]},
+        "done": {"terminal": True},
+    })
+    clock[0] = START.replace(hour=15)
+    preview = store.preview(plan)
+    assert preview["expired"] and not preview["stage_notifications"][0]["warnings"]
+
+
+@pytest.mark.parametrize("waiting", ["review", "cooldown"])
+def test_independent_opportunity_supersedes_old_review_and_survives_cooldown(watch, monkeypatch, waiting):
+    store, clock = watch
+    spec = Path(__file__).parents[1] / "docs/superpowers/specs/2026-12-21-watch-plan-design.md"
+    sample = spec.read_text().split("### 独立直推", 1)[1].split("```json", 1)[1].split("```", 1)[0]
+    strong, normal = json.loads(sample)
+    direct = store.put("direct", strong)["plan_id"]
+    other = store.put("review", normal)["plan_id"]
+    request, = store.scan()["events"]
+    assert request["plan_id"] == other and request["type"] == "review.requested"
+    if waiting == "cooldown":
+        store.resolve(request["event_id"], 1, "WAIT", "test")
+    assert store.plans(other)["plans"][0]["state"] == waiting
+    clock[0] += timedelta(seconds=15)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 11) for s in needs})
+    alert, = store.scan()["events"]
+    assert alert["plan_id"] == direct and alert["reason"] == "opportunity"
+    assert not store.events()["events"][0]["active"] and not store.scan()["events"]
+    assert store.plans(other)["plans"][0]["status"] == "completed"
+
+
 def test_readme_risk_plan_stays_active_while_user_decides(watch, monkeypatch):
     store, clock = watch
     readme = (Path(__file__).parents[1] / "README.md").read_text()

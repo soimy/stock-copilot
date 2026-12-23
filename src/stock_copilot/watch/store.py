@@ -11,7 +11,7 @@ from ..ledger_db import LedgerDatabase
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
 from . import engine, market, webhook
-from .rules import RESULTS, validate_plan
+from .rules import RESULTS, fields, validate_plan
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_plans(
@@ -110,14 +110,51 @@ def _close(db, pid, reason):
     db.execute("UPDATE watch_events SET closed=? WHERE plan_id=? AND closed IS NULL", (reason, pid))
 
 
+def _validated(plan):
+    try:
+        return validate_plan(plan)
+    except ValueError as exc:
+        raise WatchError(str(exc)) from None
+
+
+def preview(plan):
+    """Describe a draft without fetching data, touching storage or inferring intent."""
+    plan = _validated(plan)
+    scans, notifications = {}, {}
+    reviews, terminals = [], []
+    for name, state in plan["states"].items():
+        if state.get("terminal"):
+            terminals.append(name)
+            continue
+        if "question" in state:
+            reviews.append(name)
+        scans[name] = sorted(engine.needed(plan, {"state": name}))
+        for edge in state.get("transitions", []):
+            if "notify" not in edge:
+                continue
+            key = _json([edge["notify"], edge["when"]])
+            if key not in notifications:
+                notifications[key] = dict(when=edge["when"], notify=edge["notify"], states=[],
+                                          fields=sorted(fields(edge["when"])), warnings=[])
+            active = notifications[key]["states"]
+            if not active or active[-1] != name:
+                active.append(name)
+    volume = any(word in plan.get("summary", "") for word in ("放量", "缩量", "量比", "成交量"))
+    for alert in notifications.values():
+        if len(alert["states"]) < len(scans):
+            alert["warnings"].append("stage_limited")
+        if volume and "minute.volume_5m_vs_prior" not in alert["fields"]:
+            alert["warnings"].append("check_volume")
+    return {"plan": plan, "expired": now() >= datetime.fromisoformat(plan["valid_until"]),
+            "scan_fields": scans, "review_states": reviews, "terminal_states": terminals,
+            "stage_notifications": list(notifications.values())}
+
+
 def put(request_id, plan, plan_id=None, revision=None):
     _text(request_id)
     if (plan_id is None) != (revision is None):
         raise WatchError("替换计划须同时指定计划 ID 和版本")
-    try:
-        plan = validate_plan(plan)
-    except ValueError as exc:
-        raise WatchError(str(exc)) from None
+    plan = _validated(plan)
     payload = _json([plan_id, revision, plan])
     with _db() as db, db:
         db.execute("BEGIN IMMEDIATE")

@@ -201,7 +201,16 @@ def _watch_call(fn, *args):
 
 
 @mcp.tool(description=(
-    "仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。经授权可单独建立持续防守计划，计划之间互不拦截。"
+    "只读预览与 put 相同的 plan 对象，返回规范化规则、各阶段扫描字段、复核和终止阶段。"
+    "stage_notifications 只列普通阶段直推。核对 stage_limited 的未覆盖阶段和 check_volume 量能提示。"
+    "需在复核或冷却期间持续判断的直推条件应独立建计划。预览不保存、不取行情。"
+))
+def copilot_preview_watch_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return _watch_call(watch.preview, plan)
+
+
+@mcp.tool(description=(
+    "先用 copilot_preview_watch_plan 核对执行范围，仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。经授权可单独建立持续防守计划，计划之间互不拦截。"
     "plan 必填 symbol、valid_from 和 valid_until（带时区 ISO 时间）、initial（初始阶段名）、states（阶段名到对象）。"
     '单次风险示例（持续防守应在风险解除后跳回观察）{"transitions":[{"when":{"lte":["quote.price",9.6]},"to":"end","notify":"risk"}]}，'
     '结束阶段 {"terminal":true}。可选 guards 为优先跳转数组。阶段可设 timeout={"seconds":120,"to":"end"}。'
@@ -252,7 +261,8 @@ _PORTFOLIO_PARAMS = {
     for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers,
                copilot_get_intraday_pulse, copilot_get_trades, copilot_get_flash, copilot_get_alerts,
                copilot_execution_memo, copilot_get_portfolio_risk, copilot_get_decision_review,
-               copilot_put_watch_plan, copilot_list_watch_plans, copilot_control_watch_plan,
+               copilot_preview_watch_plan, copilot_put_watch_plan, copilot_list_watch_plans,
+               copilot_control_watch_plan,
                copilot_scan_watchlist, copilot_get_watch_events, copilot_resolve_watch_review)
 }
 
