@@ -1,12 +1,12 @@
 """Workspace-scoped plan progress and transactional event history."""
 
 import json
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime
 from secrets import token_hex
 from time import monotonic
 
-from ..auth import workspace
+from ..auth import authorized_write, workspace
 from ..ledger_db import LedgerDatabase
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
@@ -72,7 +72,7 @@ def _text(value):
 
 @contextmanager
 def _db():
-    with closing(LedgerDatabase()._connect()) as db:
+    with LedgerDatabase()._connect() as db:
         db.executescript(_SCHEMA)
         yield db
 
@@ -105,7 +105,7 @@ def _latest(db):
 
 
 def plans(plan_id=None):
-    with _db() as db, db:
+    with _db() as db:
         db.execute("BEGIN")
         rows = [_get(db, plan_id)] if plan_id is not None else db.execute("SELECT * FROM watch_plans")
         items = [_view(r["plan_id"], r["revision"], json.loads(r["plan"]), json.loads(r["progress"]))
@@ -182,7 +182,7 @@ def put(request_id, plan, plan_id=None, revision=None):
         raise WatchError("替换计划须同时指定计划 ID 和版本")
     plan = _validated(plan)
     payload = _json([plan_id, revision, plan])
-    with _db() as db, db:
+    with authorized_write(), _db() as db:
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute("SELECT * FROM watch_requests WHERE request_id=?", (request_id,)).fetchone()
         if previous:
@@ -214,7 +214,7 @@ def put(request_id, plan, plan_id=None, revision=None):
 def control(plan_id, revision, action):
     if type(revision) is not int or action not in ("pause", "resume", "cancel"):
         raise WatchError("无效的计划操作或版本")
-    with _db() as db, db:
+    with authorized_write(), _db() as db:
         db.execute("BEGIN IMMEDIATE")
         row = _get(db, plan_id, revision)
         plan, p = json.loads(row["plan"]), json.loads(row["progress"])
@@ -343,7 +343,7 @@ def scan():
         for attempt in range(2):
             quotes = _collect(rows)
             recheck = {}
-            with db:
+            with authorized_write(), db:
                 db.execute("BEGIN IMMEDIATE")
                 workspace()
                 at = now()
@@ -419,7 +419,7 @@ def resolve(event_id, revision, result, rationale):
             if saved:
                 return saved
             quotes = _collect([row], result)
-            with db:
+            with authorized_write(), db:
                 db.execute("BEGIN IMMEDIATE")
                 workspace()
                 at = now()

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -163,12 +165,14 @@ class LedgerDatabase:
         self.db_path = db_path
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        # Finish the transaction and close the WAL before a new workspace can be renamed.
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -239,8 +243,9 @@ class LedgerDatabase:
             **extra,
         }
 
+    @classmethod
     def _check_batch(
-        self, batch: SyncBatchResult, previous: dict, confirmation: str | None
+        cls, batch: SyncBatchResult, previous: dict, confirmation: str | None
     ) -> dict:
         # Always verify at the storage boundary. A caller's default True is not evidence.
         finalize_batch_verification(batch)
@@ -252,19 +257,19 @@ class LedgerDatabase:
         errors = {i["code"] for i in issues if i["severity"] == "ERROR"}
         if not batch.passed_verification:
             if errors and errors <= {"TOTAL_MV_MISMATCH", "POSITION_MV_MISMATCH"}:
-                return self._rejection(
+                return cls._rejection(
                     previous, "partial", "持仓明细与市值不一致，未更新快照，请核实账本。", issues
                 )
-            return self._rejection(
+            return cls._rejection(
                 previous, "failed", "账户为空或持仓未通过校验，未更新快照。", issues
             )
 
         try:
             day = iso_date(batch.snapshot_date)
         except ValueError:
-            return self._rejection(previous, "failed", "批次日期无效，未更新快照。", issues)
+            return cls._rejection(previous, "failed", "批次日期无效，未更新快照。", issues)
         if previous["latest_snapshot_date"] and day < previous["latest_snapshot_date"]:
-            return self._rejection(previous, "failed", "批次日期早于最新快照，未更新快照。", issues)
+            return cls._rejection(previous, "failed", "批次日期早于最新快照，未更新快照。", issues)
 
         actual = {s.account.account_key: s.last_broker_sync_at for s in batch.accounts}
         if len(actual) != len(batch.accounts) or any(
@@ -272,7 +277,7 @@ class LedgerDatabase:
             or any(t.trade_date != batch.snapshot_date for t in s.today_trades)
             for s in batch.accounts
         ):
-            return self._rejection(
+            return cls._rejection(
                 previous, "failed", "批次账户重复或日期不一致，未更新快照。", issues
             )
         baseline = previous["last_broker_sync_at"].keys()
@@ -285,7 +290,7 @@ class LedgerDatabase:
             and added == previous.get("added_accounts")
         )
         if missing and not confirmed:
-            return self._rejection(
+            return cls._rejection(
                 previous,
                 "partial",
                 "账户减少或替换，已保留原快照。核实差异后用 sync --confirm-accounts 加确认码重新同步。",
@@ -295,7 +300,7 @@ class LedgerDatabase:
                 confirmation_token=secrets.token_hex(12),
             )
         if confirmation and not confirmed:
-            return self._rejection(previous, "failed", "账户变更确认已失效，请重新同步。", issues)
+            return cls._rejection(previous, "failed", "账户变更确认已失效，请重新同步。", issues)
         now = _now()
         return {
             "status": "complete",
@@ -313,23 +318,27 @@ class LedgerDatabase:
             conn.execute("BEGIN IMMEDIATE")
             report = self._check_batch(batch, self.sync_status(conn), confirm_accounts)
             if report["status"] == "complete":
-                conn.execute(
-                    "DELETE FROM daily_position_snapshots WHERE snapshot_date=?",
-                    (batch.snapshot_date,),
-                )
-                conn.execute(
-                    "DELETE FROM daily_account_snapshots WHERE snapshot_date=?",
-                    (batch.snapshot_date,),
-                )
-                conn.execute("DELETE FROM trade_records WHERE trade_date=?", (batch.snapshot_date,))
-                for snap in batch.accounts:
-                    self._upsert_account_snapshot(conn, snap, batch.source)
-                reconcile(conn, batch.snapshot_date)
+                self._replace_snapshot(conn, batch)
                 freshness = position_freshness(report, conn=conn)
             self._record(conn, report)
         if report["status"] != "complete":
             raise SyncRejected(report)
         return {**report, **freshness}
+
+    def _replace_snapshot(self, conn: sqlite3.Connection, batch: SyncBatchResult) -> None:
+        """Replace a verified batch inside the caller's ledger transaction."""
+        conn.execute(
+            "DELETE FROM daily_position_snapshots WHERE snapshot_date=?",
+            (batch.snapshot_date,),
+        )
+        conn.execute(
+            "DELETE FROM daily_account_snapshots WHERE snapshot_date=?",
+            (batch.snapshot_date,),
+        )
+        conn.execute("DELETE FROM trade_records WHERE trade_date=?", (batch.snapshot_date,))
+        for snap in batch.accounts:
+            self._upsert_account_snapshot(conn, snap, batch.source)
+        reconcile(conn, batch.snapshot_date)
 
     def _upsert_account_snapshot(
         self, conn: sqlite3.Connection, snap: AccountSnapshot, source: str

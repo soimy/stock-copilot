@@ -8,6 +8,8 @@ Stock-Copilot 通过同花顺投资账本官方 MCP 只读同步股票和场内 
 
 项目处于早期开发阶段，仅提供查询和记录功能，不提供交易委托。部署前请阅读[数据存储与访问边界](docs/multi-user.md#存储与边界)。
 
+[微信股票助理](docs/weixin-market.md)和个人版共用同一份 MCP 工具注册表。已添加好友可直接查行情，按需连接自己的工作区使用投资记忆和盯盘。本人可在私聊申请[手机接入同花顺只读账本](docs/mobile-ledger.md)，也可暂不接入。两名好友在普通移动网络上的全流程仍待真人验收。
+
 ## 选择部署方式
 
 | | 本机个人版 | 服务器多用户版 |
@@ -90,6 +92,8 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `memory record-turn --stdin` | `memory_record_turn` | 记录决策 |
 | `search` / `fetch-url` | `copilot_web_search` / `copilot_fetch_url` | 可选的第三方搜索与正文抓取，见 [.env.example](.env.example) |
 
+使用 `brief --redact-identifiers` 或 `copilot_get_daily_brief(redact_identifiers=true)` 可将结构化账户标识和显示名替换为本次结果内一致的别名。金额、持仓、合并权重和流水仍可见。别名不能跨请求追踪，自由文本中的个人信息需另行核对。接入完整工作区后，账本和投资记忆一起可用。某个账户缺少资产、市值或现金时，对应合计为 `null`。
+
 读取历史快照用 `brief --date YYYY-MM-DD` 或 `dossier ALL --date YYYY-MM-DD`。日期只选择本地持仓快照，行情仍按查询时点获取。实时同步不接受日期，`brief --sync` 也不能加 `--date`。
 
 ## 风险与决策复盘
@@ -129,7 +133,7 @@ stock-copilot review --symbol 600001.SH --limit 100
 **启用前预览。** 给 `watchlist preview --stdin` 或 `copilot_preview_watch_plan` 传入 `{"plan": ...}`，不带请求 ID。预览不写入计划、不请求行情。检查 `expired` 和规范化的 `plan`，逐项核对全局 `guards`、复核问题和出口、超时及终止阶段。
 
 - `scan_fields` 列出各非终止阶段常规扫描使用的字段，包含全局防守。复核确认时还会复查实际来源条件。
-- `stage_notifications` 按条件和通知类型列出普通阶段直推。全局防守和复核出口另见 `plan`。`stage_limited` 提醒该直推只在列出的阶段检查。若要求等待复核和冷却时仍可直推，参考[独立直推示例](docs/dev/specs/2026-12-21-watch-plan-design.md#独立直推)。
+- `stage_notifications` 按条件和通知类型列出普通阶段直推。全局防守和复核出口另见 `plan`。`stage_limited` 提醒该直推只在列出的阶段检查。若要求等待复核和冷却时仍可直推，参考[独立直推示例](docs/dev/2026-12-21-watch-plan-design.md#独立直推)。
 - `check_volume` 提醒摘要提到放量、缩量、量比或成交量，而这条直推条件未引用 `minute.volume_5m_vs_prior`。提示只供核对，不能证明语义一致。摘要不会自动生成规则。
 
 下面用合成数据演示独立风险计划。首次观测到价格不高于阈值时提醒一次，观测到回升至阈值上方后才重新启用提醒。先核对工作区，再把有效期换成用户同意的北京时间范围。创建请求使用唯一 `request_id`，重试沿用同一 ID。替换时另传当前 `plan_id` 和 `revision`。
@@ -169,7 +173,7 @@ stock-copilot watchlist run --interval 30
 
 **排查漏扫。** 查看 `scan_stats.first_scan_at`、`last_scan_at` 和 `max_scan_gap_seconds`。最大间隔按相邻有效扫描的判断时间计算，跨午休扣除 90 分钟。只有一轮时最大间隔为空。计划上的 `last_missing_at` 和 `last_missing_fields` 在行情恢复后仍保留，`max_consecutive_missing` 记录该版本连续缺行情的最多检查次数。复核取数不计入这些扫描指标。
 
-**规则。** [完整多阶段示例和接口契约](docs/dev/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
+**规则。** [完整多阶段示例和接口契约](docs/dev/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
 
 | 可比较字段 | 单位 |
 | --- | --- |
@@ -205,6 +209,18 @@ stock-copilot watchlist run --interval 30
 
 ## 同步结果与账户变更
 
+用 `status` 或 `copilot_status` 核对工作区和最近同步。`broker_credentials_saved` 只表示凭证文件存在。`broker_auth` 来自本地检查，查询本身不会联网刷新。工作区已连接、已有凭证或 `connection_state=ready` 都不能证明持仓已更新。
+
+| `broker_auth` | 下一步 |
+| --- | --- |
+| `missing` | 未找到凭证。按需接入，已有账本的微信工作区缺文件时请管理员核实。 |
+| `saved` | 保存过只读授权。要查最新持仓，请同步并核对券商时间。 |
+| `refresh_pending` | 下次向同花顺取数时尝试刷新。网络中断可稍后重试，避免重复申请。 |
+| `needs_reauthorization` | 需要本人更新只读授权。本机或 API Key 用户执行 `stock-copilot broker connect`，微信用户在原私聊主动申请重连。无需先断开或删除原文件。 |
+| `unavailable` | 凭证无法安全读取。保留原文件并核实安装和权限。 |
+
+更新授权只更换凭证。随后用 `brief --sync` 或 `copilot_get_daily_brief` 的 `sync_first=true` 重新同步，按下方规则核对账户差异。认证失败时不能切换到其他工作区。
+
 用 `stock-copilot status` 查看最近一次同步。首次同步请核对账户列表。之后每次同步都与本工作区最近一次成功的账户集合比较，跨日也会检查。新增账户自动纳入。
 
 | `status` | 含义与处理 |
@@ -220,11 +236,16 @@ stock-copilot watchlist run --interval 30
 
 ## 接入 Agent
 
-同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区通过 `broker connect` 取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
+通过[仓库技能](.agents/skills/stock-copilot/SKILL.md)查看工具和调用示例。首次需要持仓且可接入时，Agent 主动询问。用户拒绝或没有账本时用 `defer` 记住偏好，之后仅由用户主动发起。用户答应或直接提出接入时调用 `copilot_connection`，无需复述固定指令。CLI 等价入口为 `stock-copilot connection [status|connect|connect_workspace|defer|cancel|disconnect|review_accounts]`。返回的 `state` 表示当前进度，`host_action` 是交给可信宿主的请求。仅发起请求时不能宣称已授权、已取消或已断开。
+
+- 个人版和 API Key 模式沿用原有身份。由本人在本机通过 `broker connect` 或 `broker disconnect` 处理同花顺凭证，关闭授权窗口可放弃本次接入。工具不会打开远端浏览器或删除凭证。
+- 逐请求人模式由宿主办理工作区连接、手机只读授权、核对及断开。连接工作区即启用全部工具，`connect_workspace` 可跳过同花顺授权。缺少持仓时可以用 `pulse MARKET`、指定标的、快讯和已有记忆。已有账本直接复用。账户减少或替换时调用 `review_accounts` 发起本人核对。确认前保留原快照，断开后保留数据。不得向 Agent 提供验证码、授权链接或确认凭据。
+
+同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区独立取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
 
 ## 开发与限制
 
-运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。[开发文档](docs/dev/README.md)收录[系统设计](docs/dev/design.md)、功能规格、实施计划和开发日志。当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
+运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。[开发文档](docs/dev/2026-12-23-index.md)收录[系统设计](docs/dev/2026-12-16-design.md)、功能规格、实施计划和开发日志。当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
 
 `positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。可卖数量仍未经券商确认，不能只凭持仓总数推断。
 

@@ -27,6 +27,7 @@ stock-copilot = "stock_copilot.cli:main"
 Repository = "https://github.com/soimy/stock-copilot"
 
 [dependency-groups]
+relay = ["mcp>=2.3.0,<3", "starlette>=1.0", "pydantic>=2.7.0", "uvicorn>=0.30"]
 dev = [
     "pytest>=8.0.0",
 ]

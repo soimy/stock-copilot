@@ -16,12 +16,12 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from filelock import FileLock
 from pydantic import BaseModel, Field
 
-from ..auth import workspace
+from ..auth import authorized_write, workspace
 from ..config import iso_date, private_dir
 from ..market.dossier import canonical_symbol, classify_asset_type
 
@@ -163,7 +163,7 @@ def _serialized_write(method):
     """Serialize read-modify-write and mirror output within one workspace only."""
     @wraps(method)
     def write(self, *args, **kwargs):
-        with self._write_lock:
+        with authorized_write(), self._write_lock:
             return method(self, *args, **kwargs)
 
     return write
@@ -218,7 +218,10 @@ class MemoryStore:
         return InvestorProfile()
 
     @_serialized_write
-    def update_profile(self, patch: dict[str, Any], harness: str = "agent") -> InvestorProfile:
+    def update_profile(
+        self, patch: dict[str, Any], harness: str = "agent", *,
+        _on_write: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> InvestorProfile:
         current = self.get_profile().model_dump()
         for k, v in patch.items():
             if k in current and v is not None:
@@ -245,11 +248,18 @@ class MemoryStore:
                 (raw_json, profile.updated_at),
             )
 
-        (self.vault_dir / "investor_profile.json").write_text(raw_json, encoding="utf-8")
+            if _on_write:
+                _on_write(conn)
+        self._mirror_profile(profile)
+        return profile
+
+    def _mirror_profile(self, profile: InvestorProfile) -> None:
+        (self.vault_dir / "investor_profile.json").write_text(
+            profile.model_dump_json(indent=2), encoding="utf-8"
+        )
         (self.vault_dir / "investor_profile.md").write_text(
             self._render_profile_md(profile), encoding="utf-8"
         )
-        return profile
 
     @staticmethod
     def _render_profile_md(p: InvestorProfile) -> str:
@@ -292,7 +302,17 @@ class MemoryStore:
         return [StockThesisCard.model_validate_json(r["card_json"]) for r in rows]
 
     @_serialized_write
-    def upsert_thesis(self, payload: dict[str, Any], harness: str = "agent") -> StockThesisCard:
+    def upsert_thesis(
+        self, payload: dict[str, Any], harness: str = "agent", *,
+        _on_write: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> StockThesisCard:
+        return self._upsert_thesis(payload, harness, _on_write=_on_write)
+
+    def _upsert_thesis(
+        self, payload: dict[str, Any], harness: str, *,
+        _on_write: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> StockThesisCard:
+        """Caller holds the workspace lock and authorization transaction."""
         if not payload.get("symbol"):
             raise ValueError("upsert_thesis 缺少必填字段 `symbol`")
         sym = canonical_symbol(str(payload["symbol"]))
@@ -345,11 +365,18 @@ class MemoryStore:
                 ),
             )
 
-        (self.theses_dir / f"{card.symbol}.json").write_text(raw_json, encoding="utf-8")
+            if _on_write:
+                _on_write(conn)
+        self._mirror_card(card)
+        return card
+
+    def _mirror_card(self, card: StockThesisCard) -> None:
+        (self.theses_dir / f"{card.symbol}.json").write_text(
+            card.model_dump_json(indent=2), encoding="utf-8"
+        )
         (self.theses_dir / f"{card.symbol}.md").write_text(
             self._render_thesis_md(card), encoding="utf-8"
         )
-        return card
 
     @staticmethod
     def _render_thesis_md(c: StockThesisCard) -> str:
@@ -465,7 +492,7 @@ class MemoryStore:
                     else (existing_card.status if existing_card else "HOLDING")
                 )
                 plan_str = f"[{rec.session_date} {d.verdict}] {d.trigger_condition} ({d.rationale})".strip()
-                self.upsert_thesis(
+                self._upsert_thesis(
                     {
                         "symbol": d.symbol,
                         "name": d.name or (existing_card.name if existing_card else ""),
@@ -475,19 +502,44 @@ class MemoryStore:
                     harness=rec.harness,
                 )
 
-        # Append to portable JSONL & human-readable daily Markdown journal
-        jsonl_path = self.journal_dir / f"{rec.session_date}.jsonl"
-        with jsonl_path.open("a", encoding="utf-8") as fp:
-            fp.write(rec.model_dump_json() + "\n")
-
-        md_path = self.journal_dir / f"{rec.session_date}.md"
-        header = f"# {rec.session_date} 投顾沟通与决策日志\n\n" if not md_path.exists() else ""
-        with md_path.open("a", encoding="utf-8") as fp:
-            if header:
-                fp.write(header)
-            fp.write(self._render_turn_md(rec))
-
+        self._write_turn_mirrors(rec)
         return rec
+
+    def _write_turn_mirrors(self, rec: TurnDecisionRecord, *, repair: bool = False) -> None:
+        """Caller holds the write lock. Repair a partial write without replaying the decision."""
+        day = iso_date(rec.session_date)
+        jsonl = self.journal_dir / f"{day}.jsonl"
+        md = self.journal_dir / f"{day}.md"
+        line = (rec.model_dump_json() + "\n").encode()
+        if repair and jsonl.exists():
+            raw = jsonl.read_bytes()
+            complete, _, tail = raw.rpartition(b"\n")
+            if tail:
+                if not line.startswith(tail):
+                    raise OSError("日志尾行与待修复记录不匹配")
+                line = line[len(tail):]
+            elif line[:-1] in complete.split(b"\n"):
+                line = b""
+        if line:
+            with jsonl.open("ab") as fp:
+                fp.write(line)
+        header = f"# {day} 投顾沟通与决策日志\n\n".encode()
+        section = self._render_turn_md(rec).encode()
+        if not md.exists():
+            section = header + section
+        elif repair:
+            raw = md.read_bytes()
+            if section in raw:
+                return
+            if (header + section).startswith(raw):
+                section = (header + section)[len(raw):]
+            else:
+                _, marker, tail = raw.rpartition(b"\n---\n\n")
+                if not marker or not section.startswith(tail):
+                    raise OSError("日志末段与待修复记录不匹配")
+                section = section[len(tail):]
+        with md.open("ab") as fp:
+            fp.write(section)
 
     @staticmethod
     def _render_turn_md(r: TurnDecisionRecord) -> str:

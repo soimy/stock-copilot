@@ -115,6 +115,8 @@ def test_normalization_and_paged_transactions():
     assert batch.passed_verification
     assert batch.source == "tzzb_mcp"
     (snap,) = batch.accounts
+    assert snap.total_asset == batch.total_asset_cny == 120
+    assert snap.cash_balance == batch.total_cash_cny == 20
     assert snap.daily_pnl_pct == 10
     assert snap.positions[0].symbol == "588200.SH"
     assert snap.positions[0].cost_price is None
@@ -177,7 +179,7 @@ def test_partial_or_failed_sync_cannot_erase_snapshot(monkeypatch):
             raise ValueError("SECRET")
 
         monkeypatch.setattr(tzzb, "_fetch", fail)
-        monkeypatch.setattr(tzzb, "access_token", lambda: "test")
+        monkeypatch.setattr(tzzb, "access_token", lambda: ("test", False))
         with pytest.raises(oauth.BrokerError) as e:
             tzzb.sync_portfolio(db)
         assert "SECRET" not in str(e.value)
@@ -188,6 +190,51 @@ def test_partial_or_failed_sync_cannot_erase_snapshot(monkeypatch):
         token = db.sync_status()["confirmation_token"]
         db.save_batch(sample(), confirm_accounts=token)
         assert db.get_summary_counts(batch.snapshot_date)["account_snapshots"] == 1
+
+
+def test_mobile_registration_requires_exact_public_client(monkeypatch):
+    redirect = "https://consent.example.org/broker/oauth/callback"
+    metadata = dict(issuer=oauth.ORIGIN + "/", code_challenge_methods_supported=["S256"],
+                    authorization_endpoint=oauth.ORIGIN + "/oauth2/authorize",
+                    registration_endpoint=oauth.ORIGIN + "/oauth2/register",
+                    token_endpoint=oauth.ORIGIN + "/oauth2/token",
+                    response_types_supported=["code"], grant_types_supported=["refresh_token", "authorization_code"],
+                    token_endpoint_auth_methods_supported=["none"])
+    posts = []
+    changes = {}
+
+    def upstream(request):
+        if request.method == "GET":
+            assert str(request.url) == oauth.ORIGIN + "/.well-known/oauth-authorization-server"
+            return httpx2.Response(200, json=discovery)
+        assert str(request.url) == oauth.ORIGIN + "/oauth2/register"
+        data = json.loads(request.content)
+        posts.append(data)
+        assert data["redirect_uris"] == [redirect] and "scope" not in data
+        return httpx2.Response(201, json={**data, "client_id": "demo", **changes})
+
+    client = httpx2.Client
+    monkeypatch.setattr(oauth.httpx2, "Client", lambda **kw: client(transport=httpx2.MockTransport(upstream), **kw))
+    discovery = metadata
+    for bad in [redirect + "?x=1", redirect.replace("https:", "http:"), redirect.replace("consent", "user@consent")]:
+        with pytest.raises(oauth.BrokerError):
+            oauth.register_client(bad)
+    for field in metadata:
+        discovery = {**metadata, field: "unexpected"}
+        with pytest.raises(oauth.BrokerError):
+            oauth.register_client(redirect)
+    assert not posts
+    discovery = metadata
+    for changes in [dict(redirect_uris=[]), dict(redirect_uris=[redirect + "/"]),
+                    dict(redirect_uris=[redirect, "https://other.example.org/"]),
+                    dict(token_endpoint_auth_method="client_secret_basic"), dict(client_secret="private"),
+                    dict(response_types=["token"]), dict(scope="tools.read other"),
+                    dict(grant_types=["authorization_code", "unexpected"])]:
+        with pytest.raises(oauth.BrokerError) as exc:
+            oauth.register_client(redirect)
+        assert "private" not in str(exc.value)
+    changes = dict(grant_types=["refresh_token", "authorization_code"])
+    assert oauth.register_client(redirect) == "demo"
 
 
 def test_oauth_loopback_and_registration(monkeypatch):
@@ -280,14 +327,14 @@ def test_remote_broker_private_and_refresh(monkeypatch):
         assert res.headers["cache-control"] == "no-store"
         with bind_workspace(lambda: store.authenticate(a["api_key"])):
             assert oauth.token_path().stat().st_mode & 0o077 == 0
-            assert oauth.access_token() == "token2"
+            assert oauth.access_token() == ("token2", True)
             assert json.loads(oauth.token_path().read_text())["refresh_token"] == "refresh"
         with bind_workspace(lambda: store.authenticate(b["api_key"])):
             with pytest.raises(oauth.BrokerError):
                 oauth.access_token()
         assert post(auth(b), {"action": "disconnect"}).status_code == 200
         with bind_workspace(lambda: store.authenticate(a["api_key"])):
-            assert oauth.access_token() == "token2"
+            assert oauth.access_token() == ("token2", False)
         assert post(auth(a), {"action": "disconnect"}).json() == {"broker_credentials_saved": False}
         with bind_workspace(lambda: store.authenticate(a["api_key"])):
             assert not oauth.token_path().exists()
@@ -321,7 +368,7 @@ def test_unauthorized_refreshes_once_and_uses_only_current_workspace(monkeypatch
     async def fetch(token):
         called.append(token)
         if token == "stale":
-            raise PermissionError
+            raise tzzb.BrokerUnauthorized
         return batch
 
     def exchange(client_id, **params):
@@ -339,7 +386,7 @@ def test_unauthorized_refreshes_once_and_uses_only_current_workspace(monkeypatch
             ),
         )
         tzzb.sync_portfolio(db)
-        assert oauth.access_token() == "renewed"
+        assert oauth.access_token() == ("renewed", False)
     with bind_workspace(lambda: store.authenticate(b["api_key"])):
         with pytest.raises(oauth.BrokerError):
             tzzb.sync_portfolio(LedgerDatabase())
@@ -372,3 +419,61 @@ def test_remote_cli_uses_authenticated_broker_route_without_tokens(monkeypatch):
         result = remote.run_remote(creds, build_parser().parse_args(["broker", action]))
         assert result == {"broker_credentials_saved": action == "connect"}
     assert requests == [grant.model_dump(), {"action": "disconnect"}]
+
+
+@pytest.mark.parametrize("failure", ["invalid_grant", "offline", "temporary", "rejected", "pre_refreshed",
+                                     "blank_refresh", "permission"])
+def test_broker_recovery_only_on_definitive_rejection(monkeypatch, failure):
+    from stock_copilot.mcp_server import copilot_connection, copilot_status, copilot_sync_portfolio
+
+    store = KeyStore()
+    key = store.issue()["api_key"]
+    calls = []
+
+    def respond(request):
+        calls.append("refresh")
+        if failure == "offline":
+            raise httpx2.ConnectError("private details")
+        if failure == "blank_refresh":
+            return httpx2.Response(200, json={"access_token": "private-new", "refresh_token": " ", "expires_in": 600})
+        if failure in ("rejected", "pre_refreshed"):
+            return httpx2.Response(200, json={"access_token": "private-new", "expires_in": 600})
+        return httpx2.Response(400 if failure == "invalid_grant" else 503,
+                               json={"error": "invalid_grant", "error_description": "private details"})
+
+    async def fetch(token):
+        calls.append("fetch")
+        if failure == "permission":
+            raise PermissionError("private details")
+        raise tzzb.BrokerUnauthorized
+
+    client = httpx2.Client
+    monkeypatch.setattr(httpx2, "Client", lambda **kw: client(transport=httpx2.MockTransport(respond), **kw))
+    monkeypatch.setattr(tzzb, "_fetch", fetch)
+    with bind_workspace(lambda: store.authenticate(key)):
+        db = LedgerDatabase()
+        batch = sample()
+        db.save_batch(batch)
+        before = db.get_summary_counts(batch.snapshot_date)
+        saved = {"client_id": "test", "access_token": "private-old", "refresh_token": "private-refresh",
+                 "expires_at": None if failure in ("rejected", "permission") else 0}
+        oauth.save_private_json(oauth.token_path(), saved)
+        assert copilot_status()["broker_auth"] == ("saved" if saved["expires_at"] is None else "refresh_pending")
+        assert not calls
+        result = copilot_sync_portfolio()
+        status = copilot_status()
+        assert status["status"] == result["status"] == "failed" and status["stale"]
+        assert status["last_success_at"] and not status["positions_recent"]
+        assert before == db.get_summary_counts(batch.snapshot_date)
+        assert "private" not in json.dumps([result, status])
+        if failure in ("invalid_grant", "rejected", "pre_refreshed"):
+            assert status["broker_auth"] == "needs_reauthorization"
+            assert copilot_connection()["host_action"] is None
+            assert copilot_connection("connect")["host_action"] == "connect_broker"
+            assert "重新授权" in copilot_sync_portfolio()["error"]
+            assert calls == {"invalid_grant": ["refresh"], "pre_refreshed": ["refresh", "fetch"],
+                             "rejected": ["fetch", "refresh", "fetch"]}[failure]
+        else:
+            assert copilot_connection("connect") == {"state": "ready", "host_action": None}
+            assert json.loads(oauth.token_path().read_text()) == saved
+            assert calls == (["fetch"] if failure == "permission" else ["refresh"])

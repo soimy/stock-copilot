@@ -136,7 +136,7 @@ def portfolio_risk(context):
     if not holdings:
         return {**out, "risk": None, "reason": "空仓"}
     assets = context["combined_portfolio_overview"]["total_asset_cny"]
-    if (assets <= 0 or any(a["total_asset"] is None for a in context["accounts"])
+    if (assets is None or assets <= 0 or any(a["total_asset"] is None for a in context["accounts"])
             or any(h["total_market_value"] <= 0 or h["total_shares"] <= 0 for h in holdings)):
         return {**out, "error": "资产或持仓市值无效"}
     days = closed_days()[-61:]

@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal
 from typing import Any
 
-from .config import iso_date
+from .auth import tool_access
+from .config import iso_date, private_dir
 from .ledger_db import LedgerDatabase, position_freshness
 from .market.dossier import MarketDossierService, canonical_symbol, classify_asset_type
 from .market.pulse import intraday_pulse
@@ -29,6 +30,44 @@ def _add(a, b):
     return a + b if a is not None and b is not None else None
 
 
+def portfolio_result(data: dict, redact_identifiers: bool = False) -> dict:
+    """Mask structured identifiers consistently within one response, including nested exposures."""
+    if not redact_identifiers and not (tool_access.get() and data.get("confirmation_token")):
+        return data
+    accounts = {}
+
+    def alias(key):
+        return accounts.setdefault(key, f"账户 {len(accounts) + 1}")
+
+    def mask(item):
+        if isinstance(item, list):
+            return [mask(row) for row in item]
+        if not isinstance(item, dict):
+            return item
+        result = {}
+        for key, value in item.items():
+            if key in {"confirmation_token", "trade_id", "ref"}:
+                continue
+            if key == "account_key":
+                result[key] = alias(value)
+            elif key in {"display_name", "broker"}:
+                result[key] = alias(item["account_key"]) if "account_key" in item else "已隐藏"
+            elif key in {"broker_age_seconds", "last_broker_sync_at", "account_strategies"} and isinstance(value, dict):
+                result[key] = {alias(k): v for k, v in value.items()}
+            elif key in {"added_accounts", "missing_accounts"} and isinstance(value, list):
+                result[key] = [alias(k) for k in value]
+            else:
+                result[key] = mask(value)
+        return result
+
+    out = mask(data)
+    if data.get("confirmation_token"):
+        out["last_error"] = "账户发生变化，需由本人核对。原快照已保留。"
+        if "error" in out:
+            out["error"] = out["last_error"]
+    return out
+
+
 class CopilotContextService:
     """Core service backing both the MCP server and the CLI commands."""
 
@@ -38,9 +77,19 @@ class CopilotContextService:
         memory_store: MemoryStore | None = None,
         market_service: MarketDossierService | None = None,
     ):
-        self.db = ledger_db or LedgerDatabase()
-        self.memory = memory_store or MemoryStore(db_path=self.db.db_path)
-        self.market = market_service or MarketDossierService()
+        access = tool_access.get()
+        self.db = ledger_db
+        self.memory = memory_store
+        if not access or access.tools is None:
+            self.db = ledger_db or LedgerDatabase()
+        if not access:
+            self.memory = memory_store or MemoryStore(db_path=self.db.db_path)
+        elif access.memory_root:
+            root = private_dir(access.memory_root)
+            self.memory = MemoryStore(root / "memory.sqlite3", root / "memory")
+        self.market = market_service or MarketDossierService(
+            public_cache_dir=access.cache_dir if access and access.tools is not None else None
+        )
 
     def get_latest_snapshot_date(self) -> str | None:
         return self.db.sync_status()["latest_snapshot_date"]
@@ -53,6 +102,8 @@ class CopilotContextService:
         confirm_accounts: str | None = None,
     ) -> dict[str, Any]:
         """Assemble full multi-account holdings, cross-broker exposure, trades, and memory."""
+        if not self.db:
+            return {"error": "尚未接入投资账本"}
         if sync_first:
             if snapshot_date is not None:
                 raise ValueError("实时同步不能指定日期，请单独读取历史快照")
@@ -69,7 +120,7 @@ class CopilotContextService:
                 return {
                     **report,
                     "error": report.get(
-                        "last_error", "本地台账暂无持仓快照，请先执行 stock-copilot sync"
+                        "last_error", "暂无持仓快照，仍可按证券代码查询行情。"
                     ),
                 }
             acc_rows = conn.execute(
@@ -126,14 +177,14 @@ class CopilotContextService:
                 "last_success_at": report["last_success_at"],
                 **self.db.snapshot_diagnostics(acc_rows),
             }
-        total_asset = sum(Decimal(r["total_asset"] or "0") for r in acc_rows)
-        total_mv = sum(Decimal(r["total_market_value"] or "0") for r in acc_rows)
-        total_cash = sum(Decimal(r["cash_balance"] or "0") for r in acc_rows)
 
         def complete_total(field):
             values = [_amount(r[field]) for r in acc_rows]
             return sum(values, Decimal(0)) if None not in values else None
 
+        total_asset = complete_total("total_asset")
+        total_mv = complete_total("total_market_value")
+        total_cash = complete_total("cash_balance")
         total_daily_pnl = complete_total("daily_pnl")
         total_holding_pnl = complete_total("holding_pnl")
 
@@ -173,6 +224,7 @@ class CopilotContextService:
                         "symbol": sym,
                         "name": r["name"],
                         "broker": r["broker_tag"],
+                        "account_key": r["account_key"],
                         "close_price": _float(r["current_price"]),
                         "today_pnl": _float(d_pnl),
                         "realized_cumulative_pnl": _float(r["realized_pnl"]),
@@ -225,14 +277,14 @@ class CopilotContextService:
             cb = m["total_cost_basis"]
             avg_cost = cb / sh if cb is not None and sh > 0 else None
             combined_weight = (
-                ((mv / total_asset) * Decimal("100")) if total_asset > 0 else Decimal("0")
+                ((mv / total_asset) * Decimal("100")) if total_asset and total_asset > 0 else None
             )
             hold_pnl_pct = (
                 m["total_holding_pnl"] * 100 / cb
                 if cb and cb > 0 and m["total_holding_pnl"] is not None
                 else None
             )
-            thesis = self.memory.get_thesis(sym)
+            thesis = self.memory.get_thesis(sym) if self.memory else None
 
             merged_holdings.append(
                 {
@@ -244,7 +296,7 @@ class CopilotContextService:
                     "weighted_cost_price": _float(avg_cost, 4),
                     "current_price": m["current_price"],
                     "total_market_value": round(float(mv), 2),
-                    "combined_asset_weight_pct": round(float(combined_weight), 2),
+                    "combined_asset_weight_pct": _float(combined_weight, 2),
                     "daily_pnl": _float(m["total_daily_pnl"], 2),
                     "holding_pnl": _float(m["total_holding_pnl"], 2),
                     "holding_pnl_pct": _float(hold_pnl_pct, 2),
@@ -312,8 +364,6 @@ class CopilotContextService:
                 }
             )
 
-        profile = self.memory.get_profile()
-        recent_journal = self.memory.query_journal(limit=recent_journal_limit)
 
         return {
             **report,
@@ -322,13 +372,13 @@ class CopilotContextService:
             "source": "tzzb_mcp",
             "queried_at": acc_rows[0]["queried_at"],
             "combined_portfolio_overview": {
-                "total_asset_cny": round(float(total_asset), 2),
-                "total_market_value_cny": round(float(total_mv), 2),
-                "total_cash_cny": round(float(total_cash), 2),
+                "total_asset_cny": _float(total_asset, 2),
+                "total_market_value_cny": _float(total_mv, 2),
+                "total_cash_cny": _float(total_cash, 2),
                 "combined_position_ratio_pct": (
                     round(float((total_mv / total_asset) * Decimal("100")), 2)
-                    if total_asset > 0
-                    else 0.0
+                    if total_asset and total_asset > 0 and total_mv is not None
+                    else None
                 ),
                 "combined_daily_pnl_cny": _float(total_daily_pnl, 2),
                 "combined_holding_pnl_cny": _float(total_holding_pnl, 2),
@@ -339,10 +389,7 @@ class CopilotContextService:
             "merged_active_holdings": merged_holdings,
             "today_cleared_positions": cleared_today,
             "today_trades_summary": today_trades_summary,
-            "persistent_memory": {
-                "investor_profile": profile.model_dump(),
-                "recent_decision_journal": [j.model_dump() for j in recent_journal],
-            },
+            "persistent_memory": self.persistent_memory(recent_journal_limit),
             "harness_writeback_reminder": (
                 "【强制记忆契约】在本轮分析或与用户讨论结束前，必须调用 `memory_record_turn` "
                 "（或 CLI `stock-copilot memory record-turn`）将本轮核心研判与决策结论沉淀回仓库；"
@@ -350,9 +397,21 @@ class CopilotContextService:
             ),
         }
 
+    def persistent_memory(self, limit):
+        if not self.memory:
+            return None
+        return {
+            "investor_profile": self.memory.get_profile().model_dump(),
+            "recent_decision_journal": [j.model_dump() for j in self.memory.query_journal(limit=limit)],
+        }
+
     def get_intraday_pulse(self, symbols: str = "ALL", include_market_breadth: bool = True, *, watch=False) -> dict:
         source = {}
-        if symbols.strip().upper() == "ALL":
+        if symbols.strip().upper() == "MARKET":
+            targets = []
+        elif symbols.strip().upper() == "ALL":
+            if not self.db:
+                return {"error": "未授权读取持仓，请指定证券代码"}
             with self.db._connect() as conn:
                 conn.execute("BEGIN")
                 report = self.db.sync_status(conn)
@@ -379,6 +438,8 @@ class CopilotContextService:
         include_web_search: bool = False,
     ) -> dict[str, Any]:
         """Fetch 4D market intelligence + holding position + memory history for target symbols."""
+        if include_web_search and not self.db:
+            return {"error": "未授权使用外部搜索"}
         portfolio_ctx = self.get_portfolio_context(snapshot_date=snapshot_date, sync_first=False)
         all_positions = not symbols or symbols == ["ALL"]
         if "error" in portfolio_ctx and (all_positions or snapshot_date is not None):
@@ -406,8 +467,8 @@ class CopilotContextService:
                 except Exception as exc:
                     market_data = {"symbol": sym, "error": str(exc)}
 
-                thesis = self.memory.get_thesis(sym)
-                past_turns = self.memory.query_journal(symbol=sym, limit=5)
+                thesis = self.memory.get_thesis(sym) if self.memory else None
+                past_turns = self.memory.query_journal(symbol=sym, limit=5) if self.memory else []
                 results[sym] = {
                     "symbol": sym,
                     "user_position_context": holdings_by_sym.get(sym) or cleared_by_sym.get(sym),

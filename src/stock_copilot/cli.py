@@ -224,11 +224,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
-    svc = CopilotContextService()
-    ctx = svc.get_portfolio_context(
+    from .mcp_server import copilot_get_daily_brief
+
+    ctx = copilot_get_daily_brief(
         snapshot_date=args.date,
         sync_first=args.sync,
         recent_journal_limit=args.journal_limit,
+        redact_identifiers=args.redact_identifiers,
     )
     print(json.dumps(ctx, ensure_ascii=False, indent=2))
     return 0 if "error" not in ctx else 1
@@ -403,6 +405,23 @@ def cmd_auth(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if args.openclaw_lab is not None or args.openclaw_investor is not None:
+        if args.personal or args.transport != "http" or args.host != "127.0.0.1" or args.allowed_host:
+            raise AuthError("OpenClaw 试点仅限独立的 127.0.0.1 HTTP 服务")
+        import uvicorn
+
+        if args.openclaw_investor is not None:
+            from .openclaw.investor import InvestorSettings, create_investor_app
+
+            app = create_investor_app(InvestorSettings.load(args.openclaw_investor), args.port)
+        else:
+            from .openclaw.admission import Settings
+            from .openclaw.server import create_lab_app
+
+            app = create_lab_app(Settings.load(args.openclaw_lab), args.port)
+        uvicorn.run(app, host=args.host,
+                    port=args.port, access_log=False, proxy_headers=False)
+        return 0
     if args.transport == "http":
         if args.personal:
             raise AuthError("个人 MCP 仅支持 stdio，HTTP 服务必须使用 API Key")
@@ -433,6 +452,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    connection = sub.add_parser("connection", help="查询接入状态或请求由宿主办理接入、核对和解绑")
+    connection.add_argument("action", nargs="?", default="status",
+                            choices=("status", "connect", "connect_workspace", "defer", "cancel", "disconnect", "review_accounts"))
     broker = sub.add_parser("broker", help="当前工作区的同花顺投资账本授权")
     broker.add_argument("action", choices=("connect", "disconnect"))
     p_sync = sub.add_parser("sync", help="通过同花顺官方 MCP 同步当前持仓")
@@ -447,6 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_brief.add_argument("--sync", action="store_true", help="拉取前先执行一次投资账本 MCP 同步")
     p_brief.add_argument("--date", type=str, default=None, help="指定快照日期 YYYY-MM-DD")
+    p_brief.add_argument("--redact-identifiers", action="store_true", help="隐藏结构化账户标识，保留金额和持仓关系")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
     sub.add_parser("risk", help="按最新完整快照权重估算组合风险")
@@ -559,6 +582,9 @@ def build_parser() -> argparse.ArgumentParser:
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
     server.add_argument("--allowed-host", action="append", help="允许反向代理转发的 Host，可重复")
+    oc = server.add_mutually_exclusive_group()
+    oc.add_argument("--openclaw-lab", metavar="CONFIG", help="使用独立配置启动本地 OpenClaw 试点")
+    oc.add_argument("--openclaw-investor", metavar="CONFIG", help="仅限本机预先登记的微信投资用户")
 
     auth = sub.add_parser("auth", help="密钥签发及本机 CLI 认证")
     actions = auth.add_subparsers(dest="auth_action", required=True)
@@ -709,6 +735,11 @@ def dispatch(args: argparse.Namespace) -> int:
         return 1 if "error" in result or result.get("ok") is False else 0
 
     with local_workspace(cred):
+        if args.command == "connection":
+            from .mcp_server import copilot_connection
+
+            print(json.dumps(copilot_connection(args.action), ensure_ascii=False))
+            return 0
         if args.command == "broker":
             grant = authorize() if args.action == "connect" else None
             print(json.dumps(manage_broker(grant), ensure_ascii=False))

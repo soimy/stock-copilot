@@ -80,6 +80,8 @@ def run_remote(cred: Credentials, args: Namespace, payload: dict | None = None) 
                 return response.raise_for_status().json()
         except (httpx2.HTTPError, ValueError):
             raise AuthError("远程工作区绑定失败，请检查服务配置与登录状态") from None
+    if command == "connection":
+        return call(cred, "copilot_connection", action=args.action)
     if command == "status":
         return call(cred, "copilot_status")
     if command == "brief":
@@ -87,6 +89,7 @@ def run_remote(cred: Credentials, args: Namespace, payload: dict | None = None) 
             cred,
             "copilot_get_daily_brief",
             **({"snapshot_date": args.date} if args.date is not None else {}),
+            **({"redact_identifiers": True} if args.redact_identifiers else {}),
             sync_first=args.sync,
             recent_journal_limit=args.journal_limit,
         )

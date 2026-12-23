@@ -11,23 +11,24 @@ Antigravity, Codex, OpenCode, Windsurf) to:
 
 from __future__ import annotations
 
-from inspect import signature
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictInt
 
-from .auth import credentials, local_workspace, workspace
+from .auth import authorized_write, credentials, local_workspace, save_private_json, tool_access, workspace
 from .config import iso_date
-from .context_builder import CopilotContextService
+from .context_builder import CopilotContextService, portfolio_result
 from .executions import record_memo
 from .ledger_db import LedgerDatabase
 from .market.alerts import flash, scan
+from .market.dossier import MarketDossierService
 from .market.risk import portfolio_risk
+from .market.web_search import FinancialWebSearchService
 from .review import decision_review
 from .sync.tzzb_adapter import trade_history
-from .sync.oauth import BrokerError, token_path
+from .sync.oauth import BrokerError, broker_auth, token_path
 from .watch import store as watch
 
 
@@ -37,13 +38,20 @@ class PortfolioMCPServer(MCPServer):
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
-            if tool.name in _PORTFOLIO_PARAMS:
-                tool.input_schema["additionalProperties"] = False
-        return tools
+            tool.input_schema["additionalProperties"] = False
+        access = tool_access.get()
+        if access is None:
+            return tools
+        if not access.valid():
+            return []
+        return tools if access.tools is None else [t for t in tools if t.name in access.tools]
 
     async def call_tool(self, name, arguments, context=None):
-        if name in _PORTFOLIO_PARAMS:
-            if arguments.keys() - _PORTFOLIO_PARAMS[name]:
+        access = tool_access.get()
+        if access and ((access.tools is not None and name not in access.tools) or not access.valid()):
+            raise ToolError("当前工作区未授权此操作")
+        if tool := self._tool_manager.get_tool(name):
+            if arguments.keys() - tool.parameters.get("properties", {}).keys():
                 raise ToolError("工具参数未声明")
             # The SDK parses JSON strings before validation, including "null" for optional IDs.
             if "plan" in arguments and not isinstance(arguments["plan"], dict):
@@ -60,7 +68,10 @@ class PortfolioMCPServer(MCPServer):
                     iso_date(arguments["snapshot_date"])
                 except (ValueError, TypeError):
                     raise ToolError("日期必须为有效的 YYYY-MM-DD") from None
-        return await super().call_tool(name, arguments, context)
+        result = await super().call_tool(name, arguments, context)
+        if access is not None and not access.valid():
+            raise ToolError("授权已失效，未返回结果")
+        return result
 
 
 mcp = PortfolioMCPServer(
@@ -79,51 +90,118 @@ def _service() -> CopilotContextService:
     return CopilotContextService()
 
 
+def _connection_status() -> dict:
+    if access := tool_access.get():
+        return access.status()
+    auth = broker_auth(token_path())
+    state = {"missing": "needs_broker", "saved": "ready", "refresh_pending": "ready"}.get(auth, auth)
+    return {"connection_state": state, "broker_auth": auth}
+
+
 @mcp.tool(
     name="copilot_status",
-    description="返回个人或服务器模式、当前工作区及账本状态，不含凭证或服务器路径。",
+    description="查看工作区、同花顺本地授权状态 broker_auth、最近同步与持仓时效。查询不联网验权，saved 或 ready 不能证明持仓最新。",
 )
 def copilot_status() -> dict[str, Any]:
     ws = workspace()
-    return {
-        "mode": ws.mode,
-        "user_id": ws.user_id,
+    access = tool_access.get()
+    status = _connection_status()
+    preference = access.connection_preference if access else ws.root / "broker-prompt-deferred.json"
+    if preference.is_file():
+        status["broker_prompt_deferred"] = True
+    if access and access.tools is not None:
+        return status
+    if access and status["connection_state"] == "unavailable":
+        return {**status, "user_id": ws.user_id, "broker_credentials_saved": token_path().is_file()}
+    return portfolio_result({
+        **status, "mode": ws.mode, "user_id": ws.user_id,
         "broker_credentials_saved": token_path().is_file(),
         **LedgerDatabase().sync_status(),
-    }
+    })
+
+
+@mcp.tool(description=(
+    "先用 status 查询接入状态。用户拒绝、暂不接入或没有账本时调用 defer 记住偏好。"
+    "broker_prompt_deferred=true 或 broker_available=false 时不要主动询问或启动账本授权。"
+    "仅用户主动要求或明确同意接入账本时用 connect。只连接工作区用 connect_workspace，取消申请用 cancel，"
+    "要求断开整个连接用 disconnect，账户减少或替换时用 review_accounts。"
+    "host_action 交由可信宿主办理，发起不代表完成。禁止代替用户确认或索要验证码。"
+))
+def copilot_connection(
+    action: Literal["status", "connect", "connect_workspace", "defer", "cancel", "disconnect", "review_accounts"] = "status",
+) -> dict[str, Any]:
+    ws = workspace()
+    access = tool_access.get()
+    status = _connection_status()
+    state = status["connection_state"]
+    preference = access.connection_preference if access else ws.root / "broker-prompt-deferred.json"
+    if preference.parent.is_symlink() or preference.is_symlink():
+        raise ToolError("连接偏好路径异常")
+    if action == "defer" and not preference.exists():
+        with authorized_write():
+            save_private_json(preference, {"broker_prompt_deferred": True})
+    if state == "ready" and ws.db_path.is_file() and LedgerDatabase().sync_status().get("confirmation_token"):
+        state = "review_accounts"
+    host_action = None
+    if action == "connect" and status.get("broker_available") is not False:
+        host_action = {"needs_workspace": "connect_workspace", "needs_broker": "connect_broker",
+                       "needs_reauthorization": "connect_broker"}.get(state)
+    elif action == "connect_workspace" and state == "needs_workspace":
+        host_action = "connect_workspace"
+    elif action == "disconnect" and (access or state != "needs_broker"):
+        host_action = "disconnect_workspace" if access else "disconnect_broker"
+    elif action == "cancel" and access:
+        host_action = "cancel"
+    elif action == "review_accounts" and state == "review_accounts":
+        host_action = "review_accounts"
+    result = {"state": state, "host_action": host_action}
+    if preference.is_file():
+        result["broker_prompt_deferred"] = True
+    if status.get("broker_available") is False:
+        result["broker_available"] = False
+    return result
 
 
 @mcp.tool(
     name="copilot_sync_portfolio",
-    description="只读同步当前持仓。若报告账户减少或替换，仅在用户确认所列变动后，将 confirmation_token 作为 confirm_accounts 传入重试。",
+    description="只读同步当前持仓。账户减少或替换时用 copilot_connection 的 review_accounts 请本人核对。"
+                "若有 confirmation_token，仅在本人明确确认差异后用 confirm_accounts 重试。",
 )
 def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any]:
+    if tool_access.get() and confirm_accounts:
+        return BrokerError("账户变化须由本人核对").as_result()
     try:
-        return _service().get_portfolio_context(sync_first=True, confirm_accounts=confirm_accounts)
+        result = _service().get_portfolio_context(sync_first=True, confirm_accounts=confirm_accounts)
     except BrokerError as exc:
-        return exc.as_result()
+        result = exc.as_result()
+    return portfolio_result(result)
 
 
 @mcp.tool(
     name="copilot_get_daily_brief",
     description=(
-        "【每次会话必调入口】获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
-        "当日买卖流水、持久化的投资人画像、个股逻辑卡与最近沟通决策历史。"
+        "获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
+        "当日买卖流水及已授权的投资记忆。redact_identifiers 隐藏结构化账户标识，不清理自由文本。"
     ),
 )
 def copilot_get_daily_brief(
     sync_first: bool = False,
     snapshot_date: str | None = None,
     recent_journal_limit: int = 8,
+    redact_identifiers: bool = False,
 ) -> dict[str, Any]:
+    service = _service()
     try:
-        return _service().get_portfolio_context(
+        result = service.get_portfolio_context(
             snapshot_date=snapshot_date,
             sync_first=sync_first,
             recent_journal_limit=recent_journal_limit,
         )
     except BrokerError as exc:
-        return exc.as_result()
+        result = exc.as_result()
+    if "error" in result and not snapshot_date and not result.get("latest_snapshot_date"):
+        result["persistent_memory"] = service.persistent_memory(recent_journal_limit)
+    return portfolio_result(result, redact_identifiers)
 
 
 @mcp.tool(
@@ -145,17 +223,17 @@ def copilot_get_stock_dossiers(
         if symbols.strip().upper() in ("", "ALL")
         else [s.strip() for s in symbols.split(",") if s.strip()]
     )
-    return _service().get_stock_dossiers(
+    return portfolio_result(_service().get_stock_dossiers(
         symbols=sym_list,
         snapshot_date=snapshot_date,
         force_refresh_market=force_refresh_market,
         include_web_search=include_web_search,
-    )
+    ))
 
 
 @mcp.tool(description="最新完整快照按总资产固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。不代表实际账户收益。")
 def copilot_get_portfolio_risk() -> dict[str, Any]:
-    return portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0))
+    return portfolio_result(portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0)))
 
 
 @mcp.tool(description="只读复盘最近1至200轮决策后5/20/60日表现、相对沪深300的超额及本地同向流水。无流水不能推断未成交。")
@@ -163,29 +241,33 @@ def copilot_get_decision_review(symbol: str = "", limit: int = 50) -> dict[str, 
     return decision_review(_service(), symbol, limit)
 
 
-@mcp.tool(description="批量盘口、指数、分钟线、资金流和板块。ALL 使用当前工作区已保存的持仓，不同步账本。仅 fresh 为真的报价用于盘中触发。")
+@mcp.tool(description="批量盘口、指数、分钟线、资金流和板块。查大盘传 MARKET，无需持仓。ALL 使用当前工作区已保存的持仓，不同步账本。仅 fresh 为真的报价用于盘中触发。")
 def copilot_get_intraday_pulse(
     symbols: str = "ALL", include_market_breadth: bool = True,
 ) -> dict[str, Any]:
-    return _service().get_intraday_pulse(symbols, include_market_breadth)
+    return portfolio_result(_service().get_intraday_pulse(symbols, include_market_breadth))
 
 
 @mcp.tool(description="仅按用户明确要求在本地登记挂单或已成交备忘，不向券商提交委托。字段 ref/account_key/symbol/direction(BUY或SELL)/state(PENDING或FILLED)/shares/price。以 resolve 指定编号手动核销。")
 def copilot_execution_memo(memo: dict[str, Any]) -> dict[str, Any]:
-    return record_memo(LedgerDatabase(), memo)
+    with authorized_write():
+        return record_memo(LedgerDatabase(), memo)
 
 
 @mcp.tool(description="只读查询日期区间内可识别的买卖流水，不修改持仓或交易历史。local 只查询已保存日期。")
 def copilot_get_trades(start: str, end: str, local: bool = False) -> dict[str, Any]:
     try:
-        return trade_history(start, end, local)
+        result = trade_history(start, end, local)
     except BrokerError as exc:
-        return exc.as_result()
+        result = exc.as_result()
+    return portfolio_result(result)
 
 
 @mcp.tool(description="按逗号分隔关键词过滤最近的财联社电报，内容仅供核实。")
 def copilot_get_flash(keywords: str = "") -> dict[str, Any]:
-    return flash(_service().market.cache_dir, keywords)
+    access = tool_access.get()
+    market = MarketDossierService(public_cache_dir=access.cache_dir if access else None)
+    return flash(market.cache_dir, keywords)
 
 
 @mcp.tool(description="单次扫描最近持仓的有效行情条件。均价上方或下方表示当前状态，跨次比较才表示穿越。")
@@ -259,17 +341,6 @@ def copilot_resolve_watch_review(
     return _watch_call(watch.resolve, event_id, revision, result, rationale)
 
 
-_PORTFOLIO_PARAMS = {
-    fn.__name__: signature(fn).parameters.keys()
-    for fn in (copilot_sync_portfolio, copilot_get_daily_brief, copilot_get_stock_dossiers,
-               copilot_get_intraday_pulse, copilot_get_trades, copilot_get_flash, copilot_get_alerts,
-               copilot_execution_memo, copilot_get_portfolio_risk, copilot_get_decision_review,
-               copilot_preview_watch_plan, copilot_put_watch_plan, copilot_list_watch_plans,
-               copilot_control_watch_plan,
-               copilot_scan_watchlist, copilot_get_watch_events, copilot_resolve_watch_review)
-}
-
-
 @mcp.tool(
     name="copilot_web_search",
     description=(
@@ -287,7 +358,7 @@ def copilot_web_search(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     prov = provider if provider in ("auto", "bocha", "deepseek") else "auto"
-    return _service().market.web_search.search(
+    return FinancialWebSearchService().search(
         query=query,
         provider=prov,  # type: ignore[arg-type]
         days=days,
@@ -305,7 +376,7 @@ def copilot_web_search(
     ),
 )
 def copilot_fetch_url(url: str, max_chars: int = 8000) -> dict[str, Any]:
-    return _service().market.web_search.fetch_url_markdown(url=url, max_chars=max_chars)
+    return FinancialWebSearchService().fetch_url_markdown(url=url, max_chars=max_chars)
 
 
 @mcp.tool(

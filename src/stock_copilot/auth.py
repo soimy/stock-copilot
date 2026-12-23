@@ -15,7 +15,7 @@ import sqlite3
 import stat
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -140,17 +140,41 @@ class KeyStore:
         return bool(row and row[0] and hashlib.sha256(row[0]).digest() == ws.key_version)
 
 
+@dataclass(frozen=True)
+class ToolAccess:
+    """Restrictions attached to authenticated delegated requests by the transport."""
+
+    tools: frozenset[str] | None  # None grants the complete shared registry.
+    valid: Callable[[], bool]
+    status: Callable[[], dict]
+    cache_dir: Path
+    memory_root: Path | None
+    write_guard: Callable[[], AbstractContextManager]
+    connection_preference: Path
+
+
+tool_access: ContextVar[ToolAccess | None] = ContextVar("tool_access", default=None)
+
+
+def authorized_write():
+    """Serialize the final local write with delegated revocation, never the network request."""
+    access = tool_access.get()
+    return access.write_guard() if access else nullcontext()
+
+
 # The SDK copies ContextVars into synchronous tool workers. Never default an
 # unbound worker or HTTP request to the host's personal workspace.
 _bound: ContextVar[Callable[[], Workspace] | None] = ContextVar("stock_workspace", default=None)
 
 
 @contextmanager
-def bind_workspace(resolve: Callable[[], Workspace]) -> Iterator[None]:
+def bind_workspace(resolve: Callable[[], Workspace], *, access: ToolAccess | None = None) -> Iterator[None]:
     token = _bound.set(resolve)
+    policy = tool_access.set(access)
     try:
         yield
     finally:
+        tool_access.reset(policy)
         _bound.reset(token)
 
 
