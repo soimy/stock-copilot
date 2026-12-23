@@ -226,7 +226,10 @@ def copilot_put_watch_plan(
     return _watch_call(watch.put, request_id, plan, plan_id, revision)
 
 
-@mcp.tool(description="按需筛选盯盘计划，查看阶段、累计检查次数、待复核事件。scan_stats 始终汇总整个工作区北京时间当日的扫描轮次、耗时和缺失率。")
+@mcp.tool(description=(
+    "按需筛选盯盘计划，查看阶段、检查次数、最近缺失时间与字段、最长连续缺失次数及待复核事件。"
+    "scan_stats 汇总整个工作区北京时间当日的轮次、耗时、缺失率、首次扫描和扣除午休的最大间隔秒数。"
+))
 def copilot_list_watch_plans(plan_id: str | None = None) -> dict[str, Any]:
     return _watch_call(watch.plans, plan_id)
 

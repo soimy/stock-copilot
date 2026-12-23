@@ -167,6 +167,8 @@ stock-copilot watchlist run --interval 30
 
 **运行统计。** `watchlist run --once` 返回本轮耗时 `duration_ms`、检查的计划数 `scanned` 及其中缺少行情的计划数 `missing_plans`。用 `watchlist list` 查看北京时间当天的工作区汇总 `scan_stats`。例如一轮检查三份计划，其中一份缺行情，计一轮、三次检查，缺失率为 33.33%。即使用 `--plan-id` 筛选，汇总仍覆盖整个工作区。每份计划另有当前版本的累计检查次数 `scan_count` 和缺失次数 `missing_scan_count`，升级前的次数不回填。
 
+**排查漏扫。** 查看 `scan_stats.first_scan_at`、`last_scan_at` 和 `max_scan_gap_seconds`。最大间隔按相邻有效扫描的判断时间计算，跨午休扣除 90 分钟。只有一轮时最大间隔为空。计划上的 `last_missing_at` 和 `last_missing_fields` 在行情恢复后仍保留，`max_consecutive_missing` 记录该版本连续缺行情的最多检查次数。复核取数不计入这些扫描指标。
+
 **规则。** [完整多阶段示例和接口契约](docs/superpowers/specs/2026-12-21-watch-plan-design.md#3-计划如何表达)展示了回踩、连续确认、复核、冷却与全局风险保护。按声明顺序先检查全局规则，再检查超时和阶段条件。支持 `all/any/not`、`time_in`、`lt/lte/gt/gte/eq/between` 和 `consecutive_1m`（1 至 120 根相邻已收盘线）。缺失和过期按未知处理。条件嵌套最多 32 层。跳转可进入复核，或发出通知，两者不能在同一条边上并用。
 
 | 可比较字段 | 单位 |

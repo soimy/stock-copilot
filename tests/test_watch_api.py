@@ -90,6 +90,9 @@ def test_cli_lifecycle_and_review(command, remote, sdk_remote, monkeypatch):
     assert answer["resolution"]["effective_result"] == "CONFIRMED"
     data = command("list")
     assert data["scan_stats"]["last_duration_ms"] == summary["duration_ms"]
+    assert data["scan_stats"]["first_scan_at"] == START.isoformat()
+    assert data["scan_stats"]["max_scan_gap_seconds"] is None
+    assert data["plans"][0]["max_consecutive_missing"] == 0
     assert data["scan_stats"]["rounds"] == data["plans"][0]["scan_count"] == 1
     page = command("events", "--after", str(history["next_cursor"]))
     assert page["events"] == [dict(alert, active=True, inactive_reason=None)]
@@ -123,6 +126,8 @@ def test_stdio_sdk_rejects_overrides_and_shares_personal_workspace(monkeypatch, 
             result = await session.call_tool("copilot_scan_watchlist", {})
             data = await session.call_tool("copilot_list_watch_plans", {})
             assert data.structured_content["scan_stats"]["last_duration_ms"] == result.structured_content["duration_ms"]
+            assert data.structured_content["scan_stats"]["first_scan_at"] == START.isoformat()
+            assert data.structured_content["plans"][0]["last_missing_at"] is None
             event, = result.structured_content["events"]
             assert event["type"] == "review.requested"
             answer = await session.call_tool("copilot_resolve_watch_review", {

@@ -113,6 +113,7 @@ def test_incomplete_recheck_explains_which_data_blocked_confirmation(watch, monk
     monkeypatch.setattr(store.market, "fetch", lambda needs: {s: row for s in needs})
     audit = store.resolve(e["event_id"], 1, "CONFIRMED", "ok")["resolution"]
     assert audit["effective_result"] == "INSUFFICIENT_DATA" and audit["reason"] == reason
+    assert store.plans(e["plan_id"])["plans"][0]["last_missing_at"] is None
     assert any(name.startswith(missing + ".") for name in audit["missing"])
     if missing == "quote":
         assert audit["guards"] == [{"index": 0, "matched": None, "evidence": []}]
@@ -339,6 +340,7 @@ def test_scan_stats_count_committed_checks_by_day_and_revision(watch, monkeypatc
         "day": "2026-12-21", "rounds": 2, "plan_checks": 3, "missing_checks": 1,
         "missing_rate_pct": 33.33, "avg_duration_ms": 250, "max_duration_ms": 375,
         "last_duration_ms": 375, "last_scan_at": clock[0].isoformat(),
+        "first_scan_at": START.isoformat(), "max_scan_gap_seconds": 30,
     }
     assert data["plans"][0]["scan_count"] == 1
     store.put("changed", plan, pid, 1)
@@ -350,6 +352,109 @@ def test_scan_stats_count_committed_checks_by_day_and_revision(watch, monkeypatc
     assert (stats["rounds"], stats["plan_checks"], stats["missing_rate_pct"]) == (1, 2, 100)
     item, = store.plans(pid)["plans"]
     assert item["scan_count"] == item["missing_scan_count"] == 1 and item["last_scan"] is None
+
+
+def test_missing_history_survives_recovery_but_resets_with_revision(watch, monkeypatch):
+    store, clock = watch
+    pid = store.put("new", example())["plan_id"]
+    market = store.market.fetch
+
+    def scan(missing):
+        clock[0] += timedelta(seconds=15)
+        monkeypatch.setattr(store.market, "fetch", (lambda needs: {s: {} for s in needs}) if missing else market)
+        store.scan()
+        return store.plans(pid)["plans"][0]
+
+    scan(True)
+    last = scan(True)
+    assert last["max_consecutive_missing"] == 2
+    assert last["last_missing_at"] == clock[0].isoformat()
+    assert last["last_missing_fields"] == ["quote.price"]
+    recovered = scan(False)
+    assert not recovered["missing"] and recovered["last_missing_at"] == last["last_missing_at"]
+    assert recovered["last_missing_fields"] == last["last_missing_fields"]
+    current = scan(True)
+    assert current["max_consecutive_missing"] == 2 and current["missing_scan_count"] == 3
+    assert "bar.close" in current["last_missing_fields"]
+    reset = store.put("replace", example(), pid, 1)
+    assert reset["max_consecutive_missing"] == 0
+    assert reset["last_missing_at"] is None and not reset["last_missing_fields"]
+
+
+def test_older_missing_quote_preserves_most_recent_fields_and_time(watch, monkeypatch):
+    store, clock = watch
+    pid = store.put("one", example())["plan_id"]
+    store.scan()
+    clock[0] += timedelta(seconds=30)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: {} for s in needs})
+    store.scan()
+    latest = store.plans(pid)["plans"][0]
+    clock[0] -= timedelta(seconds=1)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0]) for s in needs})
+    store.scan()
+    current = store.plans(pid)["plans"][0]
+    assert current["last_missing_at"] == latest["last_missing_at"]
+    assert current["last_missing_fields"] == latest["last_missing_fields"]
+    assert current["max_consecutive_missing"] == 2
+
+
+def test_scan_gaps_exclude_lunch_and_reset_on_a_new_day(watch):
+    store, clock = watch
+    store.put("one", dict(example(), valid_until="2026-12-22T14:57:00+08:00"))
+    clock[0] = START.replace(hour=11, minute=29, second=50)
+    store.scan()
+    assert store.plans()["scan_stats"]["max_scan_gap_seconds"] is None
+    clock[0] = START.replace(hour=12)
+    assert not store.scan()["scanned"]
+    clock[0] = START.replace(hour=13, minute=0, second=5)
+    store.scan()
+    assert store.plans()["scan_stats"]["max_scan_gap_seconds"] == 15
+    clock[0] += timedelta(seconds=45, milliseconds=250)
+    store.scan()
+    clock[0] += timedelta(seconds=15)
+    store.scan()
+    assert store.plans()["scan_stats"]["max_scan_gap_seconds"] == 45.25
+    clock[0] = START + timedelta(days=1)
+    store.scan()
+    stats = store.plans()["scan_stats"]
+    assert stats["first_scan_at"] == clock[0].isoformat() and stats["max_scan_gap_seconds"] is None
+
+
+def test_legacy_scanner_between_missing_checks_preserves_gap_and_breaks_streak(watch, monkeypatch):
+    store, clock = watch
+    pid = store.put("one", example())["plan_id"]
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: {} for s in needs})
+    store.scan()
+    clock[0] += timedelta(seconds=60)
+    # A running older host updates only the original progress fields and daily counters.
+    with store._db() as db, db:
+        db.execute("""UPDATE watch_plans SET seq=seq+1, progress=json_set(progress,
+                      '$.scan_count',2,'$.last_scan',?,'$.missing',json('[]'),'$.last_error',NULL)
+                      WHERE plan_id=?""", (clock[0].isoformat(), pid))
+        db.execute("""UPDATE watch_scan_stats SET rounds=2,plan_checks=2,last_scan_at=?
+                      WHERE day=?""", (clock[0].isoformat(), clock[0].date().isoformat()))
+    clock[0] += timedelta(seconds=15)
+    store.scan()
+    result = store.plans(pid)
+    assert result["plans"][0]["max_consecutive_missing"] == 1
+    assert result["scan_stats"]["max_scan_gap_seconds"] == 60
+    assert result["scan_stats"]["first_scan_at"] == START.isoformat()
+
+
+def test_upgrading_midday_does_not_invent_first_scan_or_lose_counts(watch):
+    store, clock = watch
+    store.put("one", example())
+    store.scan()
+    clock[0] += timedelta(seconds=30)
+    store.scan()
+    with store._db() as db, db:
+        db.execute("DROP TABLE watch_scan_timing")
+    assert store.plans()["scan_stats"]["first_scan_at"] is None
+    clock[0] += timedelta(seconds=20)
+    store.scan()
+    stats = store.plans()["scan_stats"]
+    assert stats["first_scan_at"] is None and stats["rounds"] == 3
+    assert stats["max_scan_gap_seconds"] == 20
 
 
 @pytest.mark.parametrize("delay", [1, 13 * 3600])
@@ -385,6 +490,7 @@ def test_older_check_cannot_overwrite_latest_time_and_duration(watch, monkeypatc
     store.scan()
     stats = store.plans()["scan_stats"]
     assert stats["last_scan_at"] == START.isoformat() and stats["last_duration_ms"] == 125
+    assert stats["max_scan_gap_seconds"] is None
     assert stats["rounds"] == 2 and stats["max_duration_ms"] == 375
 
 
