@@ -1,14 +1,28 @@
 # 2026-12-21 OpenClaw 微信多人账本接入交接
 
+## 新会话接续顺序
+
+**2026-12-23 交接**　本人已通过新版真机核验，好友可申请接入真实只读账本。下一轮可并行推进[两名好友验收](#好友真机待验收)与[Skill 渐进式信息披露](2026-12-22-unified-agent-tools.md#skill-渐进式信息披露)。后者尚未实现。
+
+1. 先读 [AGENTS.md](../../AGENTS.md) 和[统一工具及后续计划](2026-12-22-unified-agent-tools.md#后续开发计划)。本次文档更新前，分支 `codex/openclaw-onboarding` 与远端同为 `c1e3753`，工作区干净。`main` 的 `ad8190f` 已经由 `12d3432` 合入。[PR #1](https://github.com/soimy/stock-copilot/pull/1) 仍为草稿，核对时无冲突。接续时重新核实远端、未提交文件和实际加载版本。
+2. 保留本人账本、投资记忆、各用户授权、微信绑定和日常部署配置。Codex 历史隔离已由 OpenClaw 修复，保留[现有 SIWC 与历史设置](2026-12-22-openclaw-history-validation.md)，不清理旧记录。公网回调保留 `broker` 模式。无需重做本人首次授权或恢复旧指令。
+3. **Skill 的第一项工作是隔离验证按路径读取。** 当前[仓库入口](../../.agents/skills/stock-copilot/SKILL.md)与微信部署副本均为 14,109 字节，只有一个文件。`skills_read` 可以按名称加载整份技能。按专题读取的 `relativePath` 在本机实现中存在，尚未在股票助手的实际权限下验证。先用临时 HOME 和合成资料验证，再按计划拆分。
+4. 新会话先讨论本轮范围。R7 授权恢复与 R8 至 R10 的盯盘、主动服务和运营事项仍在计划中。各阶段用合成数据隔离验证，经独立子代理审核通过后再提交、推送。单独记录部署和真人结果，未经授权不邀请好友或代发微信。
+
+## 新会话提示词
+
+> 阅读 `AGENTS.md`、`docs/dev/2026-12-21-openclaw-weixin-handoff.md` 和 `docs/dev/2026-12-22-unified-agent-tools.md`，继续 PR #1。先核对远端、冲突、工作区与日常版本，区分已上线、隔离验证和待真人验收。保留账本、记忆、绑定、配置及历史隔离。真实只读回调已启用，本人真机通过，R6 仍待两名好友真机验收。Skill 当前仍是单文件，先讨论渐进式披露的范围和按需读取验证，再分阶段实施。保持 CLI 与 MCP 对所有 Agent 一致，每阶段独立子代理审核通过后提交推送。
+
 ## R5 和 R6 日常部署
 
 **2026-12-23**　[统一工具方案](2026-12-22-unified-agent-tools.md)已按本轮决定切换。日常投资服务和微信插件运行 `1136d44`，本人和已添加好友共用 24 个工具。已移除专用行情、摘要、分项授权及固定业务口令。工作区一次确认，已有账本复用，同花顺只读授权按需办理。用户拒绝或没有账本就记住偏好，此后只在用户主动提出时重开接入。
 
 ### 实际切换
 
+- 交接时只读复查，日常服务源码与 `1136d44` 一致，管理插件在该版本目录加载，状态为 `active`，注册 24 个工具。微信工作区指令、`SOUL.md` 和技能文件与 `d29c9a4` 一致。两条微信连接均在运行，无报错。`c1e3753` 仅记录本人验收。
 - 已停用日常演练入口并等待旧票据过期。公网回调已切换为 `broker`，复用原 Pages 和 Durable Object，保持原域名、回调地址和仅生产绑定。回环服务只主动出站。用两张临时票据验证了跳转目标、`tools.read`、PKCE、拒绝与取消后失效。未跟随跳转登录同花顺。浏览器网络错误上报的[既有风险](2026-12-22-mobile-oauth-preflight.md#nel-风险记录)仍在。
 - 保留本人工作区、投资记忆、授权库、微信绑定、机器人路由、模型和启动配置。好友沿用原有三个通道的密钥对，按请求人连接独立工作区。未连接时的行情和暂缓偏好不占用通道。部署步骤见[管理员启用](../weixin-market.md#管理员启用)。
-- 运行时已核对网关配置与磁盘一致，零警告。微信插件处于活动状态，工具目录包含 24 个通用工具和 `skills_read`，两个旧工具均已移除。两条微信连接均有新增轮询，无错误或重连。默认助手禁用工具。没有增加后台扫描任务，日常服务未配置可选联网检索密钥。
+- 部署时网关配置与磁盘一致，零警告。股票助手另有 `skills_read`，两个旧工具均已移除。默认助手禁用工具。没有增加后台扫描任务，日常服务未配置可选联网检索密钥。
 
 ### 隔离验证
 
@@ -21,11 +35,36 @@ Python 全量 364 项、OpenClaw Node 14 项和 Cloudflare Node 12 项通过，�
 ### 好友真机待验收
 
 1. 两名自愿好友分别在普通手机网络查大盘，再问仓位。先拒绝或说明没有账本，换一轮再问，确认不再追问、不出授权链接，指定标的仍能分析。可以只连接工作区使用记忆和盯盘计划。
-2. 后续主动申请，按[手机流程](../mobile-ledger.md#微信用户怎么操作)验证取消后重试、原私聊收卡与核对。分别验证各自数据、断开和恢复。不得互发真实授权链接、账号、核对码或截图。
+2. 后续主动申请，按[手机流程](../mobile-ledger.md#微信用户怎么操作)验证取消后重试、原私聊收卡与核对。分别核对总资产、可用资金、持仓市值、券商更新时间以及各自的测试偏好。验证断开、恢复及服务重启后的隔离。不得互发真实授权链接、账号、核对码或截图。
 
 ### 回退
 
 先停新接入，核实增量。使用私有备份 `rollback-parity-20261223-874bfd3` 和原插件路径恢复代码、提示词和配置，验证回环服务、网关和微信轮询。回调按备份记录恢复对应的 Worker 版本，确认演练页面恢复后才可重新启用演练入口。不要用旧库覆盖新账本、记忆、绑定、偏好或撤销记录。旧服务无法安全承接新授权时保持该入口关闭。
+
+## 已确认的约束
+
+- 用户只用微信私聊和手机浏览器。好友没有 Tailscale、VPN、主机桌面或服务器 CLI 权限。OpenClaw 主机只需出站联网，不开放公网端口、映射或公网隧道。优先避免另租主机或自建公网服务。
+- 微信直接路由到独立的 `stock-copilot`，`main` 留给其他渠道。OpenClaw 负责渠道和逐请求人 MCP OAuth。Stock-Copilot 管理工作区、只读账本及长期记忆。同意添加股票助理即可取得接入资格。用户本人仍需同意连接 Stock-Copilot，另行授权同花顺。
+- 新用户从独立工作区开始。认证失败时拒绝请求，禁止回退到个人版、管理员或其他用户。只有本人在原私聊核对账户并确认，才能保存首批账本。禁止转发网页登录二维码、索取密码、短信验证码、授权码或回调地址。
+
+## 回归检查
+
+以下为后续开发复测命令。[上次结果](#隔离验证)来自功能部署阶段。本次只更新交接和计划。日常投资服务使用仓库的 `.venv`，以下命令在仓库根目录的独立终端执行，使用临时环境，避免变更运行中的依赖。
+
+```sh
+export UV_PROJECT_ENVIRONMENT="$(mktemp -d)/venv"
+uv sync --locked
+uv run --locked pytest -q tests/test_skill.py tests/test_workspace_plugin.py
+uv run --locked pytest -q
+node --test integrations/openclaw/*.test.mjs
+(cd integrations/mobile-relay/cloudflare && npm test && npm run check)
+STOCK_TEST_CLOUDFLARE=1 uv run --locked pytest -q tests/test_mobile_ledger.py tests/test_mobile_relay.py tests/test_delegated_mcp.py
+```
+
+<details>
+<summary>历史试点及旧部署记录，仅供追溯</summary>
+
+下文保留当时的版本、开关、测试和回退方式。请按上方[新会话接续顺序](#新会话接续顺序)继续工作。旧版的分项授权、行情插件、固定业务口令和演练配置均已退出日常部署。
 
 ## R1 至 R4 历史记录
 
@@ -36,7 +75,7 @@ Python 全量 364 项、OpenClaw Node 14 项和 Cloudflare Node 12 项通过，�
 - **切换与回退**　[管理员步骤](../weixin-market.md#管理员启用)。原代码、配置和工作指南的私有备份为 `rollback-r4-684e36d04575`，旧插件安装目录保留。故障时禁用新入口，核对切换后的增量，再按备份恢复工具策略、插件路径、提示词和服务代码。若已建立新连接，切勿用不识别新授权范围的旧服务承接请求，先停用入口并核对撤销状态。不得回滚用户或认证数据库。
 - **R4 本人反馈与修订**　本人反馈未接入时被要求复述固定句子。旧提示词只要求说明需要本人连接，股票助手可见技能为零。改用简短的技能入口，将接入问答、24 个工具和调用示例集中到[仓库技能](../../.agents/skills/stock-copilot/SKILL.md)。只在有待处理的可信交互时截获本人单独发送的“确认”“取消”。[安装与核验](../weixin-market.md#微信股票助手的提示词)需同时检查技能可见性与读取权限。
 - **修订验证**　Python 385 项、OpenClaw Node 25 项通过。隔离 OpenClaw 使用模拟模型调用原生 `skills_read`，第二轮请求带有完整仓库技能。另在模拟私聊和合成账本跑通普通应答、单独确认、取消、连接、解绑及重连。模拟模型按脚本发起工具调用，实际问法和工具选择仍需本人复测。
-- **待验收**　仅本人原私聊验证一次整体确认、资产与可用资金、历史记忆、断开与恢复。当前没有新流程真人通过的记录。本人通过后才清理旧版命令，好友开放及双人手机验收另行确认。
+- **当时待验收**　本人原私聊的一次整体确认、资产与可用资金、历史记忆、断开与恢复。后续清理与验收见[本人真机通过](#本人真机通过)。
 
 ## 旧版本人试点
 
@@ -66,10 +105,10 @@ Python 全量 364 项、OpenClaw Node 14 项和 Cloudflare Node 12 项通过，�
 
 | 能力 | 分支实现与日常状态 | 入口 |
 | --- | --- | --- |
-| 公开行情 | `14223ee`、`e2da849` 已上线。支持大盘、指定股票或场内 ETF、财联社快讯。没有按历史涨停次数遍历全市场的选股功能，用户决定另议。 | [微信工具](../../integrations/openclaw/weixin-market/index.mjs) · [独立查询进程](../../src/stock_copilot/openclaw/market.py) |
+| 公开行情 | `14223ee`、`e2da849` 已上线。支持大盘、指定股票或场内 ETF、财联社快讯。没有按历史涨停次数遍历全市场的选股功能，用户决定另议。 | [微信工具](https://github.com/soimy/stock-copilot/blob/874bfd3c71e1a21fbb3ac55620cbe6b71ded5628/integrations/openclaw/weixin-market/index.mjs) · [独立查询进程](https://github.com/soimy/stock-copilot/blob/874bfd3c71e1a21fbb3ac55620cbe6b71ded5628/src/stock_copilot/openclaw/market.py) |
 | 好友接入 | `7f34550` 撤回单独邀请二维码，`235a8ce` 按已配对好友准入。日常仅接入记忆。新用户应在原私聊本人同意，无需另行申请或管理员审批。 | [身份校验](../../integrations/openclaw/weixin.mjs) · [投资服务](../../src/stock_copilot/openclaw/investor.py) |
-| 投资记忆 | `7b7a699` 已上线。日常微信管理插件和投资服务的关键文件与该提交一致。插件 `personal=true`，`contacts.ledger=false`，投资服务未配置 `mobile`。 | [读回与摘要](../../integrations/openclaw/weixin-admin/personal.mjs) · [记忆存储](../../src/stock_copilot/openclaw/weixin_memory.py) |
-| 手机账本与复盘 | `3ccae0a` 提供微信引导与异步核对，`2258aa3` 增加按需同步和账本分析。新版流程仅隔离验证，日常服务未安装 `weixin_portfolio.py`。 | [私聊流程](../../integrations/openclaw/weixin-admin/onboarding.mjs) · [首批保存](../../src/stock_copilot/openclaw/mobile_ledger.py) · [后续同步](../../src/stock_copilot/openclaw/weixin_portfolio.py) |
+| 投资记忆 | `7b7a699` 已上线。日常微信管理插件和投资服务的关键文件与该提交一致。插件 `personal=true`，`contacts.ledger=false`，投资服务未配置 `mobile`。 | [读回与摘要](https://github.com/soimy/stock-copilot/blob/874bfd3c71e1a21fbb3ac55620cbe6b71ded5628/integrations/openclaw/weixin-admin/personal.mjs) · [记忆存储](https://github.com/soimy/stock-copilot/blob/874bfd3c71e1a21fbb3ac55620cbe6b71ded5628/src/stock_copilot/openclaw/weixin_memory.py) |
+| 手机账本与复盘 | `3ccae0a` 提供微信引导与异步核对，`2258aa3` 增加按需同步和账本分析。新版流程仅隔离验证，日常服务未安装 `weixin_portfolio.py`。 | [私聊流程](../../integrations/openclaw/weixin-admin/onboarding.mjs) · [首批保存](../../src/stock_copilot/openclaw/mobile_ledger.py) · [后续同步](https://github.com/soimy/stock-copilot/blob/874bfd3c71e1a21fbb3ac55620cbe6b71ded5628/src/stock_copilot/openclaw/weixin_portfolio.py) |
 | 助手提示词 | `64f598e`、`0076f66` 已单独应用。已移除“只使用合成数据”“未绑定微信”等旧测试说明。更新提示词没有升级账本服务或增加工具权限。 | [提示词及元数据](../../integrations/openclaw/weixin-assistant/) · [部署说明](../weixin-market.md#微信股票助手的提示词) |
 
 **不要把分支最新代码直接覆盖到日常安装目录。** 网关的股票助手工作区、行情插件、微信管理插件、投资服务分别部署。仓库根目录的 `AGENTS.md` 用于开发，股票助手的指令来自 `integrations/openclaw/weixin-assistant/instructions.md`。仅修改仓库文件不会更新日常运行副本。
@@ -100,15 +139,9 @@ Python 全量 364 项、OpenClaw Node 14 项和 Cloudflare Node 12 项通过，�
 
 当前方案使用 `stock.nanoo.app`、Cloudflare Pages 与 Durable Objects，回调路径为 `/broker/oauth/callback`。此前已恢复演练，本轮未探测公网或发起真实授权。复用已登记客户端。[同花顺 form_post 与 NEL 核查](2026-12-22-mobile-oauth-preflight.md#同花顺-form_post-核查)记录了保留 GET 回调的原因与风险。
 
-## 已确认的约束
-
-- 用户只用微信私聊和手机浏览器。好友没有 Tailscale、VPN、主机桌面或服务器 CLI 权限。OpenClaw 主机只需出站联网，不开放公网端口、映射或公网隧道。优先避免另租主机或自建公网服务。
-- 微信直接路由到独立的 `stock-copilot`，`main` 留给其他渠道。OpenClaw 负责渠道和逐请求人 MCP OAuth。Stock-Copilot 管理工作区、只读账本及长期记忆。同意添加股票助理即可取得接入资格。用户本人仍需同意连接 Stock-Copilot，另行授权同花顺。
-- 新用户从独立工作区开始。认证失败时拒绝请求，禁止回退到个人版、管理员或其他用户。只有本人在原私聊核对账户并确认，才能保存首批账本。禁止转发网页登录二维码、索取密码、短信验证码、授权码或回调地址。
-
 ## 12 月 21 日历史基线
 
-以下内容用于追溯早期试点。当前入口、权限和部署以本文开头的 12 月 22 日记录为准。
+以下内容用于追溯早期试点。当前入口、权限和部署见[日常部署](#r5-和-r6-日常部署)。
 
 | 范围 | 已验证 | 仍有限制 |
 | --- | --- | --- |
@@ -119,25 +152,8 @@ Python 全量 364 项、OpenClaw Node 14 项和 Cloudflare Node 12 项通过，�
 
 交接时只读复查了本机。网关、管理员和投资服务进程在运行，网关监听回环地址，微信按 `per-account-channel-peer` 分会话，`stock-investor` 使用 `per-requester`。临时 `mobile` 配置已移除，Serve 和 Funnel 均关闭。新授权入口已停用，原私聊发「初始化进度」仍可查已保存状态。实测时为 OpenClaw 2026.12.16、腾讯微信插件 2.4.10，升级后需重新核对请求人身份与回调接口。
 
-## 新会话接续顺序
-
-1. **核对资产金额展示。** 本人已反馈 3B 真机通过。复测「我的持仓」以及自然语言查询总资产和可用资金，只记录是否符合预期。保留[现有隔离设置](2026-12-22-openclaw-history-validation.md)。
-2. **补齐已上线功能的验证。** 在原私聊复测行情和提示词。由自愿参与的好友单独同意记忆，用无敏感信息的测试偏好验证自动摘要、后续咨询读回、关闭和两人互不串用。不收集聊天正文。
-3. **3C 好友账本和真实回调需另行确认。** 先复核[好友接入配置](2026-12-22-weixin-contacts.md)、明确允许的发件人、重启后的实际入站行为、旧账本授权与回滚。同步修订日常助手能力说明。获准后再做两人真人验证，检查主动送达、取消、拒绝、超时、令牌刷新、解绑和重启后的身份。本人专用的 `trial_workspace` 不可用于好友接入。
-
-**验收依据**沿用[原验收表](2026-12-17-openclaw-acceptance.md)的回调与数据隔离用例。新版准入按股票助理已添加的微信好友核验，取消独立申请和审批。两名已添加股票助理的用户各用自己的微信和手机蜂窝网络独立完成授权、核对和保存。服务端回读各自工作区，交换链接、短语或确认指令不能绑定对方账本。任一用户依赖部署者的私网，或发生跨用户读写、投递，均阻断发布。
-
-## 回归基线
+## 旧版回归基线
 
 2026-12-22 在 `4dec07a` 合入 `ad8190f` 后，首轮 62 项盯盘测试因 SQLite 连接接口不兼容而失败。修复后重跑下列四组测试，分别通过 Python 366 项、OpenClaw Node 23 项、Cloudflare 本地 Node 12 项、本地 workerd 的 Python 回归 59 项。最后一组有重复覆盖，不累加。测试使用独立的 `UV_PROJECT_ENVIRONMENT` 和合成数据，未更改日常服务共用的 `.venv`。未测试真实同花顺或双人手机链路。
 
-```sh
-uv run --locked pytest -q
-node --test integrations/openclaw/*.test.mjs
-(cd integrations/mobile-relay/cloudflare && npm test)
-STOCK_TEST_CLOUDFLARE=1 uv run --locked pytest -q tests/test_mobile_ledger.py tests/test_mobile_relay.py
-```
-
-## 新会话提示词
-
-> 阅读 `AGENTS.md` 和 `docs/dev/2026-12-21-openclaw-weixin-handoff.md`，继续 PR #1 的微信 ClawBot 股票助手工作。先核对远端分支、合并冲突、未提交文件与日常部署版本，区分已上线、隔离验证和真人待验收的能力。保留本人账本、记忆、微信绑定与部署配置。阅读 `docs/dev/2026-12-22-openclaw-history-validation.md`，保留全局 SIWC 和历史隔离设置，不清理旧记录。历史隔离已在 OpenClaw 侧修复。本人已反馈 3B 真机通过。按 `docs/dev/2026-12-22-unified-agent-tools.md` 核对统一工具迁移进度，暂缓旧 3C，每阶段经独立子代理审核通过后提交推送。保持公网演练模式和好友账本关闭状态。
+</details>
