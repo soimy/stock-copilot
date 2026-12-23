@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from stock_copilot.auth import Credentials, KeyStore, local_workspace
-from test_watch_engine import START, example, observed, quote
+from test_watch_engine import START, WATCH_SPEC, example, observed, quote
 
 
 @pytest.fixture
@@ -217,8 +217,7 @@ def test_preview_has_no_storage_dependency_and_reports_expiry(watch, monkeypatch
 @pytest.mark.parametrize("waiting", ["review", "cooldown"])
 def test_independent_opportunity_supersedes_old_review_and_survives_cooldown(watch, monkeypatch, waiting):
     store, clock = watch
-    spec = Path(__file__).parents[1] / "docs/superpowers/specs/2026-12-21-watch-plan-design.md"
-    sample = spec.read_text().split("### 独立直推", 1)[1].split("```json", 1)[1].split("```", 1)[0]
+    sample = WATCH_SPEC.read_text().split("### 独立直推", 1)[1].split("```json", 1)[1].split("```", 1)[0]
     strong, normal = json.loads(sample)
     direct = store.put("direct", strong)["plan_id"]
     other = store.put("review", normal)["plan_id"]

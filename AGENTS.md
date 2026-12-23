@@ -4,6 +4,7 @@ Stock-Copilot 通过 CLI 和 MCP 提供只读账本同步、行情查询和投�
 
 ## 仓库开发
 
+- 系统设计、功能规格、实施计划和开发日志统一放在 [`docs/dev/`](docs/dev/README.md)，新增或移动文档时同步更新索引、链接和测试引用。用户部署说明保留在 `docs/`。
 - Stock-Copilot 只通过通用 CLI 和 MCP 为 Agent 提供工具，不绑定特定 Agent、模型或消息渠道。外部 Agent 负责调度、主观研判和用户通知。盯盘工具负责重复轮询、判断可量化条件和事件去重，通过结构化事件或回调减少 Agent 调用。
 - 使用 Python 3.11 或更高版本和 uv。在仓库根目录执行 `uv sync --locked` 安装依赖，执行 `uv run --locked pytest -q` 运行测试。
 - 入口位于 `src/stock_copilot/cli.py` 和 `src/stock_copilot/mcp_server.py`。变更公共行为时，同时检查本地 CLI、远程 CLI、stdio MCP 和 HTTP MCP。

@@ -10,12 +10,12 @@ import pytest
 from stock_copilot.market import pulse
 from stock_copilot.market.session import CN_TZ
 
+WATCH_SPEC = Path(__file__).parents[1] / "docs/dev/specs/2026-12-21-watch-plan-design.md"
 START = datetime(2026, 12, 21, 10, 1, 10, tzinfo=CN_TZ)
 
 
 def example():
-    spec = Path(__file__).parents[1] / "docs/superpowers/specs/2026-12-21-watch-plan-design.md"
-    return json.loads(spec.read_text().split("```json")[1].split("```")[0])
+    return json.loads(WATCH_SPEC.read_text().split("```json")[1].split("```")[0])
 
 
 def quote(now, price=10):
