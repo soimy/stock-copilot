@@ -120,7 +120,7 @@ class CopilotContextService:
                 return {
                     **report,
                     "error": report.get(
-                        "last_error", "本地台账暂无持仓快照，请先执行 stock-copilot sync"
+                        "last_error", "暂无持仓快照，仍可按证券代码查询行情。"
                     ),
                 }
             acc_rows = conn.execute(
@@ -389,12 +389,7 @@ class CopilotContextService:
             "merged_active_holdings": merged_holdings,
             "today_cleared_positions": cleared_today,
             "today_trades_summary": today_trades_summary,
-            "persistent_memory": {
-                "investor_profile": self.memory.get_profile().model_dump(),
-                "recent_decision_journal": [
-                    j.model_dump() for j in self.memory.query_journal(limit=recent_journal_limit)
-                ],
-            } if self.memory else None,
+            "persistent_memory": self.persistent_memory(recent_journal_limit),
             "harness_writeback_reminder": (
                 "【强制记忆契约】在本轮分析或与用户讨论结束前，必须调用 `memory_record_turn` "
                 "（或 CLI `stock-copilot memory record-turn`）将本轮核心研判与决策结论沉淀回仓库；"
@@ -402,9 +397,19 @@ class CopilotContextService:
             ),
         }
 
+    def persistent_memory(self, limit):
+        if not self.memory:
+            return None
+        return {
+            "investor_profile": self.memory.get_profile().model_dump(),
+            "recent_decision_journal": [j.model_dump() for j in self.memory.query_journal(limit=limit)],
+        }
+
     def get_intraday_pulse(self, symbols: str = "ALL", include_market_breadth: bool = True, *, watch=False) -> dict:
         source = {}
-        if symbols.strip().upper() == "ALL":
+        if symbols.strip().upper() == "MARKET":
+            targets = []
+        elif symbols.strip().upper() == "ALL":
             if not self.db:
                 return {"error": "未授权读取持仓，请指定证券代码"}
             with self.db._connect() as conn:

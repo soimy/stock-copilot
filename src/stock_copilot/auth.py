@@ -150,6 +150,7 @@ class ToolAccess:
     cache_dir: Path
     memory_root: Path | None
     write_guard: Callable[[], AbstractContextManager]
+    connection_preference: Path
 
 
 tool_access: ContextVar[ToolAccess | None] = ContextVar("tool_access", default=None)

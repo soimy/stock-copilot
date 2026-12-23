@@ -2,15 +2,14 @@
   "id": "stock-weixin-admin",
   "name": "Stock-Copilot Weixin administrator",
   "activation": {"onStartup": true},
-  "contracts": {"tools": ["stock_context"]},
-  "toolMetadata": {"stock_context": {"optional": true}},
+  "contracts": {"tools": []},
+  "toolMetadata": {},
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
     "required": ["bridgeFile"],
     "properties": {
       "workspace": {"type": "boolean"},
-      "personal": {"type": "boolean"},
       "bridgeFile": {"type": "string", "minLength": 1},
       "investorFile": {"type": "string", "minLength": 1}
     }

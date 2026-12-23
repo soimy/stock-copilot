@@ -18,7 +18,7 @@ def test_build_workspace(tmp_path):
     manifest = json.loads((plugin / "openclaw.plugin.json").read_text())
     assert tools == [{"name": t.name, "description": t.description, "parameters": t.input_schema}
                      for t in asyncio.run(mcp.list_tools())]
-    assert manifest["contracts"]["tools"] == ["stock_context", *(t["name"] for t in tools)]
+    assert manifest["contracts"]["tools"] == [t["name"] for t in tools]
     assert all(manifest["toolMetadata"][t["name"]]["optional"] for t in tools)
     with pytest.raises(FileExistsError):
         build(package)

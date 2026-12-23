@@ -454,7 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     connection = sub.add_parser("connection", help="查询接入状态或请求由宿主办理接入、核对和解绑")
     connection.add_argument("action", nargs="?", default="status",
-                            choices=("status", "connect", "cancel", "disconnect", "review_accounts"))
+                            choices=("status", "connect", "connect_workspace", "defer", "cancel", "disconnect", "review_accounts"))
     broker = sub.add_parser("broker", help="当前工作区的同花顺投资账本授权")
     broker.add_argument("action", choices=("connect", "disconnect"))
     p_sync = sub.add_parser("sync", help="通过同花顺官方 MCP 同步当前持仓")

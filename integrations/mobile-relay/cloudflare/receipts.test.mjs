@@ -13,7 +13,7 @@ test("only result pages offer copy, with a manual fallback and no automatic writ
     const response = page(view, nonce());
     assert.doesNotMatch(response.headers.get("Content-Security-Policy"), /script-src/);
     const html = await response.text();
-    assert.doesNotMatch(html, /<script|id="copy"/);
+    assert.doesNotMatch(html, /<script|id="copy"|「授权账本」|「取消账本」/);
     assert.equal(response.headers.get("Referrer-Policy"), html.includes("<form") ? "strict-origin" : "no-referrer");
   }
   for (const [view, expected] of [["done", "核对授权 00001234"], ["verified", "核对授权 00001234"],

@@ -5,13 +5,16 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx2
+from filelock import FileLock
 from mcp.client.auth.oauth2 import PKCEParameters
 from pydantic import Field, TypeAdapter
 
@@ -20,13 +23,12 @@ from ..config import private_dir
 from ..ledger_db import LedgerDatabase, position_freshness
 from ..models import SyncBatchResult
 from ..sync import oauth, tzzb_adapter
-from . import weixin_portfolio
 from .admission import digest
 from .relay import Nonce, Registration
 
 VERBS = {"初始化进度", "继续初始化", "账本进度", "授权账本", "核对授权", "确认账本", "账户不符", "取消账本"}
 UNAVAILABLE = "手机账本授权尚未开放。请勿发送密码、短信验证码或网页地址。"
-RETRY = "本次接入未完成，请重新发「授权账本」。"
+RETRY = "本次接入未完成，请重新申请接入投资账本。"
 CHECKING = "正在核验账户，尚未保存。稍后发「账本进度」查看结果。"
 
 
@@ -49,7 +51,6 @@ class Pending:
     pkce: PKCEParameters = field(default_factory=PKCEParameters.generate)
     ticket: str = ""
     action: str = ""
-    analysis: bool = False
     workspace_access: bool = False
     job: asyncio.Task | None = None
     record: dict | None = None
@@ -77,13 +78,45 @@ def summary(flow, guided=False):
     if guided:
         if flow.workspace_access:
             lines.append("保存后工作区自动启用全部工具，包括账本分析和投资记忆。信息可交给模型处理。")
-        elif flow.analysis:
-            lines.append(weixin_portfolio.CONSENT)
         lines.append("以上全是你的账户吗？\n回复「确认」保存只读授权和账本。不确定请回复「取消」。")
         return {"text": "\n".join(lines), "action": flow.action}
     lines.append("全部是你的账户吗？确认后才保存只读授权和账本。\n只发一行，不确定请选「账户不符」。")
     lines.extend([f"确认账本 {flow.action}", f"账户不符 {flow.action}"])
     return "\n".join(lines)
+
+
+def broker_files(ws):
+    files = (ws.db_path, ws.root / "tzzb.json")
+    return (not ws.root.is_symlink() and not ws.root.parent.is_symlink()
+            and not (ws.root / "tzzb.lock").is_symlink()
+            and all(not f.is_symlink() and f.is_file() and f.stat().st_size for f in files))
+
+
+def may_enroll(ws):
+    # An authorized workspace can already contain watch plans before its first broker login.
+    if ws.root.parent.is_symlink():
+        return False
+    if not os.path.lexists(ws.root):
+        return True
+    if (not ws.root.is_dir() or ws.root.is_symlink() or os.path.lexists(ws.root / "tzzb.json")
+            or (ws.root / "tzzb.lock").is_symlink()
+            or any(Path(str(ws.db_path) + suffix).is_symlink() for suffix in ("", "-wal", "-shm", "-journal"))):
+        return False
+    if not ws.db_path.exists():
+        return True
+    if not ws.db_path.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(ws.db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            return not db.execute("""SELECT account_key FROM accounts
+                UNION ALL SELECT account_key FROM daily_account_snapshots
+                UNION ALL SELECT account_key FROM daily_position_snapshots
+                UNION ALL SELECT account_key FROM trade_records
+                UNION ALL SELECT report_json FROM sync_state
+                WHERE json_extract(report_json, '$.status') IS NOT 'failed'
+                   OR json_extract(report_json, '$.latest_snapshot_date') IS NOT NULL LIMIT 1""").fetchone()
+    except sqlite3.Error:
+        return False
 
 
 def publish(flow, authorized):
@@ -101,10 +134,33 @@ def publish(flow, authorized):
                 or report["last_broker_sync_at"] != flow.report["last_broker_sync_at"]
                 or db.get_summary_counts(flow.batch.snapshot_date)["account_snapshots"] != len(flow.batch.accounts)
                 or json.loads(credentials.read_bytes()) != flow.record
-                or os.path.lexists(ws.root) or not authorized() or time.monotonic() >= flow.deadline
+                or not may_enroll(ws) or not authorized() or time.monotonic() >= flow.deadline
                 or (flow.record["expires_at"] is not None and flow.record["expires_at"] <= time.time())):
             raise ValueError
-        staging.root.rename(ws.root)
+        if not os.path.lexists(ws.root):
+            staging.root.rename(ws.root)
+            return
+        # Keep existing plans and memos. Never replace another credential or a saved account.
+        with FileLock(ws.root / "tzzb.lock", timeout=0):
+            target = LedgerDatabase(ws.db_path)
+            ws.db_path.chmod(0o600)
+            dest = ws.root / "tzzb.json"
+            linked = False
+            try:
+                with target._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if conn.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
+                        raise ValueError
+                    target._replace_snapshot(conn, flow.batch)
+                    target._record(conn, report)
+                    if not authorized() or time.monotonic() >= flow.deadline:
+                        raise ValueError
+                    os.link(credentials, dest)
+                    linked = True
+            except Exception:
+                if linked:
+                    dest.unlink()
+                raise
 
 
 class MobileLedger:
@@ -139,6 +195,8 @@ class MobileLedger:
             "SELECT uid,family,access FROM grants JOIN verified USING(actor,family) "
             "JOIN applications USING(actor) WHERE actor=? AND status='approved' "
             "AND expires>unixepoch() AND deadline>unixepoch()", (self.actor,)).fetchone()
+        if row and self.service.settings.contacts and self.service.family_scopes(db, self.actor, row["family"]) != ["workspace"]:
+            return None
         if row and (proof is None or (re.fullmatch(r"[a-f0-9]{64}", proof)
                                      and secrets.compare_digest(proof, row["access"]))):
             ws = self.service.workspace_for(row["uid"])
@@ -163,7 +221,7 @@ class MobileLedger:
             return False
         with self.service.db() as db:
             return self.session(db) == (flow.ws, flow.family) and (
-                self.config.verify_only or not os.path.lexists(flow.ws.root))
+                self.config.verify_only or may_enroll(flow.ws))
 
     async def start(self, ws, family, guided=False):
         flow = self.pending = Pending(ws, family, time.monotonic() + 300)
@@ -178,7 +236,7 @@ class MobileLedger:
                 return RETRY
         except (httpx2.HTTPError, TimeoutError, KeyError, TypeError, ValueError):
             self.drop(flow.state)
-            return "暂时无法创建手机授权，请稍后重发「授权账本」。"
+            return "暂时无法创建手机授权，请稍后重新申请接入投资账本。"
         if guided and not self.config.verify_only:
             return {"phone": True, "text": (
                 "点链接，用刚才同步账本的同花顺账号授权，只选只读权限。\n"
@@ -208,7 +266,7 @@ class MobileLedger:
                 flow.message = "核对数字不匹配。请从你刚打开的结果页重新复制整条指令。"
                 return
             if response.status_code == 404:
-                flow.message = "本次授权已失效，请重新发「授权账本」。"
+                flow.message = "本次授权已失效，请重新申请接入投资账本。"
                 flow.ticket = ""
                 return
             data = response.raise_for_status().json()
@@ -243,7 +301,7 @@ class MobileLedger:
         except Exception:
             # Broker and network errors may contain access tokens or account labels.
             flow.message = ("授权验证未通过。未查询或保存账本。" if self.config.verify_only else
-                            "未能核验完整账本，不能视为空仓。请检查同花顺账户绑定、授权及网络。未保存，请重新发「授权账本」。")
+                            "未能核验完整账本，不能视为空仓。请检查同花顺账户绑定、授权及网络。未保存，请重新申请接入投资账本。")
             flow.ticket = ""
         finally:
             flow.job = None
@@ -252,7 +310,7 @@ class MobileLedger:
         with self.service.db() as db:
             session = self.session(db, proof)
             if not session:
-                return "请先发「投资接入」并完成本人连接。"
+                return "请先申请投资接入并完成本人连接。"
             ws, family = session
             flow = self.pending
             if flow and (session != (flow.ws, flow.family) or time.monotonic() >= flow.deadline):
@@ -261,7 +319,7 @@ class MobileLedger:
             if self.config and self.config.verify_only:
                 if verb in {"确认账本", "账户不符"}:
                     return "本次仅验证授权，不保存账本。"
-            elif os.path.lexists(ws.root):
+            elif not may_enroll(ws):
                 if flow:
                     self.drop(flow.state)
                 return ledger_status(ws, self.config)
@@ -269,21 +327,18 @@ class MobileLedger:
                 return "独立投资工作区已连接。" + ledger_status(ws, self.config)
             if verb in {"确认账本", "账户不符"}:
                 if not flow or not flow.action or ref != flow.action:
-                    return "本次确认无效或已过期。请重新发「授权账本」。"
+                    return "本次确认无效或已过期。请重新申请接入投资账本。"
                 self.drop(flow.state)
                 if verb == "账户不符":
-                    return "已丢弃本次授权和快照，请核对同花顺登录身份后再发「授权账本」。"
+                    return "已丢弃本次授权和快照，请核对同花顺登录身份后再申请接入投资账本。"
                 try:
                     if flow.record["expires_at"] is not None and flow.record["expires_at"] <= time.time():
                         return RETRY
                     publish(flow, lambda: self.session(db, proof) == session)
                 except Exception:
-                    return "首次保存未完成，未替换已有数据。请重新发「授权账本」。"
+                    return "首次保存未完成，未替换已有数据。请重新申请接入投资账本。"
                 if flow.workspace_access:
                     return f"已核验并保存 {flow.batch.snapshot_date} 首批账本，工作区已就绪。可以直接询问持仓和投资记忆。"
-                if flow.analysis and guided:
-                    weixin_portfolio.enable(db, self.actor, family)
-                    return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。发「我的持仓」或「今日流水」可重新同步。"
                 return f"已核验并保存 {flow.batch.snapshot_date} 首批账本。快照不代表最新持仓。"
         if verb == "取消账本" and not ref:
             await self.cancel()
@@ -301,7 +356,6 @@ class MobileLedger:
         if flow.action:
             with self.service.db() as db:
                 flow.workspace_access = self.service.family_scopes(db, self.actor, family) == ["workspace"]
-            flow.analysis = bool(guided and weixin_portfolio.available(self.service.settings, self.actor))
             return summary(flow, guided)
         if verb == "核对授权" and flow.ticket and re.fullmatch(r"[0-9]{8}", ref):
             flow.message = ""
@@ -312,11 +366,11 @@ class MobileLedger:
             if not done:
                 return self.checking()
             if self.pending is not flow:
-                return "本次授权已结束。请重新发「授权账本」。"
+                return "本次授权已结束。请重新申请接入投资账本。"
             return await self.command("账本进度", "", proof, guided)
         if guided and flow.ticket:
             return {"phone": True, "text": flow.message or "请使用刚才的链接，授权后复制整条指令发回这里。"}
-        return flow.message or "请打开刚才的链接，授权后复制整条指令发回这里。重试请先发「取消账本」，再发「授权账本」。"
+        return flow.message or "请打开刚才的链接，授权后复制整条指令发回这里。重试请先取消本次接入，再提出申请。"
 
     def checking(self):
         return "正在验证授权，稍后发「账本进度」查看结果。" if self.config.verify_only else CHECKING
@@ -324,10 +378,9 @@ class MobileLedger:
 
 def ledger_status(ws, config):
     if config and config.verify_only:
-        return "仅验证授权，不查询或保存账本。发「授权账本」开始。"
-    if os.path.lexists(ws.root):
-        if all(p.is_file() and not p.is_symlink() and p.stat().st_size
-               for p in (ws.root / "tzzb.json", ws.db_path)):
+        return "仅验证授权，不查询或保存账本。"
+    if not may_enroll(ws):
+        if broker_files(ws):
             return "已保存首批账本文件。此状态不代表当前持仓。"
         return "工作区已有数据，已停止首次接入。请联系管理员核实。"
-    return "同花顺账本尚未授权。发「授权账本」开始只读接入。" if config else UNAVAILABLE
+    return "同花顺账本尚未授权。仍可使用行情等无需持仓的功能。" if config else UNAVAILABLE

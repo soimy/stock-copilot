@@ -8,7 +8,7 @@ Stock-Copilot 通过同花顺投资账本官方 MCP 只读同步股票和场内 
 
 项目处于早期开发阶段，仅提供查询和记录功能，不提供交易委托。部署前请阅读[数据存储与访问边界](docs/multi-user.md#存储与边界)。
 
-微信 OpenClaw 支持独立启用[股票助理公开行情](docs/weixin-market.md)，已添加的好友可以直接咨询，无需授权账本。**多人账本接入尚未通过验收，好友账本入口未开放。** 本人已通过公网回调在独立工作区完成首次保存。已添加好友的自动接入和主动通知仅做过隔离测试。详见[微信操作、部署与实测边界](docs/mobile-ledger.md)。
+[微信股票助理](docs/weixin-market.md)和个人版共用全部 24 个 MCP 工具。已添加好友可直接查行情，按需连接自己的工作区使用投资记忆和盯盘。本人可在私聊申请[手机接入同花顺只读账本](docs/mobile-ledger.md)，也可暂不接入。两名好友在普通移动网络上的全流程仍待真人验收。
 
 ## 选择部署方式
 
@@ -215,10 +215,10 @@ stock-copilot watchlist run --interval 30
 
 ## 接入 Agent
 
-通过[仓库技能](.agents/skills/stock-copilot/SKILL.md)查看工具和调用示例。个人查询缺少连接时，Agent 主动询问是否接入。用户答应或直接提出接入时调用 `copilot_connection`，无需复述固定指令。CLI 等价入口为 `stock-copilot connection [status|connect|cancel|disconnect|review_accounts]`。返回的 `state` 表示当前进度，`host_action` 是交给可信宿主的请求。仅发起请求时不能宣称已授权、已取消或已断开。
+通过[仓库技能](.agents/skills/stock-copilot/SKILL.md)查看工具和调用示例。首次需要持仓且可接入时，Agent 主动询问。用户拒绝或没有账本时用 `defer` 记住偏好，之后仅由用户主动发起。用户答应或直接提出接入时调用 `copilot_connection`，无需复述固定指令。CLI 等价入口为 `stock-copilot connection [status|connect|connect_workspace|defer|cancel|disconnect|review_accounts]`。返回的 `state` 表示当前进度，`host_action` 是交给可信宿主的请求。仅发起请求时不能宣称已授权、已取消或已断开。
 
 - 个人版和 API Key 模式沿用原有身份。由本人在本机通过 `broker connect` 或 `broker disconnect` 处理同花顺凭证，关闭授权窗口可放弃本次接入。工具不会打开远端浏览器或删除凭证。
-- 逐请求人模式由宿主办理工作区连接、手机只读授权、核对及断开。接通工作区与账本后自动启用全部工具。已有账本直接复用。账户减少或替换时调用 `review_accounts` 发起本人核对。确认前保留原快照，断开后保留数据。不得向 Agent 提供验证码、授权链接或确认凭据。
+- 逐请求人模式由宿主办理工作区连接、手机只读授权、核对及断开。连接工作区即启用全部工具，`connect_workspace` 可跳过同花顺授权。缺少持仓时可以用 `pulse MARKET`、指定标的、快讯和已有记忆。已有账本直接复用。账户减少或替换时调用 `review_accounts` 发起本人核对。确认前保留原快照，断开后保留数据。不得向 Agent 提供验证码、授权链接或确认凭据。
 
 同花顺的 [TZZB 服务](https://tzzb.10jqka.com.cn/mcp) 也可单独添加到 Codex。直连授权由 Codex 保管。Stock-Copilot 只使用当前工作区独立取得的授权。Agent 投顾流程见 [AGENTS.md](AGENTS.md) 和 [stock-copilot 技能](.agents/skills/stock-copilot/SKILL.md)。
 

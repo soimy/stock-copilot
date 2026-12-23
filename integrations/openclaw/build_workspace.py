@@ -1,4 +1,4 @@
-"""Package the owner pilot from the same tool definitions as stdio and HTTP."""
+"""Package the Weixin plugin from the same tool definitions as stdio and HTTP."""
 
 import asyncio
 import json

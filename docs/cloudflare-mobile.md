@@ -1,4 +1,6 @@
-# 手机回调演练与 Cloudflare 部署
+# 手机回调与 Cloudflare 部署
+
+日常好友接入使用 [真实授权配置](#真实授权前)和[微信用户步骤](mobile-ledger.md#微信用户怎么操作)。演练、仅验证和独立测试账本是隔离测试模式，旧版测试口令不适用于当前助手。
 
 手机演练全程使用微信私聊和微信内网页，用户无需扫描电脑二维码或操作终端。保留 Name.com 托管和 `stock` 指向 `stock-nano.pages.dev` 的 CNAME。原 Pages 项目为 `stock-nano`，授权只允许 `https://stock.nanoo.app`。无需改动原 Worker、开放本机入站、启用好友或更换本人账本。
 

@@ -223,7 +223,7 @@ def access_token(*, refresh: bool = False) -> str:
         expires = record["expires_at"]
         if refresh or (expires is not None and expires <= time.time() + 30):
             if not record.get("refresh_token"):
-                raise BrokerError("投资账本授权已过期，请重新执行 broker connect")
+                raise BrokerError("投资账本授权已过期，需要本人重新授权。")
             record = _exchange(
                 record["client_id"],
                 grant_type="refresh_token",
@@ -233,4 +233,4 @@ def access_token(*, refresh: bool = False) -> str:
                 save_private_json(token_path(), record)
         return record["access_token"]
     except (OSError, ValueError, KeyError, TypeError):
-        raise BrokerError("没有可用的投资账本授权，请执行 stock-copilot broker connect") from None
+        raise BrokerError("没有可用的投资账本授权，无法同步持仓。仍可查询公开行情。") from None

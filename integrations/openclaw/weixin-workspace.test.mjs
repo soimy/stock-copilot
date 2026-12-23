@@ -10,38 +10,39 @@ const channel="openclaw-weixin", account="bot", sender="Owner", name="stock-work
 const gateway="http://127.0.0.1:31941", origin="http://127.0.0.1:31940";
 const sessionKey="agent:stock-copilot:"+channel+":bot:direct:owner";
 
-test("only the pinned owner uses shared schemas, requester OAuth and trusted prompts",async t=>{
+test("paired workspaces use shared schemas, requester OAuth and trusted prompts",async t=>{
   const dir=mkdtempSync(join(tmpdir(),"workspace-"));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   for (const file of ["weixin-admin","weixin.mjs"])
     cpSync(new URL(file,import.meta.url),join(dir,file),{recursive:true});
-  const tools=["copilot_connection","copilot_get_daily_brief"].map(name=>({name,parameters:{type:"object"}}));
-  tools[0].parameters.properties={action:{enum:["status","connect","disconnect","cancel"]}};
+  const tools=["copilot_connection","copilot_get_daily_brief","copilot_get_intraday_pulse"].map(name=>({name,parameters:{type:"object"}}));
+  tools[0].parameters.properties={action:{enum:["status","connect","connect_workspace","defer","disconnect","cancel"]}};
   writeFileSync(join(dir,"weixin-admin/workspace-tools.json"),JSON.stringify(tools));
   const plugin=(await import(join(dir,"weixin-admin/index.mjs"))).default;
   const mod=join(dir,"auth.mjs"),investorFile=join(dir,"investor.json");
   writeFileSync(mod,`
     export function loadWeixinAccount(){return {token:"token",userId:"Owner"}}
     export function requesterMcpOAuthIdentity(name,url,ctx){
+      if (name==="stock-workspace-1" && ctx.requesterSenderId==="Bob") return {principal:"requester",friend:true};
       if (name!=="stock-workspace" || ctx.requesterSenderId!=="Owner" || ctx.agentAccountId!=="bot") throw Error();
       return {principal:"requester"};
     }
-    export function resolveMcpOAuthAccessToken(){return "owner-token"}
+    export function resolveMcpOAuthAccessToken({identity}){return identity.friend?"friend-token":"owner-token"}
     export function recordMcpOAuthAuthorizationRequired(){}`);
   writeFileSync(investorFile, JSON.stringify({port:31940,gatewayPort:31941,accountHash:hash(account),
     senderHash:hash(sender),secret:"a".repeat(40),identityModule:mod,oauthModule:mod,
-    contacts:{ledger:false,ownerPortfolio:true,accountsModule:mod,channels:[]}}),{mode:0o600});
-  const config={personal:true,workspace:true,investorFile}, hooks={}, prompts=[];
+    contacts:{secret:"e".repeat(43),accountsModule:mod,channels:[{name:"stock-workspace-1",secret:"b".repeat(40)}]}}),{mode:0o600});
+  const config={workspace:true,investorFile}, hooks={}, prompts=[];
   const server={url:origin+"/mcp",auth:"oauth",oauth:{identity:"per-requester",scope:"workspace"},
     headers:{"X-Stock-Transport":"s".repeat(40)}};
   const cfg={gateway:{bind:"loopback",publicOrigin:gateway},session:{dmScope:"per-account-channel-peer"},
     channels:{[channel]:{enabled:true}},plugins:{entries:{"stock-weixin-admin":{enabled:true,config}}},
     bindings:[{type:"route",agentId:"stock-copilot",match:{channel,accountId:account}}],
-    mcp:{servers:{"stock-investor":server,[name]:server}}};
+    mcp:{servers:{[name]:server,"stock-workspace-1":{...server,headers:{"X-Stock-Transport":"t".repeat(40)}}}}};
   let factory,allowed=[],changed=false,confirmed=false;
   plugin.register({pluginConfig:config,on(n,fn){hooks[n]=fn;},registerTool(fn,opts){
     factory=fn;
-    assert.deepEqual(opts.names,["stock_context",...tools.map(t=>t.name)]);
+    assert.deepEqual(opts.names,tools.map(t=>t.name));
   },runtime:{channel:{pairing:{readAllowFromStore:()=>allowed},outbound:{loadAdapter:()=>({
     sendText:async msg=>{prompts.push(msg);return {channel,messageId:"receipt"};}
   })}}}});
@@ -50,7 +51,7 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
   assert.equal(factory({...host,backgroundRun:true}),null);
   assert.equal(factory({...host,requesterSenderId:"other"}),null);
   assert.equal(factory({...host,sessionKey:"other"}),null);
-  assert.equal(factory({...host,deliveryContext:{...host.deliveryContext,to:"owner"}}).name,"stock_context");
+  const lower=factory({...host,deliveryContext:{...host.deliveryContext,to:"owner"}});
   const [connection,brief]=factory(host);
   const send=async (Body,extra={})=>{
     let text;
@@ -61,8 +62,37 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
     return result?.handled ? text ?? "handled" : undefined;
   };
   const args={sync_first:true,redact_identifiers:true}, full={accounts:["a".repeat(4000)],total_cash_cny:0};
+  let enrolled=false,deferred=false,cancelled=false;
   const fetch=t.mock.method(globalThis,"fetch",async(url,opts)=>{
     const body=JSON.parse(opts.body);
+    if (url.startsWith(origin+"/weixin/contact")) {
+      assert.deepEqual(body,{account,sender:"Bob"});
+      if (url===origin+"/weixin/contact") enrolled=true;
+      return Response.json(enrolled?{bridge:hash("b".repeat(40))}:{});
+    }
+    if (url===origin+"/weixin/public") {
+      assert.equal(body.sender,"Bob");
+      if (body.name==="copilot_get_intraday_pulse") return Response.json({market:body.arguments.symbols});
+      assert.equal(body.name,connection.name);
+      if (body.arguments.action==="defer") deferred=true;
+      return Response.json({state:"needs_workspace",broker_prompt_deferred:deferred});
+    }
+    if (url===server.url && opts.headers.Authorization==="Bearer friend-token") {
+      assert.equal(opts.headers["X-Stock-Transport"],"t".repeat(40));
+      const status = body.params.name==="copilot_status";
+      if (body.params.arguments.action==="defer") deferred=true;
+      return Response.json({result:{structuredContent:status?
+        {workspace_access:true,connected:true,mode:"server",environment:"weixin"}:
+        {state:"needs_broker",host_action:body.params.arguments.action==="connect"?"connect_broker":null,
+          broker_prompt_deferred:deferred}}});
+    }
+    if (url===origin+"/weixin" && body.sender==="Bob") {
+      assert.equal(opts.headers.Authorization,"Bearer "+"b".repeat(40));
+      assert.equal(opts.headers["X-Stock-Access-SHA256"],hash("friend-token"));
+      if (body.text==="授权账本") return Response.json({phone:true,text:"private/open?ticket=secret"});
+      cancelled=body.text==="取消账本";
+      return Response.json({text:"已取消"});
+    }
     if (url===origin+"/weixin") {
       if (body.text==="解绑") return Response.json({text:"核对断开",unlinkAction:"f".repeat(12)});
       confirmed=body.text==="确认解绑 "+"f".repeat(12);
@@ -77,7 +107,8 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
     return Response.json({result:{structuredContent:full}});
   });
   const run=async(tool,args)=>JSON.parse((await tool.execute("id",args)).content[0].text);
-  for (const body of ["我的持仓","帮我接入账本","好啊","确认","暂时不用","取消"])
+  assert.ok((await run(lower[1],{})).error);
+  for (const body of ["我的持仓","帮我接入账本","好啊","确认","暂时不用","拒绝","我还没装投资账本","账本分析","取消"])
     assert.equal(await send(body),undefined);
   assert.equal(fetch.mock.callCount(),0);
   assert.deepEqual(await run(brief,args),full);
@@ -90,7 +121,7 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
   assert.equal(await send("好啊"),undefined);
   assert.match(await send("确认",{Timestamp:Date.now()-1000}),/没有可确认/);
   assert.match(await send("确认",{ReplyToId:"ref"}),/单独回复/);
-  assert.match(await send("确认解绑 ffffffffffff"),/勿发送/);
+  assert.match(await send("确认解绑 ffffffffffff"),/勿转发/);
   assert.equal(confirmed,false);
   assert.equal(await send("确认"),"已断开");
   assert.equal(confirmed,true);
@@ -100,4 +131,26 @@ test("only the pinned owner uses shared schemas, requester OAuth and trusted pro
   const count=fetch.mock.callCount();
   assert.ok((await run(brief,args)).error);
   assert.equal(fetch.mock.callCount(),count);
+
+  allowed=["Owner","Bob"];
+  const friend=factory({...host,sessionKey:sessionKey.replace("owner","bob"),requesterSenderId:"Bob",
+    deliveryContext:{...host.deliveryContext,to:"Bob"}});
+  const ask=action=>run(friend[0],{action});
+  assert.deepEqual(await run(friend[2],{symbols:"MARKET"}),{market:"MARKET"});
+  assert.ok((await ask("defer")).broker_prompt_deferred);
+  assert.ok((await run(friend[1],{})).broker_prompt_deferred);
+  assert.equal(enrolled,false);
+  const pending=await ask("connect");
+  assert.deepEqual(pending,{state:"pending",step:"phone",interaction:"prompt_sent"});
+  assert.equal(prompts.at(-1).to,"Bob");
+  assert.match(prompts.at(-1).text,/ticket=/);
+  assert.match(await send("核对授权 11111111"),/失效/);
+  assert.match(await send("确认",{ReplyToBody:"核对授权 11111111"}),/勿转发/);
+  assert.equal((await ask("defer")).interaction,"cancel_requested");
+  assert.ok(cancelled);
+  assert.equal((await ask("status")).state,"needs_broker");
+  deferred=cancelled=false;
+  assert.equal((await ask("connect")).step,"phone");
+  assert.ok((await ask("cancel")).broker_prompt_deferred);
+  assert.ok(cancelled && deferred);
 });

@@ -17,7 +17,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import StrictInt
 
-from .auth import authorized_write, credentials, local_workspace, tool_access, workspace
+from .auth import authorized_write, credentials, local_workspace, save_private_json, tool_access, workspace
 from .config import iso_date
 from .context_builder import CopilotContextService, portfolio_result
 from .executions import record_memo
@@ -25,6 +25,7 @@ from .ledger_db import LedgerDatabase
 from .market.alerts import flash, scan
 from .market.dossier import MarketDossierService
 from .market.risk import portfolio_risk
+from .market.web_search import FinancialWebSearchService
 from .review import decision_review
 from .sync.tzzb_adapter import trade_history
 from .sync.oauth import BrokerError, token_path
@@ -97,8 +98,13 @@ def copilot_status() -> dict[str, Any]:
     ws = workspace()
     access = tool_access.get()
     status = access.status() if access else {}
+    preference = access.connection_preference if access else ws.root / "broker-prompt-deferred.json"
+    if preference.is_file():
+        status["broker_prompt_deferred"] = True
     if access and access.tools is not None:
         return status
+    if access and status["connection_state"] == "unavailable":
+        return {**status, "user_id": ws.user_id, "broker_credentials_saved": token_path().is_file()}
     return portfolio_result({
         **status, "mode": ws.mode, "user_id": ws.user_id,
         "broker_credentials_saved": token_path().is_file(),
@@ -107,31 +113,44 @@ def copilot_status() -> dict[str, Any]:
 
 
 @mcp.tool(description=(
-    "查询接入进度用 status。用户要求接入投资账本时用 connect，取消接入用 cancel，"
+    "先用 status 查询接入状态。用户拒绝、暂不接入或没有账本时调用 defer 记住偏好。"
+    "broker_prompt_deferred=true 或 broker_available=false 时不要主动询问或启动账本授权。"
+    "仅用户主动要求或明确同意接入账本时用 connect。只连接工作区用 connect_workspace，取消申请用 cancel，"
     "要求断开整个连接用 disconnect，账户减少或替换时用 review_accounts。"
     "host_action 交由可信宿主办理，发起不代表完成。禁止代替用户确认或索要验证码。"
 ))
 def copilot_connection(
-    action: Literal["status", "connect", "cancel", "disconnect", "review_accounts"] = "status",
+    action: Literal["status", "connect", "connect_workspace", "defer", "cancel", "disconnect", "review_accounts"] = "status",
 ) -> dict[str, Any]:
     ws = workspace()
     access = tool_access.get()
-    if access:
-        state = access.status()["connection_state"]
-    else:
-        state = "ready" if token_path().is_file() else "needs_broker"
+    status = access.status() if access else {}
+    state = status.get("connection_state") if access else ("ready" if token_path().is_file() else "needs_broker")
+    preference = access.connection_preference if access else ws.root / "broker-prompt-deferred.json"
+    if preference.parent.is_symlink() or preference.is_symlink():
+        raise ToolError("连接偏好路径异常")
+    if action == "defer" and not preference.exists():
+        with authorized_write():
+            save_private_json(preference, {"broker_prompt_deferred": True})
     if state == "ready" and ws.db_path.is_file() and LedgerDatabase().sync_status().get("confirmation_token"):
         state = "review_accounts"
     host_action = None
-    if action == "connect":
+    if action == "connect" and status.get("broker_available") is not False:
         host_action = {"needs_workspace": "connect_workspace", "needs_broker": "connect_broker"}.get(state)
+    elif action == "connect_workspace" and state == "needs_workspace":
+        host_action = "connect_workspace"
     elif action == "disconnect" and (access or state != "needs_broker"):
         host_action = "disconnect_workspace" if access else "disconnect_broker"
     elif action == "cancel" and access:
         host_action = "cancel"
     elif action == "review_accounts" and state == "review_accounts":
         host_action = "review_accounts"
-    return {"state": state, "host_action": host_action}
+    result = {"state": state, "host_action": host_action}
+    if preference.is_file():
+        result["broker_prompt_deferred"] = True
+    if status.get("broker_available") is False:
+        result["broker_available"] = False
+    return result
 
 
 @mcp.tool(
@@ -152,7 +171,7 @@ def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any
 @mcp.tool(
     name="copilot_get_daily_brief",
     description=(
-        "【每次会话必调入口】获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
+        "获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
         "当日买卖流水及已授权的投资记忆。redact_identifiers 隐藏结构化账户标识，不清理自由文本。"
     ),
 )
@@ -162,14 +181,17 @@ def copilot_get_daily_brief(
     recent_journal_limit: int = 8,
     redact_identifiers: bool = False,
 ) -> dict[str, Any]:
+    service = _service()
     try:
-        result = _service().get_portfolio_context(
+        result = service.get_portfolio_context(
             snapshot_date=snapshot_date,
             sync_first=sync_first,
             recent_journal_limit=recent_journal_limit,
         )
     except BrokerError as exc:
         result = exc.as_result()
+    if "error" in result and not snapshot_date and not result.get("latest_snapshot_date"):
+        result["persistent_memory"] = service.persistent_memory(recent_journal_limit)
     return portfolio_result(result, redact_identifiers)
 
 
@@ -210,7 +232,7 @@ def copilot_get_decision_review(symbol: str = "", limit: int = 50) -> dict[str, 
     return decision_review(_service(), symbol, limit)
 
 
-@mcp.tool(description="批量盘口、指数、分钟线、资金流和板块。ALL 使用当前工作区已保存的持仓，不同步账本。仅 fresh 为真的报价用于盘中触发。")
+@mcp.tool(description="批量盘口、指数、分钟线、资金流和板块。查大盘传 MARKET，无需持仓。ALL 使用当前工作区已保存的持仓，不同步账本。仅 fresh 为真的报价用于盘中触发。")
 def copilot_get_intraday_pulse(
     symbols: str = "ALL", include_market_breadth: bool = True,
 ) -> dict[str, Any]:
@@ -315,7 +337,7 @@ def copilot_web_search(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     prov = provider if provider in ("auto", "bocha", "deepseek") else "auto"
-    return _service().market.web_search.search(
+    return FinancialWebSearchService().search(
         query=query,
         provider=prov,  # type: ignore[arg-type]
         days=days,
@@ -333,7 +355,7 @@ def copilot_web_search(
     ),
 )
 def copilot_fetch_url(url: str, max_chars: int = 8000) -> dict[str, Any]:
-    return _service().market.web_search.fetch_url_markdown(url=url, max_chars=max_chars)
+    return FinancialWebSearchService().fetch_url_markdown(url=url, max_chars=max_chars)
 
 
 @mcp.tool(

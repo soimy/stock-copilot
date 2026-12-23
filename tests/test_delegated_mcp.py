@@ -14,7 +14,7 @@ from stock_copilot.auth import Credentials, KeyStore, local_workspace, workspace
 from stock_copilot.ledger_db import LedgerDatabase
 from stock_copilot.openclaw import mobile_ledger
 from test_tzzb_sync import sample
-from test_mobile_ledger import CONTACTS, enroll, friend_dm, guided, onboard_portfolio, pilot
+from test_mobile_ledger import CONTACTS, enroll, friend_dm, guided, pilot
 from test_openclaw import investor_dm, login, proof
 
 
@@ -105,8 +105,6 @@ def save_first(p):
     card = guided(p, p.phone(lambda text: guided(p, text)["text"]))
     assert "自动启用全部工具" in card["text"]
     assert "已就绪" in guided(p, "确认账本 " + card["action"])["text"]
-    with sqlite3.connect(p.users.parent / "auth.sqlite3") as db:
-        assert not db.execute("SELECT * FROM wx_memory UNION ALL SELECT actor,family,epoch,expires,enabled FROM wx_portfolio").fetchall()
 
 
 def call(p, name, **kwargs):
@@ -161,7 +159,7 @@ def test_common_brief_across_transports(pilot, sdk_remote, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
-def test_one_connection_grants_full_registry_after_broker(pilot, monkeypatch):
+def test_one_connection_grants_full_registry_before_and_after_broker(pilot, monkeypatch):
     p = pilot
     monkeypatch.setattr(mcp_server.MarketDossierService, "build_dossier",
                         lambda self, symbol, *_: {"symbol":symbol})
@@ -171,14 +169,21 @@ def test_one_connection_grants_full_registry_after_broker(pilot, monkeypatch):
     connect(p)
     assert "error" in call(p, "copilot_get_intraday_pulse")
     assert "error" in call(p, "copilot_get_stock_dossiers")
-    assert "error" in dossier(include_web_search=True)
+    assert dossier(include_web_search=True)["count"] == 1
     assert dossier()["dossiers"][0]["user_position_context"] is None
-    assert not p.users.exists() and not (p.users.parent / "memory-users").exists()
+    assert listed(p.client, "alice", p.token).keys() == {t.name for t in asyncio.run(mcp_server.mcp.list_tools())}
+    assert not (next(p.users.iterdir()) / "tzzb.json").exists()
+    assert call(p, "memory_update_profile", notes="接入前")["status"] == "saved"
+    from stock_copilot.watch import store
+    from test_watch_engine import START, example
+    monkeypatch.setattr(store, "now", lambda: START)
+    plan = call(p, "copilot_put_watch_plan", request_id="before", plan=example())
     assert not call(p, "copilot_status")["ready"]
     save_first(p)
     assert call(p, "copilot_status")["ready"]
     full = listed(p.client, "alice", p.token)
     assert full.keys() == {t.name for t in asyncio.run(mcp_server.mcp.list_tools())}
+    assert call(p, "memory_query")["investor_profile"]["notes"] == "接入前"
     assert call(p, "memory_update_profile", notes="模拟偏好")["status"] == "saved"
     assert call(p, "memory_query")["investor_profile"]["notes"] == "模拟偏好"
     call(p, "memory_upsert_thesis", symbol="510300", status="WATCHING")
@@ -190,26 +195,28 @@ def test_one_connection_grants_full_registry_after_broker(pilot, monkeypatch):
     assert dossier()["dossiers"][0]["saved_thesis_card"]["symbol"] == "510300.SH"
     assert call(p, "copilot_get_daily_brief")["persistent_memory"]["investor_profile"]["notes"] == "模拟偏好"
     assert not (next(p.users.iterdir()) / "memory").exists()
-    assert call(p, "copilot_list_watch_plans")["plans"] == []
+    assert call(p, "copilot_list_watch_plans")["plans"] == [plan]
 
 
 @pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
-def test_legacy_grant_never_upgrades_by_refresh_and_preserves_memory(pilot):
+def test_old_grant_never_upgrades_and_workspace_refresh_preserves_memory(pilot):
     p = pilot
-    assert "已开启" in p.dm("确认记忆 " + guided(p, "开启记忆")["memoryAction"])
-    assert "已更新" in p.dm("偏好 原有偏好")
-    onboard_portfolio(p)
+    assert "memoryAction" not in guided(p, "开启记忆")
+    assert "analysisAction" not in guided(p, "开启账本分析")
     assert not call(p, "copilot_status")["workspace_access"]
+    assert "phone" not in guided(p, "授权账本")
+    assert not p.calls
     assert "memory_query" not in listed(p.client, "alice", p.token)
     cid, grant = connect(p)
-    assert call(p, "memory_query")["investor_profile"]["notes"] == "原有偏好"
-    assert call(p, "copilot_get_daily_brief")["status"] == "complete"
+    save_first(p)
+    assert call(p, "memory_update_profile", notes="原有偏好")["status"] == "saved"
     from test_openclaw import RESOURCE
     res = p.client.post("/token", headers=proof("alice"), data={
         "client_id":cid, "grant_type":"refresh_token", "resource":RESOURCE,
         "refresh_token":grant["refresh_token"], "scope":"workspace"})
     assert res.status_code == 200
     p.token = res.json()["access_token"]
+    assert call(p, "memory_query")["investor_profile"]["notes"] == "原有偏好"
     assert call(p, "copilot_status")["ready"]
 
 
@@ -323,16 +330,16 @@ def test_connection_no_credentials_or_implicit_approval(pilot):
         assert request(p.client, "alice", p.token, "copilot_connection", **params).json()["result"]["isError"]
     connect(p)
     assert ask("connect") == {"state": "needs_broker", "host_action": "connect_broker"}
-    assert not p.calls and not p.users.exists()
+    assert not p.calls and not list(p.users.glob("*/tzzb.json"))
     phone = p.phone(lambda text: guided(p, text)["text"])
     assert ask("connect") == {"state": "waiting_for_broker", "host_action": None}
     assert ask("cancel")["host_action"] == "cancel"
     assert "已取消" in guided(p, "取消账本")["text"]
-    assert ask()["state"] == "needs_broker" and not p.users.exists()
+    assert ask()["state"] == "needs_broker" and not list(p.users.glob("*/tzzb.json"))
     assert not guided(p, phone).get("action")
     card = guided(p, p.phone(lambda text: guided(p, text)["text"]))
     assert ask() == {"state": "confirm_accounts", "host_action": None}
-    assert not p.users.exists()
+    assert not list(p.users.glob("*/tzzb.json"))
     assert "已就绪" in guided(p, "确认账本 " + card["action"])["text"]
     assert ask("connect") == {"state": "ready", "host_action": None}
     assert ask("disconnect") == {"state": "ready", "host_action": "disconnect_workspace"}
@@ -376,3 +383,174 @@ def test_trusted_change_review(pilot, case):
     assert "已按核对" not in guided(p, confirm)["text"]
     db = LedgerDatabase(next(p.users.iterdir()) / "portfolio_ledger.db")
     assert len(db.sync_status()["last_broker_sync_at"]) == (1 if case == "repeat" else 2)
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_public_calls_share_tools_without_creating_users(pilot, monkeypatch):
+    from test_openclaw import key
+
+    c = pilot.client
+    def public(name, *, sender="bob", secret="enroll", headers=None, **args):
+        return c.post("/weixin/public", headers={"Authorization": "Bearer " + key(secret), **(headers or {})},
+                      json={"account":"bot", "sender":sender, "name":name, "arguments":args})
+
+    seen = set()
+    def capture(cache, keywords):
+        seen.add(cache)
+        return {"items": [keywords] * 12}
+
+    monkeypatch.setattr(mcp_server, "flash", capture)
+    for who in ("alice", "bob"):
+        assert public("copilot_get_flash", sender=who, keywords="ETF").json() == {"items": ["ETF"] * 12}
+    assert len(seen) == 2 and all(c.parent.name == "public-cache" for c in seen)
+    assert public("copilot_get_flash", secret="wx").status_code == 401
+    assert public("copilot_get_flash", headers={"Origin":"https://example.org"}).status_code == 401
+    assert public("copilot_get_flash", user_id="alice").status_code == 400
+    for name in ("memory_query", "copilot_get_daily_brief", "copilot_status", "copilot_scan_watchlist"):
+        assert public(name).status_code == 403
+    monkeypatch.setattr(mcp_server.MarketDossierService, "build_dossier", lambda self, symbol, *_: {"symbol":symbol})
+    assert public("copilot_get_stock_dossiers", symbols="510300").json()["dossiers"][0]["saved_thesis_card"] is None
+    assert "error" in public("copilot_get_intraday_pulse", symbols="ALL").json()
+    assert "error" in public("copilot_get_stock_dossiers", include_web_search=True, symbols="510300").json()
+    assert not pilot.users.exists() and not (pilot.users.parent / "memory-users").exists()
+    with sqlite3.connect(pilot.users.parent / "auth.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM wx_contacts").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_two_full_workspaces_keep_their_own_ledger_memory_and_revocation(pilot):
+    from test_openclaw import key
+    from uuid import uuid4
+    import time
+
+    c = pilot.client
+    def lookup():
+        return c.post("/weixin/contact?lookup=workspace", headers={"Authorization": "Bearer " + key("enroll")},
+                      json={"account":"bob-bot", "sender":"bob"}).json()
+
+    assert lookup() == {}
+    connect(pilot)
+    assert enroll(c).json() == lookup() != {}
+    _, grant = login(c, "bob", friend_dm, bridge="bob-wx", gateway_port=31941, scope="workspace")
+    bob = grant["access_token"]
+    def other(name, **kwargs):
+        return request(c, "bob", bob, name, **kwargs).json()["result"]["structuredContent"]
+
+    def reply(text):
+        return c.post("/weixin", headers={"Authorization":"Bearer " + key("bob-wx"),
+            "X-Stock-Access-SHA256":mobile_ledger.digest(bob), "X-Stock-Guided":"1"}, json=dict(
+                kind="direct", account="bob-bot", sender="bob", text=text,
+                timestamp=int(time.time()), event=str(uuid4()))).json()
+
+    assert other("copilot_status")["user_id"] != call(pilot, "copilot_status")["user_id"]
+    assert listed(c, "bob", bob) == listed(c, "alice", pilot.token)
+    assert len(listed(c, "bob", bob)) == len(asyncio.run(mcp_server.mcp.list_tools()))
+    assert other("memory_update_profile", notes="乙")["status"] == "saved"
+    assert call(pilot, "memory_update_profile", notes="甲")["status"] == "saved"
+    me = guided(pilot, pilot.phone(lambda text: guided(pilot, text)["text"]))
+    friend = reply(pilot.phone(lambda text: reply(text)["text"], "other-code"))
+    assert "无效" in reply("确认账本 " + me["action"])["text"]
+    assert "无效" in guided(pilot, "确认账本 " + friend["action"])["text"]
+    assert "已就绪" in reply("确认账本 " + friend["action"])["text"]
+    assert "已就绪" in guided(pilot, "确认账本 " + me["action"])["text"]
+    assert len(other("copilot_get_daily_brief")["accounts"]) == 1
+    assert len(call(pilot, "copilot_get_daily_brief")["accounts"]) == 2
+    assert other("memory_query")["investor_profile"]["notes"] == "乙"
+    assert call(pilot, "memory_query")["investor_profile"]["notes"] == "甲"
+    assert request(c, "alice", bob).status_code == request(c, "bob", pilot.token).status_code == 401
+    revoke(pilot)
+    assert request(c, "alice", pilot.token).status_code == 401
+    assert other("copilot_connection")["state"] == "ready"
+
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_defer_broker_without_consent_survives_workspace_login_and_restart(pilot):
+    from starlette.testclient import TestClient
+    from stock_copilot.openclaw.investor import create_investor_app
+    from test_openclaw import ORIGIN, key
+
+    def guest(c, action="status", sender="alice"):
+        return c.post("/weixin/public", headers={"Authorization":"Bearer " + key("enroll")}, json={
+            "account":"one-bot", "sender":sender, "name":"copilot_connection", "arguments":{"action":action},
+        }).json()
+
+    assert guest(pilot.client, "defer") == {
+        "state":"needs_workspace", "host_action":None, "broker_prompt_deferred":True}
+    assert not pilot.calls and not pilot.users.exists()
+    assert "broker_prompt_deferred" not in guest(pilot.client, sender="bob")
+    with TestClient(create_investor_app(pilot.settings, 31940), base_url=ORIGIN) as fresh:
+        assert guest(fresh)["broker_prompt_deferred"]
+    connect(pilot)
+    assert call(pilot, "copilot_connection") == {
+        "state":"needs_broker", "host_action":None, "broker_prompt_deferred":True}
+    status = call(pilot, "copilot_status")
+    assert status["broker_prompt_deferred"] and "授权账本" not in status["text"]
+    assert call(pilot, "memory_update_profile", notes="无持仓也能保存")["status"] == "saved"
+    for sync in (False, True):
+        partial = call(pilot, "copilot_get_daily_brief", sync_first=sync)
+        assert "error" in partial and "combined_portfolio_overview" not in partial
+        assert partial["persistent_memory"]["investor_profile"]["notes"] == "无持仓也能保存"
+    assert call(pilot, "copilot_connection", action="connect_workspace")["host_action"] is None
+    assert call(pilot, "copilot_connection", action="connect")["host_action"] == "connect_broker"
+    assert not pilot.calls
+    save_first(pilot)
+    assert call(pilot, "copilot_connection")["state"] == "ready"
+    db = next(pilot.users.glob("*/portfolio_ledger.db"))
+    assert db.stat().st_mode & 0o777 == 0o600
+    db.with_name("tzzb.json").unlink()
+    result = call(pilot, "copilot_connection", action="connect")
+    assert result["state"] == "unavailable" and result["host_action"] is None and not result["broker_available"]
+    assert "phone" not in guided(pilot, "授权账本")
+    db.unlink()
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE unrelated(id)")
+    before = db.read_bytes()
+    assert call(pilot, "copilot_connection")["state"] == "unavailable"
+    assert not call(pilot, "copilot_status")["ready"] and db.read_bytes() == before
+
+
+def test_defer_and_market_match_cli_and_mcp(sdk_remote, capsys, monkeypatch):
+    from stock_copilot import context_builder
+
+    def pulse(cache, targets, breadth, watch):
+        assert targets == []
+        return {"indices": {"000001.SH": {}}, "count":0}
+
+    monkeypatch.setattr(context_builder, "intraday_pulse", pulse)
+    key = KeyStore().issue()["api_key"]
+    monkeypatch.setenv("STOCK_COPILOT_API_KEY", key)
+    expected = {"state":"needs_broker", "broker_prompt_deferred":True, "host_action":None}
+    for remote in (False, True):
+        if remote:
+            monkeypatch.setenv("STOCK_COPILOT_SERVER", "http://127.0.0.1:8000/mcp")
+        for argv in (["connection","defer"], ["connection","status"], ["pulse","MARKET"]):
+            assert cli.dispatch(cli.build_parser().parse_args(argv)) == 0
+            data = json.loads(capsys.readouterr().out)
+            assert data == (expected if argv[0] == "connection" else pulse(None, [], True, False))
+    with local_workspace(Credentials(key)):
+        assert asyncio.run(mcp_server.mcp.call_tool("copilot_connection", {})).structured_content == expected
+    with local_workspace(Credentials()):
+        assert "broker_prompt_deferred" not in mcp_server.copilot_connection()
+
+@pytest.mark.parametrize("pilot", [CONTACTS], indirect=True)
+def test_workspace_without_mobile_service(pilot):
+    from starlette.testclient import TestClient
+    from stock_copilot.openclaw.investor import create_investor_app
+    from test_openclaw import ORIGIN, key
+
+    settings = pilot.settings.model_copy(update={"mobile": None})
+    with TestClient(create_investor_app(settings, 31940), base_url=ORIGIN) as client:
+        def guest(action):
+            return client.post("/weixin/public", headers={"Authorization":"Bearer " + key("enroll")}, json={
+                "account":"one-bot", "sender":"alice", "name":"copilot_connection", "arguments":{"action":action},
+            }).json()
+
+        assert guest("connect") == {"state":"needs_workspace", "broker_available":False, "host_action":None}
+        assert guest("defer")["broker_prompt_deferred"]
+        assert guest("connect_workspace")["host_action"] == "connect_workspace"
+        pilot.client = client
+        connect(pilot)
+        assert call(pilot, "copilot_connection", action="connect") == {
+            "state":"unavailable", "broker_prompt_deferred":True, "broker_available":False, "host_action":None}
+        assert call(pilot, "memory_update_profile", notes="未部署")["status"] == "saved"
+        assert not pilot.calls
