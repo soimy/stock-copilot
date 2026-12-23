@@ -33,6 +33,6 @@
 [工作区提示词](../integrations/openclaw/weixin-assistant/)只负责让股票助手加载[仓库技能](../.agents/skills/stock-copilot/SKILL.md)。工具目录、调用示例和接入对话统一维护在技能中。实际可调用的工具由当前会话与服务授权决定。
 
 1. 核实 `agents.entries.stock-copilot.workspace` 是专用工作区，备份配置和现有文件。保留微信绑定、私聊历史和 `USER.md` 中的用户偏好。若旧配置要求用户复述固定口令，移除这条过时指引。
-2. 将 `instructions.md` 安装为工作区 `AGENTS.md`，更新 `SOUL.md` 和 `IDENTITY.md`。将仓库 `.agents/skills/stock-copilot/SKILL.md` 原样安装为工作区 `skills/stock-copilot/SKILL.md`。更新技能时一并同步，仅复制技能目录所需文件。
+2. 将 `instructions.md` 安装为工作区 `AGENTS.md`，更新 `SOUL.md` 和 `IDENTITY.md`。将仓库 `.agents/skills/stock-copilot/` 下的 `SKILL.md` 和整个 `references/` 一起安装到工作区 `skills/stock-copilot/`。更新、回退均以同一版本的完整目录为单位，核对当前加载路径，避免误用全局同名副本。
 3. 合并 `agent.patch.json`，仅给股票助手选择 `stock-copilot` 技能，在其 `tools.alsoAllow` 保留通用工具并追加 `skills_read`。全局禁用优先于单个助手的允许列表。若 `group:openclaw` 包含 `skills_read`，按安装版本核对组成员，仅为技能读取移除冲突，保留其余禁用项。升级时复查，不要为读技能授予通用文件读取或终端权限。
-4. 用 `openclaw config validate --json` 和 `openclaw skills list --agent stock-copilot --eligible --json` 核实配置及技能可见性。在隔离会话用 `skills_read({"name":"stock-copilot"})` 验证能读取完整技能。真人验收覆盖首次询问、拒绝后不再追问及以后主动接入。单独送达的授权提示仍由本人确认。
+4. 用 `openclaw config validate --json` 和 `openclaw skills list --agent stock-copilot --eligible --json` 核实配置及技能可见性。在隔离会话用 `skills_read({"name":"stock-copilot"})` 验证入口，再用 `skills_read({"name":"stock-copilot","relativePath":"references/analysis.md"})` 验证专题，依次检查 `watchlist.md` 和 `cli.md`。仅能读取入口时保留原部署，检查技能安装位置。真人验收覆盖首次询问、拒绝后不再追问及以后主动接入。单独送达的授权提示仍由本人确认。
