@@ -151,6 +151,43 @@ def test_clock_rollback_during_review_leaves_request_retryable(watch, monkeypatc
     assert store.resolve(*args)["resolution"]["effective_result"] == "WAIT"
 
 
+@pytest.mark.parametrize("delay,reason", [(119, "risk"), (120, "expired"), (121, "expired")])
+def test_risk_only_withdraws_live_opportunities(watch, monkeypatch, delay, reason):
+    store, clock = watch
+    plan = dict(example(), states={
+        "seek": {"transitions": [{"when": {"gte": ["quote.price", 10]},
+                                  "to": "seek", "notify": "opportunity"}]},
+        "done": {"terminal": True},
+    })
+    pid = store.put("same", plan)["plan_id"]
+    other = store.put("other", dict(plan, guards=[], states={"seek": plan["states"]["seek"]}))["plan_id"]
+    store.scan()
+    clock[0] += timedelta(seconds=delay)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s: quote(clock[0], 9) for s in needs})
+    risk, = store.scan()["events"]
+    assert risk["plan_id"] == pid and risk["reason"] == "risk"
+    store.control(pid, 1, "cancel")
+    first, second, last = store.events()["events"]
+    assert first["inactive_reason"] == reason
+    assert second["plan_id"] == other and second["active"] == (delay < 120)
+    assert last["inactive_reason"] == "cancel"
+
+
+@pytest.mark.parametrize("action", ["pause", "cancel", "replace", "timeout"])
+def test_expired_review_keeps_its_first_inactive_reason(watch, action):
+    store, clock = watch
+    request = review(watch)
+    clock[0] += timedelta(seconds=120)
+    if action == "timeout":
+        store.scan()
+    elif action == "replace":
+        store.put("next", example(), request["plan_id"], 1)
+    else:
+        store.control(request["plan_id"], 1, action)
+    event, = store.events()["events"]
+    assert event["inactive_reason"] == "expired"
+
+
 def test_expiry_and_cancel_disallow_old_reviews(watch):
     store, clock = watch
     e = review(watch)

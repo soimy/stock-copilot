@@ -106,8 +106,14 @@ def plans(plan_id=None):
         return {"plans": items, "latest_cursor": _latest(db), "scan_stats": dict(stats) if stats else None}
 
 
-def _close(db, pid, reason):
-    db.execute("UPDATE watch_events SET closed=? WHERE plan_id=? AND closed IS NULL", (reason, pid))
+def _close(db, pid, reason, at, event_id=None):
+    # Expiry is otherwise computed only on read. Later actions must preserve it.
+    db.execute("""
+        UPDATE watch_events SET closed=CASE WHEN json_extract(body,'$.expires_at')<=?
+                                           THEN 'expired' ELSE ? END
+        WHERE plan_id=? AND closed IS NULL AND (? IS NULL OR event_id=?)
+          AND (? <> 'risk' OR json_extract(body,'$.reason')='opportunity')
+    """, (at.isoformat(), reason, pid, event_id, event_id, reason))
 
 
 def _validated(plan):
@@ -177,7 +183,7 @@ def put(request_id, plan, plan_id=None, revision=None):
                     or at >= datetime.fromisoformat(json.loads(old["plan"])["valid_until"])):
                 raise WatchError("不能替换已取消或过期的计划")
             revision += 1
-            _close(db, plan_id, "replaced")
+            _close(db, plan_id, "replaced", at)
             db.execute("UPDATE watch_plans SET revision=?,seq=seq+1,plan=?,progress=? WHERE plan_id=?",
                        (revision, _json(plan), _json(p), plan_id))
         response = _view(plan_id, revision, plan, p)
@@ -205,7 +211,7 @@ def control(plan_id, revision, action):
             p.update(status="cancelled", pending=None)
         else:
             raise WatchError("当前状态不允许此操作")
-        _close(db, plan_id, action)
+        _close(db, plan_id, action, now())
         db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=?", (_json(p), plan_id))
         return _view(plan_id, revision, plan, p)
 
@@ -271,17 +277,15 @@ def _apply(db, row, quotes, at, resolution=None):
     if not updated.rowcount:
         return None
     if p["status"] == "expired":
-        _close(db, pid, "expired")
+        _close(db, pid, "expired", at)
         return []
     if pending and pending != p["pending"]:
-        db.execute("UPDATE watch_events SET closed=? WHERE event_id=?",
-                   ("resolved" if resolution is not None else "superseded", pending))
+        _close(db, pid, "resolved" if resolution is not None else "superseded", at, pending)
     if not event:
         return []
     event.update(plan_id=pid, revision=row["revision"])
     if event.get("reason") == "risk":
-        db.execute("""UPDATE watch_events SET closed='risk' WHERE plan_id=? AND closed IS NULL
-                      AND json_extract(body,'$.reason')='opportunity'""", (pid,))
+        _close(db, pid, "risk", at)
     cursor = db.execute("INSERT INTO watch_events(event_id,plan_id,body) VALUES(?,?,?)",
                         (event["event_id"], pid, _json(event))).lastrowid
     webhook.enqueue(db, cursor)
