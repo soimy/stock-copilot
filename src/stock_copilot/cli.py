@@ -491,7 +491,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     watchlist = sub.add_parser("watchlist", help="管理和扫描当前工作区的多阶段盯盘计划")
     plans = watchlist.add_subparsers(dest="watch_action", required=True)
-    for action, help_text in (("put", "创建或替换计划"), ("resolve", "回传复核结果")):
+    for action, help_text in (("preview", "只读校验并预览计划"), ("put", "创建或替换计划"),
+                              ("resolve", "回传复核结果")):
         command = plans.add_parser(action, help=help_text)
         command.add_argument("--stdin", required=True, action="store_true", help="从标准输入读取 JSON")
     plans.add_parser("list", help="查看计划和最近扫描情况").add_argument("--plan-id")
@@ -639,8 +640,10 @@ def run_watchlist(cred: Credentials, args: argparse.Namespace) -> int:
             time.sleep(args.interval)
 
     action = args.watch_action
-    if action in ("put", "resolve"):
-        tool = api.copilot_put_watch_plan if action == "put" else api.copilot_resolve_watch_review
+    payload_tools = {"preview": api.copilot_preview_watch_plan, "put": api.copilot_put_watch_plan,
+                     "resolve": api.copilot_resolve_watch_review}
+    if action in payload_tools:
+        tool = payload_tools[action]
         params = _read_json_payload(None, True)
         try:
             signature(tool).bind(**params)

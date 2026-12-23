@@ -68,7 +68,7 @@ R8 还需解决后台任务的身份来源，现有[微信工具注册](../../in
 | [SKILL.md](../../.agents/skills/stock-copilot/SKILL.md) | 匹配后读一次。保留行情、接入、拒绝偏好、持仓、账户差异、数据时效和记忆写回规则。 |
 | [analysis.md](../../.agents/skills/stock-copilot/references/analysis.md) | 深度研判、复盘及结构化决策示例。 |
 | [watchlist.md](../../.agents/skills/stock-copilot/references/watchlist.md) | 按明确要求管理盯盘计划或处理复核事件。 |
-| [cli.md](../../.agents/skills/stock-copilot/references/cli.md) | 具备同一工作区终端权限且需要命令时，查阅 24 项工具对照。 |
+| [cli.md](../../.agents/skills/stock-copilot/references/cli.md) | 具备同一工作区终端权限且需要命令时，查阅当前注册表对应的 CLI 命令。 |
 
 **第一批隔离验证**　OpenClaw 2026.12.16 使用临时 HOME，沿用股票助手技能选择及工具权限，关闭外部插件。先用合成文件验证原生 `skills_read`，再读仓库文件。缺文件、越界和模拟仅允许入口的安装环境均拒绝读取专题。未授予通用文件或终端权限。
 

@@ -11,7 +11,7 @@ from ..ledger_db import LedgerDatabase
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
 from . import engine, market, webhook
-from .rules import RESULTS, validate_plan
+from .rules import RESULTS, fields, validate_plan
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_plans(
@@ -21,6 +21,23 @@ CREATE TABLE IF NOT EXISTS watch_scan_stats(
     day TEXT PRIMARY KEY, rounds INTEGER NOT NULL, plan_checks INTEGER NOT NULL,
     missing_checks INTEGER NOT NULL, total_ms REAL NOT NULL, max_duration_ms REAL NOT NULL,
     last_duration_ms REAL NOT NULL, last_scan_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watch_scan_timing(
+    day TEXT PRIMARY KEY, first_scan_at TEXT, max_scan_gap_seconds REAL);
+-- Older hosts still write watch_scan_stats. Observe their timestamps in the same transaction.
+CREATE TRIGGER IF NOT EXISTS watch_scan_start AFTER INSERT ON watch_scan_stats
+BEGIN
+    INSERT INTO watch_scan_timing VALUES(NEW.day,NEW.last_scan_at,NULL);
+END;
+CREATE TRIGGER IF NOT EXISTS watch_scan_gap AFTER UPDATE OF last_scan_at ON watch_scan_stats
+WHEN NEW.last_scan_at > OLD.last_scan_at
+BEGIN
+    INSERT INTO watch_scan_timing VALUES(NEW.day, NULL,
+        ROUND((julianday(NEW.last_scan_at) - julianday(OLD.last_scan_at)) * 86400, 3)
+        - CASE WHEN substr(OLD.last_scan_at,12,5) < '11:30'
+                AND substr(NEW.last_scan_at,12,5) >= '13:00' THEN 5400 ELSE 0 END)
+    ON CONFLICT(day) DO UPDATE SET max_scan_gap_seconds=excluded.max_scan_gap_seconds
+    WHERE excluded.max_scan_gap_seconds > COALESCE(max_scan_gap_seconds,-1);
+END;
 CREATE TABLE IF NOT EXISTS watch_requests(
     request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS watch_events(
@@ -76,6 +93,8 @@ def _view(pid, revision, plan, p):
         status = "expired"
     return {"plan_id": pid, "revision": revision, "plan": plan, "status": status, "delivery_error": None,
             "state": p["state"], "entered_at": p["entered_at"], "last_scan": p.get("last_scan"),
+            "last_missing_at": p.get("last_missing_at"), "last_missing_fields": p.get("last_missing_fields", []),
+            "max_consecutive_missing": p.get("max_consecutive_missing", 0),
             "scan_count": p.get("scan_count", 0), "missing_scan_count": p.get("missing_scan_count", 0),
             "as_of": p["seen"], "missing": p.get("missing", []), "last_error": p.get("last_error"),
             "pending": p["pending"] if p.get("deadline", "") > at.isoformat() else None}
@@ -98,26 +117,70 @@ def plans(plan_id=None):
         for item in items:
             item["delivery_error"] = errors.get(item["plan_id"])
         stats = db.execute("""
-            SELECT day, rounds, plan_checks, missing_checks, last_scan_at, last_duration_ms,
+            SELECT day, rounds, plan_checks, missing_checks, first_scan_at, max_scan_gap_seconds,
+                   last_scan_at, last_duration_ms,
                    max_duration_ms, ROUND(total_ms / rounds, 2) AS avg_duration_ms,
                    ROUND(100.0 * missing_checks / plan_checks, 2) AS missing_rate_pct
-            FROM watch_scan_stats WHERE day=?
+            FROM watch_scan_stats LEFT JOIN watch_scan_timing USING(day) WHERE day=?
         """, (now().date().isoformat(),)).fetchone()
         return {"plans": items, "latest_cursor": _latest(db), "scan_stats": dict(stats) if stats else None}
 
 
-def _close(db, pid, reason):
-    db.execute("UPDATE watch_events SET closed=? WHERE plan_id=? AND closed IS NULL", (reason, pid))
+def _close(db, pid, reason, at, event_id=None):
+    # Expiry is otherwise computed only on read. Later actions must preserve it.
+    db.execute("""
+        UPDATE watch_events SET closed=CASE WHEN json_extract(body,'$.expires_at')<=?
+                                           THEN 'expired' ELSE ? END
+        WHERE plan_id=? AND closed IS NULL AND (? IS NULL OR event_id=?)
+          AND (? <> 'risk' OR json_extract(body,'$.reason')='opportunity')
+    """, (at.isoformat(), reason, pid, event_id, event_id, reason))
+
+
+def _validated(plan):
+    try:
+        return validate_plan(plan)
+    except ValueError as exc:
+        raise WatchError(str(exc)) from None
+
+
+def preview(plan):
+    """Describe a draft without fetching data, touching storage or inferring intent."""
+    plan = _validated(plan)
+    scans, notifications = {}, {}
+    reviews, terminals = [], []
+    for name, state in plan["states"].items():
+        if state.get("terminal"):
+            terminals.append(name)
+            continue
+        if "question" in state:
+            reviews.append(name)
+        scans[name] = sorted(engine.needed(plan, {"state": name}))
+        for edge in state.get("transitions", []):
+            if "notify" not in edge:
+                continue
+            key = _json([edge["notify"], edge["when"]])
+            if key not in notifications:
+                notifications[key] = dict(when=edge["when"], notify=edge["notify"], states=[],
+                                          fields=sorted(fields(edge["when"])), warnings=[])
+            active = notifications[key]["states"]
+            if not active or active[-1] != name:
+                active.append(name)
+    volume = any(word in plan.get("summary", "") for word in ("放量", "缩量", "量比", "成交量"))
+    for alert in notifications.values():
+        if len(alert["states"]) < len(scans):
+            alert["warnings"].append("stage_limited")
+        if volume and "minute.volume_5m_vs_prior" not in alert["fields"]:
+            alert["warnings"].append("check_volume")
+    return {"plan": plan, "expired": now() >= datetime.fromisoformat(plan["valid_until"]),
+            "scan_fields": scans, "review_states": reviews, "terminal_states": terminals,
+            "stage_notifications": list(notifications.values())}
 
 
 def put(request_id, plan, plan_id=None, revision=None):
     _text(request_id)
     if (plan_id is None) != (revision is None):
         raise WatchError("替换计划须同时指定计划 ID 和版本")
-    try:
-        plan = validate_plan(plan)
-    except ValueError as exc:
-        raise WatchError(str(exc)) from None
+    plan = _validated(plan)
     payload = _json([plan_id, revision, plan])
     with authorized_write(), _db() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -140,7 +203,7 @@ def put(request_id, plan, plan_id=None, revision=None):
                     or at >= datetime.fromisoformat(json.loads(old["plan"])["valid_until"])):
                 raise WatchError("不能替换已取消或过期的计划")
             revision += 1
-            _close(db, plan_id, "replaced")
+            _close(db, plan_id, "replaced", at)
             db.execute("UPDATE watch_plans SET revision=?,seq=seq+1,plan=?,progress=? WHERE plan_id=?",
                        (revision, _json(plan), _json(p), plan_id))
         response = _view(plan_id, revision, plan, p)
@@ -168,7 +231,7 @@ def control(plan_id, revision, action):
             p.update(status="cancelled", pending=None)
         else:
             raise WatchError("当前状态不允许此操作")
-        _close(db, plan_id, action)
+        _close(db, plan_id, action, now())
         db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=?", (_json(p), plan_id))
         return _view(plan_id, revision, plan, p)
 
@@ -224,27 +287,32 @@ def _apply(db, row, quotes, at, resolution=None):
     event = engine.advance(plan, p, quotes.get(plan["symbol"], {}), at, resolution)
     if resolution is None and p["status"] != "expired":
         p["scan_count"] = p.get("scan_count", 0) + 1
-        p["missing_scan_count"] = p.get("missing_scan_count", 0) + bool(p["missing"])
-        p["last_error"] = "部分行情不可用" if p["missing"] else None
-        if not p["last_error"]:
-            p["last_scan"] = at.isoformat()
+        if p["missing"]:
+            # An older worker may have advanced scan_count without tracking streaks.
+            adjacent = p.get("last_missing_scan") == p["scan_count"] - 1
+            streak = p["missing_streak"] + 1 if adjacent else 1
+            if at.isoformat() >= p.get("last_missing_at", ""):
+                p.update(last_missing_at=at.isoformat(), last_missing_fields=p["missing"])
+            p.update(last_error="部分行情不可用", missing_streak=streak, last_missing_scan=p["scan_count"],
+                     max_consecutive_missing=max(streak, p.get("max_consecutive_missing", 0)),
+                     missing_scan_count=p.get("missing_scan_count", 0) + 1)
+        else:
+            p.update(last_error=None, last_scan=at.isoformat())
     # Every lifecycle change increments seq. A stale snapshot must not touch events.
     updated = db.execute("UPDATE watch_plans SET seq=seq+1,progress=? WHERE plan_id=? AND seq=?",
                          (_json(p), pid, row["seq"]))
     if not updated.rowcount:
         return None
     if p["status"] == "expired":
-        _close(db, pid, "expired")
+        _close(db, pid, "expired", at)
         return []
     if pending and pending != p["pending"]:
-        db.execute("UPDATE watch_events SET closed=? WHERE event_id=?",
-                   ("resolved" if resolution is not None else "superseded", pending))
+        _close(db, pid, "resolved" if resolution is not None else "superseded", at, pending)
     if not event:
         return []
     event.update(plan_id=pid, revision=row["revision"])
     if event.get("reason") == "risk":
-        db.execute("""UPDATE watch_events SET closed='risk' WHERE plan_id=? AND closed IS NULL
-                      AND json_extract(body,'$.reason')='opportunity'""", (pid,))
+        _close(db, pid, "risk", at)
     cursor = db.execute("INSERT INTO watch_events(event_id,plan_id,body) VALUES(?,?,?)",
                         (event["event_id"], pid, _json(event))).lastrowid
     webhook.enqueue(db, cursor)

@@ -283,7 +283,16 @@ def _watch_call(fn, *args):
 
 
 @mcp.tool(description=(
-    "仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。经授权可单独建立持续防守计划，计划之间互不拦截。"
+    "只读预览与 put 相同的 plan 对象，返回规范化规则、各阶段扫描字段、复核和终止阶段。"
+    "stage_notifications 只列普通阶段直推。核对 stage_limited 的未覆盖阶段和 check_volume 量能提示。"
+    "需在复核或冷却期间持续判断的直推条件应独立建计划。预览不保存、不取行情。"
+))
+def copilot_preview_watch_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return _watch_call(watch.preview, plan)
+
+
+@mcp.tool(description=(
+    "先用 copilot_preview_watch_plan 核对执行范围，仅按用户明确要求创建盯盘计划。替换须指定 plan_id 和 revision，重试沿用 request_id。宿主另行启动扫描。经授权可单独建立持续防守计划，计划之间互不拦截。"
     "plan 必填 symbol、valid_from 和 valid_until（带时区 ISO 时间）、initial（初始阶段名）、states（阶段名到对象）。"
     '单次风险示例（持续防守应在风险解除后跳回观察）{"transitions":[{"when":{"lte":["quote.price",9.6]},"to":"end","notify":"risk"}]}，'
     '结束阶段 {"terminal":true}。可选 guards 为优先跳转数组。阶段可设 timeout={"seconds":120,"to":"end"}。'
@@ -299,7 +308,10 @@ def copilot_put_watch_plan(
     return _watch_call(watch.put, request_id, plan, plan_id, revision)
 
 
-@mcp.tool(description="按需筛选盯盘计划，查看阶段、累计检查次数、待复核事件。scan_stats 始终汇总整个工作区北京时间当日的扫描轮次、耗时和缺失率。")
+@mcp.tool(description=(
+    "按需筛选盯盘计划，查看阶段、检查次数、最近缺失时间与字段、最长连续缺失次数及待复核事件。"
+    "scan_stats 汇总整个工作区北京时间当日的轮次、耗时、缺失率、首次扫描和扣除午休的最大间隔秒数。"
+))
 def copilot_list_watch_plans(plan_id: str | None = None) -> dict[str, Any]:
     return _watch_call(watch.plans, plan_id)
 

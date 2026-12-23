@@ -20,6 +20,7 @@
 | 历史判断复盘 | `copilot_get_decision_review` | `review --symbol 510300` |
 | 登记或核销本地备忘 | `copilot_execution_memo` | `memo --stdin` |
 | 一次持仓预警检查 | `copilot_get_alerts` | `watch --once` |
+| 只读预览盯盘计划 | `copilot_preview_watch_plan` | `watchlist preview --stdin` |
 | 创建或替换盯盘计划 | `copilot_put_watch_plan` | `watchlist put --stdin` |
 | 查询计划 | `copilot_list_watch_plans` | `watchlist list` |
 | 暂停、恢复或取消计划 | `copilot_control_watch_plan` | `watchlist pause --plan-id <编号> --revision 1` |

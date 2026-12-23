@@ -1,7 +1,5 @@
 # 2026-12-21 多阶段盯盘实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox tracking.
-
 **Goal:** 实现[已批准的策略、事件和验收契约](2026-12-21-watch-plan-design.md)，保留旧 watch 行为。
 
 **Architecture:** 按工作区在现有 SQLite 存放计划、进度和可补取事件。纯规则判断与行情读取、持久化和回调分离。外部宿主负责运行和用户通知。

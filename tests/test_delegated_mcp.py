@@ -177,6 +177,8 @@ def test_one_connection_grants_full_registry_before_and_after_broker(pilot, monk
     from stock_copilot.watch import store
     from test_watch_engine import START, example
     monkeypatch.setattr(store, "now", lambda: START)
+    assert call(p, "copilot_preview_watch_plan", plan=example())["plan"] == example()
+    assert not call(p, "copilot_list_watch_plans")["plans"]
     plan = call(p, "copilot_put_watch_plan", request_id="before", plan=example())
     assert not call(p, "copilot_status")["ready"]
     save_first(p)
