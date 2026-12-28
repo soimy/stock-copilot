@@ -687,3 +687,24 @@ def test_verified_etf_raw_qfq_and_watch_levels(symbol, tmp_path, monkeypatch):
     rows[-1][6] = {"cqr": days[-1]}
     with pytest.raises(ValueError):
         risk._tencent_daily_history(symbol, days[0])
+
+
+def test_complete_snapshot_with_old_broker_sync_warns_without_changing_weights(prices, monkeypatch):
+    with local_workspace(Credentials()):
+        svc = CopilotContextService()
+        batch = sample("ab")
+        batch.accounts[0].last_broker_sync_at = sample("a", days_ago=5).queried_at
+        batch.accounts[1].last_broker_sync_at = None
+        svc.db.save_batch(batch)
+        monkeypatch.setattr(svc.market, "build_dossier", Mock(return_value={}))
+        brief = svc.get_portfolio_context()
+        dossier_result = svc.get_stock_dossiers(["600001"])
+        risk_result = api.copilot_get_portfolio_risk()
+        for result in (brief, dossier_result, risk_result):
+            assert result["status"] == "complete" and not result["stale"]
+            assert not result["positions_recent"] and not result["sellable_verified"]
+            assert {w["account_key"]: w["code"] for w in result["broker_warnings"]} == {
+                "common:a": "BROKER_SYNC_OLD", "common:b": "BROKER_SYNC_UNKNOWN"}
+        assert risk_result["model"] == "fixed_snapshot_weights"
+        assert risk_result["snapshot_date"] == batch.snapshot_date
+        assert risk_result["weights_pct"] == {"600001.SH": 100.0} and risk_result["risk"]

@@ -460,7 +460,7 @@ def portfolio_risk(context):
         return context
     out = {key: context[key] for key in (
         "status", "stale", "issues", "snapshot_date", "last_broker_sync_at", "positions_recent",
-        "unmatched_memos", "last_error", "missing_accounts", "added_accounts",
+        "broker_warnings", "sellable_verified", "unmatched_memos", "last_error", "missing_accounts", "added_accounts",
     ) if key in context}
     holdings = context["merged_active_holdings"]
     if context["stale"] or context["status"] != "complete":

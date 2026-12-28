@@ -456,3 +456,20 @@ def test_upgrade_preserves_previous_closing_source(market, monkeypatch):
     assert result["capital_flow"]["source_changed"]
     old = json.loads((market.cache_dir / "flow_eastmoney_600001.SH.json").read_text())
     assert old["today_main_net_inflow_wan"] == -8 and old["fetched_at"]
+
+
+def test_broker_warning_boundaries(monkeypatch):
+    from stock_copilot import ledger_db
+
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr(ledger_db, "datetime", clock)
+    report = {"status": "complete", "stale": False, "latest_snapshot_date": "2026-12-17"}
+    for now, delta, expected in [
+        ("15:05", 300, None), ("15:05", 300.1, "BROKER_SYNC_OLD"),
+        ("00:01", 61, "BROKER_SYNC_OLD"), ("15:05", -1, "BROKER_SYNC_UNKNOWN"),
+    ]:
+        clock.now.return_value = at(now)
+        stamp = (at(now) - timedelta(seconds=delta)).isoformat()
+        result = position_freshness({**report, "last_broker_sync_at": {"sim": stamp}})
+        assert result["positions_recent"] == (expected is None)
+        assert [warning["code"] for warning in result["broker_warnings"]] == ([expected] if expected else [])

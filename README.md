@@ -226,7 +226,7 @@ stock-copilot watchlist run --interval 30
 
 运行 `uv run --locked pytest -q` 即可使用临时工作区和合成数据验证实现，无需实盘凭证。[开发文档](docs/dev/README.md)收录[系统设计](docs/dev/design.md)、功能规格、实施计划和开发日志。当前可用功能以本文和[部署说明](docs/multi-user.md)为准。
 
-`positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。可卖数量仍未经券商确认，不能只凭持仓总数推断。
+`positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。即使 `status=complete` 且 `stale=false`，也要检查 `brief`、`dossier` 和 `risk` 中的 `broker_warnings`。跨日或超过 5 分钟标记 `BROKER_SYNC_OLD`，时间缺失、无效或在未来标记 `BROKER_SYNC_UNKNOWN`。历史查询按所选快照中的账户和时间判断。风险权重取自 `snapshot_date`，`as_of` 只代表行情截止日。可卖数量仍未经券商确认，不能只凭持仓总数推断。
 
 行情采用[多源降级与分层缓存](docs/dev/specs/2026-12-28-market-data-resilience.md)。在进程环境或项目 `.env` 中设置 `TUSHARE_TOKEN` 后，内地日线、个股日度资金流和基本面会优先使用 Tushare Pro。接口权限不足时只回退受影响的接口。未配置时直接使用免费源。
 
