@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 import pytest
 from starlette.testclient import TestClient
@@ -122,8 +124,11 @@ def test_all_storage_and_worker_caches_are_private(monkeypatch, tmp_path):
                 }
             )
             svc.market.web_search._bump_usage("cache_hits")
+            for prefix in ("cold_news_ann_", "cold_news_STOCK_", "cold_fund_"):
+                (svc.market.cache_dir / f"{prefix}600001.SH.json").write_text("{}")
             path = svc.market._cache_path("600001.SH")
-            path.write_text(json.dumps({"marker": amount}))
+            path.write_text(json.dumps({"marker": amount, "_started_ns": time.time_ns(),
+                                        "quote": {"as_of": datetime.now().astimezone().isoformat()}}))
             return token_path()
 
     with ThreadPoolExecutor(max_workers=2) as pool:

@@ -18,7 +18,9 @@ from .dossier import (
     MarketDossierService, _safe_float, classify_asset_type, minute_bars,
     to_tencent_prefix_code, validated_minutes,
 )
+from .risk import SymbolMismatch, eastmoney_secid, tencent_page
 from .session import CN_TZ, session_at, trading_days
+from .sources import is_cooling, record_success, record_transport_failure
 
 INDICES = ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH", "000300.SH")
 LIVE = {"MORNING", "AFTERNOON", "LATE_SESSION"}
@@ -108,18 +110,28 @@ def breadth():
 
 
 def eastmoney(symbol, kind):
-    code, exchange = symbol.split(".")
-    secid = ("1." if exchange == "SH" else "0.") + code
+    secid = eastmoney_secid(symbol)
     if kind == "flow":
+        if is_cooling("eastmoney_push2_flow"):
+            return MISSING
         url = "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"
         params = {"secid": secid, "lmt": 0, "klt": 1, "fields1": "f1,f2,f3,f7",
                   "fields2": "f51,f52,f53,f54,f55,f56"}
-        data = requests.get(url, params=params, timeout=1.5).json()["data"]
-        if data["code"] != code:
+        try:
+            response = requests.get(url, params=params, timeout=1.5)
+            response.raise_for_status()
+            data = response.json()["data"]
+        except Exception as exc:
+            record_transport_failure("eastmoney_push2_flow", exc)
+            raise
+        if f"{data['market']}.{data['code']}" != secid:
             raise ValueError("资金流标的不匹配")
         row = data["klines"][-1].split(",")
-        return {"as_of": datetime.fromisoformat(row[0]).replace(tzinfo=CN_TZ).isoformat(),
-                "main_net_cny": _safe_float(row[1]), "super_large_net_cny": _safe_float(row[5])}
+        result = {"as_of": datetime.fromisoformat(row[0]).replace(tzinfo=CN_TZ).isoformat(),
+                  "main_net_cny": _safe_float(row[1]), "super_large_net_cny": _safe_float(row[5])}
+        if result["main_net_cny"] is not None:
+            record_success("eastmoney_push2_flow")
+        return result
     params = {"secid": secid, "forcect": 1, "spt": 3, "fields": "f12,f14,f3,f62,f124,f128",
               "pi": 0, "pz": 1000, "po": 1, "fid": "f3", "fid0": "f4003", "invt": 2, "fltt": 2}
     data = requests.get("https://push2.eastmoney.com/api/qt/slist/get", params=params, timeout=1.5).json()
@@ -135,18 +147,19 @@ def eastmoney(symbol, kind):
 
 
 def prior_levels(symbol, day):
-    tx = to_tencent_prefix_code(symbol)
-    response = requests.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                            params={"param": f"{tx},day,,,25,qfq"}, timeout=1.5)
-    data = response.json()["data"][tx]
-    bars = [r for r in (data.get("qfqday") or data["day"]) if r[0] < day][-20:]
+    _, rows = tencent_page(symbol, 1, 25, timeout=1.5)
+    bars = [r for r in rows if r[0] < day][-20:]
     days = [d for d in trading_days() if d < day.replace("-", "")][-20:]
     if len(bars) != 20 or [r[0].replace("-", "") for r in bars] != days:
         return {}
-    highs = [_safe_float(r[3]) for r in bars]
-    lows = [_safe_float(r[4]) for r in bars]
-    if any(not h or not l or not 0 < l <= h for h, l in zip(highs, lows)):
-        return {}
+    highs, lows = [], []
+    for row in bars:
+        op, close, high, low, volume = map(_safe_float, row[1:6])
+        if (None in (op, close, high, low, volume) or volume <= 0
+                or not 0 < low <= min(op, close) <= max(op, close) <= high):
+            return {}
+        highs.append(high)
+        lows.append(low)
     return {"high": max(highs), "low": min(lows)}
 
 
@@ -164,6 +177,8 @@ def cached(path: Path, ttl: int, phase, day, load, *args):
     try:
         data = load(*args)
         json.dumps(data, allow_nan=False)
+    except SymbolMismatch as exc:
+        return {"error": str(exc)}
     except Exception:
         data = MISSING
     try:
@@ -214,7 +229,7 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False, *, s
                     )
             elif kind == "levels":
                 tasks[kind + symbol] = pool.submit(
-                    cached, cache_dir / f"levels_{symbol}.json", 86400, "prior", day,
+                    cached, cache_dir / f"levels_{symbol}.json", 86400, "prior_v2", day,
                     prior_levels, symbol, day,
                 )
             elif kind == "flow" or classify_asset_type(symbol) == "STOCK":

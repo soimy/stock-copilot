@@ -101,7 +101,7 @@ stock-copilot review
 stock-copilot review --symbol 600001.SH --limit 100
 ```
 
-这两个新查询只读本工作区，向东财查询公开日线，不触发券商同步或写入记忆。批量日线单次请求超时设为 4 秒，整批最多等待 30 秒，超时项按缺失处理。按北京时间已收盘的内地交易日对齐，盘中截至上一个交易日。检查行情截止日 `as_of`、持仓日期 `snapshot_date` 和券商同步时间。所有 `_pct` 使用百分数，回撤以正数表示损失幅度。
+这两个新查询只读本工作区，拉取公开日线数据，不触发券商同步或写入记忆。配置 `TUSHARE_TOKEN` 时优先走 Tushare Pro，未配置或上游不可用时依次尝试东财和腾讯。日线或复权因子出现证券代码、市场错配时直接报错。日线实际覆盖最新收盘日才会写入本工作区缓存。批量日线单次请求超时设为 4 秒，整批最多等待 30 秒，超时项按缺失处理。按北京时间已收盘的内地交易日对齐，盘中截至上一个交易日。检查行情截止日 `as_of`、持仓日期 `snapshot_date` 和券商同步时间。所有 `_pct` 使用百分数，回撤以正数表示损失幅度。
 
 **个股与组合风险**
 
@@ -228,7 +228,12 @@ stock-copilot watchlist run --interval 30
 
 `positions_recent` 需要当日完整快照和所有账户五分钟内的券商同步时间，缺失、过期或异常时为假。`broker_age_seconds` 按账户返回秒数。可卖数量仍未经券商确认，不能只凭持仓总数推断。
 
-`dossier` 使用 AKShare 本地交易日历，超出范围返回 `CALENDAR_UNKNOWN`。尾盘指标仅在收盘后分时数据完整时产生。东财 15 分钟线不可用时改用新浪当日完整分钟线，`source` 标明来源。成交额占比以 `amount_share_of_day_pct` 为准。历史资金流按 `as_of_date` 解释，旧的 `today_*` 字段保留兼容。基本面 `degraded_fields` 标出缺失字段及回退数据抓取时间，无记录时为 null。双引擎自动搜索优先用 DeepSeek 检索研报、财报和业绩，缺少搜索密钥时仅尝试补读对应的 .env 项。
+行情采用[多源降级与分层缓存](docs/dev/specs/2026-12-28-market-data-resilience.md)。在进程环境或项目 `.env` 中设置 `TUSHARE_TOKEN` 后，内地日线、个股日度资金流和基本面会优先使用 Tushare Pro。接口权限不足时只回退受影响的接口。未配置时直接使用免费源。
+
+- `dossier` 按 AKShare 本地交易日历判断交易阶段，超出范围显示 `CALENDAR_UNKNOWN`。连续交易和集合竞价期间整包最多复用 15 秒，其他已知阶段最多 30 分钟。查阅 `quote.as_of`、`latest_trade_date` 和资金流 `as_of_date`。跨阶段返回的结果带有 `session_changed`，报价过期时标记 `quote.fresh=false`。
+- `dossier --refresh` 与 MCP 的 `force_refresh_market=true` 会重新拉取报价、日线和基准、资金流、公告及新闻。6 小时内的完整基本面或 ETF 重仓仍可复用。增强搜索独立缓存，强制重搜用 `search --refresh`。
+- 尾盘指标仅在收盘后分时数据完整时产生。东财 15 分钟线不可用时尝试新浪当日分钟线，成交额占比用 `amount_share_of_day_pct`。历史资金流保留 `today_*` 字段，按 `source` 和实际日期解读。
+- `latest_net_profit_yi` 表示归母净利润，单位为亿元。银行毛利率留空。历史回填字段在 `degraded_fields` 标注原抓取时间，未取到时为 null。增强搜索优先用 DeepSeek 检索研报、财报和业绩。
 
 当前版本仍有几项已知限制。重复写入同一决策可能在 JSONL 镜像中产生重复行，同时按代码和关键词检索时请复核结果。
 
