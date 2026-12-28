@@ -6,12 +6,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from hashlib import sha256
-from io import StringIO
 from pathlib import Path
 
-import pandas as pd
 import requests
 from akshare.utils.cons import headers
+from bs4 import BeautifulSoup
 
 from ..auth import save_private_json
 from .dossier import (
@@ -20,7 +19,7 @@ from .dossier import (
 )
 from .risk import SymbolMismatch, eastmoney_secid, tencent_page
 from .session import CN_TZ, session_at, trading_days
-from .sources import is_cooling, record_success, record_transport_failure
+from .sources import failure_reason, is_cooling, record_success, record_transport_failure
 
 INDICES = ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH", "000300.SH")
 LIVE = {"MORNING", "AFTERNOON", "LATE_SESSION"}
@@ -101,12 +100,41 @@ def turnover(now):
 def breadth():
     page = requests.get("https://legulegu.com/stockdata/market-activity", headers=headers, timeout=1.5)
     page.raise_for_status()
-    html = page.content.decode()
-    stamp = re.search(r'market-activity-time[^>]*>\s*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', html)
-    table = pd.read_html(StringIO(html))[0]
-    values = {row[i]: row[i+1] for row in table.values for i in (0, 2, 4)}
-    return {"as_of": stamp.group(1) if stamp else None, "up": int(values["上涨"]),
-            "down": int(values["下跌"]), "limit_up": int(values["涨停"]), "limit_down": int(values["跌停"])}
+    soup = BeautifulSoup(page.content.decode(), "html.parser")
+    cards = soup.select(".ma-metric-card")
+    values = {}
+    if cards:
+        stamp_node = soup.select_one(".ma-meta-line")
+        for card in cards:
+            label, amount = card.select_one(".ma-metric-label"), card.select_one(".ma-metric-value")
+            if not label or not amount or label.get_text(strip=True) in values:
+                raise ValueError("广度卡片异常")
+            values[label.get_text(strip=True)] = int(amount.get_text(strip=True))
+        sample = re.search(r"样本\s*(\d+)\s*家", soup.get_text(" ", strip=True))
+        groups = ("上涨", "下跌", "平盘", "停牌")
+        if (not sample or not int(sample[1]) or not set(groups) <= values.keys()
+                or sum(values[k] for k in groups) != int(sample[1])):
+            raise ValueError("广度样本数异常")
+    else:
+        stamp_node = soup.select_one(".market-activity-time, #market-activity-time")
+        table = soup.select_one("table")
+        for row in table.select("tr") if table else []:
+            cells = [v.get_text(strip=True) for v in row.select("td")]
+            for label, amount in zip(cells[::2], cells[1::2]):
+                if label in ("上涨", "下跌", "涨停", "跌停"):
+                    values[label] = int(amount)
+    stamp = re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", stamp_node.get_text()) if stamp_node else None
+    now = datetime.now(CN_TZ)
+    if not stamp or any(k not in values for k in ("上涨", "下跌", "涨停", "跌停")):
+        raise ValueError("广度字段缺失")
+    when = datetime.fromisoformat(stamp[0]).replace(tzinfo=CN_TZ)
+    if (when.date() != now.date() or when > now or when.strftime("%Y%m%d") not in trading_days()
+            or (session_at(now) == "CLOSED" and when.hour < 15)):
+        raise ValueError("广度时间异常")
+    if min(values.values()) < 0 or values["涨停"] > values["上涨"] or values["跌停"] > values["下跌"]:
+        raise ValueError("广度家数异常")
+    return {"as_of": stamp[0], "up": values["上涨"], "down": values["下跌"],
+            "limit_up": values["涨停"], "limit_down": values["跌停"]}
 
 
 def eastmoney(symbol, kind):
@@ -147,7 +175,7 @@ def eastmoney(symbol, kind):
 
 
 def prior_levels(symbol, day):
-    _, rows = tencent_page(symbol, 1, 25, timeout=1.5)
+    _, rows, basis = tencent_page(symbol, 1, 25, timeout=1.1)
     bars = [r for r in rows if r[0] < day][-20:]
     days = [d for d in trading_days() if d < day.replace("-", "")][-20:]
     if len(bars) != 20 or [r[0].replace("-", "") for r in bars] != days:
@@ -160,7 +188,10 @@ def prior_levels(symbol, day):
             return {}
         highs.append(high)
         lows.append(low)
-    return {"high": max(highs), "low": min(lows)}
+    levels = {"high": max(highs), "low": min(lows)}
+    if basis == "raw_no_actions":
+        levels.update(source="tencent", adjustment_basis=basis)
+    return levels
 
 
 def cached(path: Path, ttl: int, phase, day, load, *args):
@@ -179,8 +210,8 @@ def cached(path: Path, ttl: int, phase, day, load, *args):
         json.dumps(data, allow_nan=False)
     except SymbolMismatch as exc:
         return {"error": str(exc)}
-    except Exception:
-        data = MISSING
+    except Exception as exc:
+        data = {**MISSING, "reason": failure_reason(exc)}
     try:
         save_private_json(path, {"session": phase, "day": day, "data": data})
     except OSError:
@@ -236,7 +267,8 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False, *, s
                 submit(kind + symbol, 90, eastmoney, symbol, kind)
     done, _ = wait(tasks.values(), timeout=2.6)
     pool.shutdown(wait=False, cancel_futures=True)
-    results = {name: task.result() for name, task in tasks.items() if task in done}
+    results = {name: task.result() if task in done else {**MISSING, "reason": "timeout"}
+               for name, task in tasks.items()}
     quotes = results.get(key, {})
     now = datetime.now(CN_TZ)
     phase = session_at(now)
@@ -249,7 +281,7 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False, *, s
         return phase in LIVE and session_at(stamp) in LIVE and 0 <= age <= limit
 
     def quote(symbol):
-        row = quotes.get(symbol, MISSING)
+        row = quotes.get(symbol, quotes if "error" in quotes else MISSING)
         return {**row, "fresh": (current(row, 20) and (row.get("price") or 0) > 0
                                    and (row.get("volume_lots") or 0) > 0)}
 

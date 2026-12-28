@@ -1650,6 +1650,7 @@ source = { editable = "." }
 dependencies = [
     { name = "akshare", version = "1.20.39", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11.5'" },
     { name = "akshare", version = "1.20.78", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11.5'" },
+    { name = "beautifulsoup4" },
     { name = "filelock" },
     { name = "httpx2" },
     { name = "mcp" },
@@ -1672,6 +1673,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "akshare", specifier = ">=1.14.0" },
+    { name = "beautifulsoup4", specifier = ">=4.12" },
     { name = "filelock", specifier = ">=3.16" },
     { name = "httpx2", specifier = ">=2.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },

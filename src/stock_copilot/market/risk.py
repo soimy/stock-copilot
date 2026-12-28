@@ -10,12 +10,13 @@ from datetime import date, datetime, timedelta
 import numpy as np
 import pandas as pd
 import requests
+from bs4 import BeautifulSoup
 
 from ..config import iso_date
 from .session import CN_TZ, session_at, trading_days
 from .sources import (
     is_cooling, read_cache, record_success, record_transport_failure, save_cache,
-    tushare_enabled, tushare_query,
+    AdjustmentUnavailable, failure_reason, tushare_query, tushare_token,
     workspace_market_cache_dir,
 )
 
@@ -34,6 +35,12 @@ _FINALIZED_PHASES = {"CLOSED", "NON_TRADING_DAY"}
 class SymbolMismatch(ValueError):
     def __init__(self, symbol):
         super().__init__(f"日线标的不匹配 ({symbol})")
+
+
+class DailyUnavailable(ValueError):
+    def __init__(self, errors):
+        self.errors = errors
+        super().__init__("日线数据源均不可用")
 
 
 def is_index(symbol: str) -> bool:
@@ -85,7 +92,7 @@ def _tushare_daily_history(symbol, start, *, adjustment=1, end_date=None):
         adj_rows = _ts_history("fund_adj" if fund else "adj_factor", symbol, start, "ts_code,trade_date,adj_factor", end_date)
         factors = {day: float(row["adj_factor"]) for day, row in adj_rows.items()}
         if not prices.keys() <= factors.keys() or any(not np.isfinite(f) or f <= 0 for f in factors.values()):
-            raise ValueError("复权因子不完整")
+            raise AdjustmentUnavailable("复权因子不完整")
         latest_factor = factors[dates[-1]]
 
     records = []
@@ -179,6 +186,26 @@ def eastmoney_klines(symbol, start, *, adjustment, interval=101):
     return frame
 
 
+def _etf_without_actions(symbol, timeout):
+    code = symbol.split(".")[0]
+    response = requests.get(f"https://fundf10.eastmoney.com/fhsp_{code}.html",
+                            headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.content.decode("utf-8"), "html.parser")
+    title = soup.title.get_text() if soup.title else ""
+    match = re.search(r"\((\d{6})\)基金分红送配", title)
+    if match and match[1] != code:
+        raise SymbolMismatch(symbol)
+    if not match or "ETF" not in title.upper():
+        return False
+    # An empty response or a changed layout is not evidence of an event-free history.
+    for header, empty in (("除息日", "暂无分红信息!"), ("拆分折算日", "暂无拆分信息!")):
+        tables = [t for t in soup.select("table") if header in [h.get_text(strip=True) for h in t.select("th")]]
+        if len(tables) != 1 or [v.get_text(strip=True) for v in tables[0].select("td")] != [empty]:
+            return False
+    return True
+
+
 def tencent_page(symbol, adjustment, size, *, end_date="", timeout=4):
     code, market = symbol.split(".")
     prefix, market_id = _TENCENT_MARKETS[market]
@@ -198,29 +225,37 @@ def tencent_page(symbol, adjustment, size, *, end_date="", timeout=4):
     key = f"{adj}day"
     if key not in data and is_index(symbol):
         key = "day"
+    basis = "raw" if key == "day" else adj
     if key not in data:
-        raise ValueError("腾讯缺少指定复权日线")
+        if not (adjustment == 1 and is_etf(symbol) and data.get("day")):
+            raise AdjustmentUnavailable("腾讯缺少指定复权日线")
+        key, basis = "day", "raw_no_actions"
     page = data[key]
     if not isinstance(page, list) or any(not isinstance(row, list) or len(row) < 6 for row in page):
         raise ValueError("日线字段异常")
     dates = [iso_date(row[0]) for row in page]
     if dates != sorted(set(dates)):
         raise ValueError("日线日期异常")
-    return str(qt[1]), page
+    if basis == "raw_no_actions" and (any(len(row) < 7 or row[6] != {} for row in page)
+                                      or not _etf_without_actions(symbol, timeout)):
+        raise AdjustmentUnavailable("无法核实 ETF 复权事件")
+    return str(qt[1]), page, basis
 
 
 def _tencent_daily_history(symbol, start, *, adjustment=1):
     start_iso = _start_iso(start)
-    name, rows = tencent_page(symbol, adjustment, _TENCENT_PAGE_SIZE)
+    name, rows, basis = tencent_page(symbol, adjustment, _TENCENT_PAGE_SIZE)
     if not rows:
         raise ValueError("日线数据为空")
     page_len = len(rows)
     while rows[0][0] > start_iso and page_len >= _TENCENT_PAGE_SIZE:
         cutoff = (date.fromisoformat(rows[0][0]) - timedelta(days=1)).isoformat()
-        _, older = tencent_page(symbol, adjustment, _TENCENT_PAGE_SIZE, end_date=cutoff)
+        _, older, older_basis = tencent_page(symbol, adjustment, _TENCENT_PAGE_SIZE, end_date=cutoff)
         page_len = len(older)
         if not older:
             break
+        if older_basis != basis:
+            raise AdjustmentUnavailable("腾讯日线分页复权口径不一致")
         older = [row for row in older if row[0] < rows[0][0]]
         if not older:
             raise ValueError("腾讯日线分页未向前推进")
@@ -252,7 +287,8 @@ def _tencent_daily_history(symbol, start, *, adjustment=1):
     frame["涨跌额"] = (frame["收盘"] - prev).round(4)
     frame["股票名称"] = name
     frame = frame[frame["日期"] >= start_iso].reset_index(drop=True)
-    return frame[[*EASTMONEY_KLINE_FIELDS.values(), "股票名称"]]
+    frame.attrs["adjustment_basis"] = basis
+    return frame[_KLINE_COLUMNS]
 
 
 def daily_history(symbol, start, *, adjustment=1, use_cache=True, cache_dir=None, now=None):
@@ -279,44 +315,54 @@ def daily_history(symbol, start, *, adjustment=1, use_cache=True, cache_dir=None
                     if (not cached.attrs.get("incomplete") and cached["日期"].iloc[-1] == cutoff
                             and first <= days[bisect_left(days, start_iso)]):
                         if use_cache:
+                            cached.attrs.update(saved.get("metadata") or {})
                             return cached[cached["日期"] >= start_iso].reset_index(drop=True)
                         start = first  # Refresh the full cached range to keep a single adjustment basis.
                 except (KeyError, ValueError, TypeError, IndexError):
                     pass
 
-    feeds = []
-    if mainland and tushare_enabled():
-        feeds.append(_tushare_daily_history)
-    if not is_cooling("eastmoney_push2his"):
-        feeds.append(eastmoney_klines)
-    feeds.append(_tencent_daily_history)
+    feeds, errors = [], {}
+    if mainland and tushare_token():
+        if is_cooling("tushare"):
+            errors["tushare"] = "cooldown"
+        else:
+            feeds.append(("tushare", _tushare_daily_history))
+    if is_cooling("eastmoney_push2his"):
+        errors["eastmoney"] = "cooldown"
+    else:
+        feeds.append(("eastmoney", eastmoney_klines))
+    feeds.append(("tencent", _tencent_daily_history))
     best = None
-    for fetch in feeds:
+    for name, fetch in feeds:
         try:
-            if fetch is _tushare_daily_history:
-                frame = fetch(symbol, start, adjustment=adjustment, end_date=cutoff)
-            else:
-                frame = fetch(symbol, start, adjustment=adjustment)
-            frame = _validated_daily(frame, cutoff)
-            if fetch is eastmoney_klines and not frame.attrs.get("incomplete"):
+            kwargs = {"end_date": cutoff} if name == "tushare" else {}
+            frame = _validated_daily(fetch(symbol, start, adjustment=adjustment, **kwargs), cutoff)
+            frame.attrs["source"] = name
+            frame.attrs.setdefault("adjustment_basis", "raw" if is_index(symbol) else _TENCENT_ADJUST[adjustment] or "raw")
+            if name == "eastmoney" and not frame.attrs.get("incomplete"):
                 record_success("eastmoney_push2his")
         except SymbolMismatch:
             raise
         except (OSError, RuntimeError, KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
-            if fetch is eastmoney_klines:
+            errors[name] = failure_reason(exc)
+            if name == "eastmoney":
                 record_transport_failure("eastmoney_push2his", exc)
-            if fetch is _tencent_daily_history and best is None:
-                raise
             continue
-        if not frame.attrs.get("incomplete") and (not cutoff or frame["日期"].iloc[-1] == cutoff):
+        if not frame.attrs.get("incomplete") and frame["日期"].iloc[-1] == cutoff:
             best = frame
             break
+        errors[name] = "incomplete" if frame.attrs.get("incomplete") else "stale"
         if best is None or frame["日期"].iloc[-1] > best["日期"].iloc[-1]:
             best = frame
 
+    if best is None:
+        raise DailyUnavailable(errors)
+    if errors:
+        best.attrs["source_errors"] = errors
     if path is not None and best["日期"].iloc[-1] == cutoff and not best.attrs.get("incomplete"):
         rows = json.loads(best[_KLINE_COLUMNS].to_json(orient="records", force_ascii=False, double_precision=15))
-        save_cache(path, {"as_of": cutoff, "start": best["日期"].iloc[0], "rows": rows}, started)
+        save_cache(path, {"as_of": cutoff, "start": best["日期"].iloc[0], "rows": rows,
+                          "metadata": best.attrs}, started)
     return best[best["日期"] >= start_iso].reset_index(drop=True)
 
 
@@ -337,23 +383,32 @@ def price_panel(symbols, days, *, adjustment=1):
     cache_dir = workspace_market_cache_dir()
     now = datetime.now(CN_TZ)
 
-    def fetch(symbol):
-        if not symbol.endswith((".SH", ".SZ", ".BJ")):
-            return None
-        try:
-            return daily_history(symbol, days[0], adjustment=adjustment, cache_dir=cache_dir, now=now)
-        except SymbolMismatch:
-            raise
-        except Exception:
-            return None
-
     targets = list(dict.fromkeys([*symbols, BENCHMARK]))
     pool = ThreadPoolExecutor(max_workers=4)
-    tasks = {s: pool.submit(fetch, s) for s in targets}
+    tasks = {s: pool.submit(daily_history, s, days[0], adjustment=adjustment, cache_dir=cache_dir, now=now)
+             for s in targets if s.endswith((".SH", ".SZ", ".BJ"))}
     done, _ = wait(tasks.values(), timeout=30)
     pool.shutdown(wait=False, cancel_futures=True)
-    return pd.DataFrame({s: aligned_close(task.result() if task in done else None, days)
-                         for s, task in tasks.items()})
+    frames, sources = {}, {}
+    for symbol in targets:
+        task = tasks.get(symbol)
+        frame = None
+        if task not in done:
+            sources[symbol] = {"reason": "timeout" if task else "unsupported_market"}
+        else:
+            try:
+                frame = task.result()
+                sources[symbol] = frame.attrs
+            except SymbolMismatch:
+                raise
+            except DailyUnavailable as exc:
+                sources[symbol] = {"source_errors": exc.errors}
+            except Exception as exc:
+                sources[symbol] = {"reason": failure_reason(exc)}
+        frames[symbol] = aligned_close(frame, days)
+    panel = pd.DataFrame(frames)
+    panel.attrs["price_sources"] = sources
+    return panel
 
 
 def pct(value):
@@ -405,7 +460,7 @@ def portfolio_risk(context):
         return context
     out = {key: context[key] for key in (
         "status", "stale", "issues", "snapshot_date", "last_broker_sync_at", "positions_recent",
-        "unmatched_memos", "last_error", "missing_accounts", "added_accounts",
+        "broker_warnings", "sellable_verified", "unmatched_memos", "last_error", "missing_accounts", "added_accounts",
     ) if key in context}
     holdings = context["merged_active_holdings"]
     if context["stale"] or context["status"] != "complete":
@@ -428,6 +483,7 @@ def portfolio_risk(context):
     except SymbolMismatch as exc:
         return {**out, "error": str(exc)}
     missing = {s: int(panel[s].isna().sum()) for s in panel if panel[s].isna().any()}
+    out["price_sources"] = panel.attrs["price_sources"]
     out["missing_closes"] = missing
     if missing.keys() & set(symbols):
         return {**out, "error": "持仓日线不完整，未剔除缺失标的或重分配权重"}

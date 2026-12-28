@@ -449,7 +449,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--date", type=str, default=None, help="指定快照日期 YYYY-MM-DD")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
-    sub.add_parser("risk", help="按最新完整快照权重估算组合风险")
+    sub.add_parser("risk", help="按最新完整快照权重估算组合风险，查看 broker_warnings 核对券商同步时效")
     review = sub.add_parser("review", help="只读复盘投资记忆中的决策与本地流水")
     review.add_argument("--symbol", default="", help="仅复盘指定标的")
     review.add_argument("--limit", type=int, default=50, help="最近讨论轮数，1 至 200")
@@ -487,7 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pulse = sub.add_parser("pulse", help="盘口、分时与指数快照，不触发账本同步")
     pulse.add_argument("symbols", nargs="?", default="ALL")
-    pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额同比")
+    pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额与上一交易日同期的比较")
 
     # 5. dossier (4D Market Intelligence + Position + Symbol Memory JSON)
     p_dossier = sub.add_parser(

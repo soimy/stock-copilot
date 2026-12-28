@@ -564,7 +564,7 @@ def test_concurrent_daily_writes_keep_newer_longer_response(tmp_path, monkeypatc
 def test_tencent_pagination_overlap_and_long_review(monkeypatch):
     monkeypatch.setattr(risk, "_TENCENT_PAGE_SIZE", 2)
     rows = [[f"2025-01-{i:02d}", 1, 1, 1, 1, 1] for i in range(1, 10)]
-    fetch = Mock(side_effect=[("合成", rows[i:i+2]) for i in range(7, -1, -1)])
+    fetch = Mock(side_effect=[("合成", rows[i:i+2], "qfq") for i in range(7, -1, -1)])
     monkeypatch.setattr(risk, "tencent_page", fetch)
     frame = risk._tencent_daily_history("600001.SH", rows[0][0])
     assert frame["日期"].tolist() == [r[0] for r in rows] and fetch.call_count == 8
@@ -646,3 +646,65 @@ def test_symbol_mismatch_reaches_all_daily_callers(prices, monkeypatch):
         for result in (service.market._fetch_technicals("600001.SH"), api.copilot_get_portfolio_risk(),
                        api.copilot_get_decision_review()):
             assert "标的不匹配" in result["error"] and risk.BENCHMARK in result["error"]
+
+
+@pytest.mark.parametrize("symbol", ["515790.SH", "560860.SH", "159775.SZ", "159326.SZ"])
+def test_verified_etf_raw_qfq_and_watch_levels(symbol, tmp_path, monkeypatch):
+    from stock_copilot.market import pulse, sources
+    now = datetime(2026, 12, 28, 16, tzinfo=CN_TZ)
+    days = risk.closed_days(now)[-81:]
+    code, market = symbol.split(".")
+    ticker = market.lower() + code
+    rows = [[day, 1, 1, 1.012, .981, 100, {}, 1, 100] for day in days]
+    data = {"qt": {ticker: ["1" if market == "SH" else "51", "模拟ETF", code]}, "day": rows}
+    html = (f"<title>模拟ETF({code})基金分红送配</title>"
+            "<table><thead><tr><th>除息日</th></tr></thead><tbody><tr><td>暂无分红信息!</td></tr></tbody></table>"
+            "<table><thead><tr><th>拆分折算日</th></tr></thead><tbody><tr><td>暂无拆分信息!</td></tr></tbody></table>")
+    info = Mock(content=html.encode())
+    def request(url, **kwargs):
+        if url == risk.TENCENT_KLINE_URL:
+            return Mock(json=Mock(return_value={"data": {ticker: data}}))
+        assert url == f"https://fundf10.eastmoney.com/fhsp_{code}.html"
+        return info
+    sources.trip("eastmoney_push2his")
+    monkeypatch.setattr(risk.requests, "get", Mock(side_effect=request))
+    for _ in range(2):
+        frame = risk.daily_history(symbol, days[-61], now=now, cache_dir=tmp_path)
+        assert frame["日期"].tolist() == days[-61:]
+        assert frame.attrs["source"] == "tencent" and frame.attrs["adjustment_basis"] == "raw_no_actions"
+    assert risk.requests.get.call_count == 2
+    levels = pulse.prior_levels(symbol, days[-1])
+    assert levels["high"] == 1.012 and levels["low"] == .981
+    assert levels["adjustment_basis"] == "raw_no_actions"
+    with pytest.raises(ValueError, match="复权"):
+        risk._tencent_daily_history(symbol, days[0], adjustment=2)
+    for bad in (html.replace("暂无拆分信息!", "1:3"), html.replace("暂无分红信息!", "每份分红"),
+                html.replace("除息日", "未知"), html.replace(code, "000000"), html + "<table><th>除息日</th></table>"):
+        info.content = bad.encode()
+        with pytest.raises(ValueError):
+            risk._tencent_daily_history(symbol, days[0])
+    info.content = html.encode()
+    rows[-1][6] = {"cqr": days[-1]}
+    with pytest.raises(ValueError):
+        risk._tencent_daily_history(symbol, days[0])
+
+
+def test_complete_snapshot_with_old_broker_sync_warns_without_changing_weights(prices, monkeypatch):
+    with local_workspace(Credentials()):
+        svc = CopilotContextService()
+        batch = sample("ab")
+        batch.accounts[0].last_broker_sync_at = sample("a", days_ago=5).queried_at
+        batch.accounts[1].last_broker_sync_at = None
+        svc.db.save_batch(batch)
+        monkeypatch.setattr(svc.market, "build_dossier", Mock(return_value={}))
+        brief = svc.get_portfolio_context()
+        dossier_result = svc.get_stock_dossiers(["600001"])
+        risk_result = api.copilot_get_portfolio_risk()
+        for result in (brief, dossier_result, risk_result):
+            assert result["status"] == "complete" and not result["stale"]
+            assert not result["positions_recent"] and not result["sellable_verified"]
+            assert {w["account_key"]: w["code"] for w in result["broker_warnings"]} == {
+                "common:a": "BROKER_SYNC_OLD", "common:b": "BROKER_SYNC_UNKNOWN"}
+        assert risk_result["model"] == "fixed_snapshot_weights"
+        assert risk_result["snapshot_date"] == batch.snapshot_date
+        assert risk_result["weights_pct"] == {"600001.SH": 100.0} and risk_result["risk"]

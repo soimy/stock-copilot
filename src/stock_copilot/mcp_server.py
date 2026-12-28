@@ -108,7 +108,7 @@ def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any
     name="copilot_get_daily_brief",
     description=(
         "【每次会话必调入口】获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
-        "当日买卖流水、持久化的投资人画像、个股逻辑卡与最近沟通决策历史。"
+        "当日买卖流水、持久化的投资人画像、个股逻辑卡与最近沟通决策历史。请核对 broker_warnings 与 positions_recent。"
     ),
 )
 def copilot_get_daily_brief(
@@ -154,7 +154,7 @@ def copilot_get_stock_dossiers(
     )
 
 
-@mcp.tool(description="最新完整快照按总资产固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。不代表实际账户收益。")
+@mcp.tool(description="按 snapshot_date 的完整快照固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。as_of 为行情截止日，请另查 broker_warnings 核对持仓时效。结果不代表实际账户收益。")
 def copilot_get_portfolio_risk() -> dict[str, Any]:
     return portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0))
 
