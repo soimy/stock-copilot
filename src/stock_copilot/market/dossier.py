@@ -1,10 +1,10 @@
 """Four-dimensional market intelligence collector for A-share stocks and ETFs.
 
 Dimensions covered (100% free public feeds, zero API key required):
-1. Technical & Price Trend (`efinance` / Tencent daily + 15m forward-adjusted K-lines):
+1. Technical & Price Trend (multi-source daily and 15m K-lines):
    MA5/10/20/60 alignment, bias%, MACD(12,26,9), RSI(14), ATR(14) stop-loss band,
    20D/60D support & resistance, 5D/20D/60D returns & alpha vs CSI 300.
-2. Orderbook & Capital Flow (Tencent L1 5-level snapshot + `efinance` capital bills + 15m tail):
+2. Orderbook & Capital Flow (Tencent L1 5-level snapshot + daily capital flows + 15m tail):
    5-level bid/ask orderbook, order imbalance (委比), active buy/sell ratio (外盘/内盘),
    late-session 14:30-15:00 price/volume action, 1D & 5D main/super-large/large net inflows.
 3. News & Official Announcements (EastMoney official exchange notices + `akshare` news):
@@ -16,7 +16,6 @@ Dimensions covered (100% free public feeds, zero API key required):
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import time
@@ -26,20 +25,29 @@ from pathlib import Path
 from typing import Any
 
 import akshare as ak
-import efinance as ef
 import numpy as np
 import pandas as pd
 import requests
+from filelock import FileLock
 
 from ..auth import save_private_json, workspace
-from ..config import private_dir
-from .risk import BENCHMARK, aligned_close, closed_days, daily_history, instrument_risk
-from .session import CN_TZ, session_at
+from ..config import iso_date, private_dir
+from .risk import (
+    BENCHMARK, SymbolMismatch, aligned_close, closed_days, daily_history, eastmoney_klines,
+    eastmoney_secid, instrument_risk, is_etf, is_index,
+)
+from .session import CN_TZ, session_at, trading_days
+from .sources import (
+    is_cooling, read_cache, record_success, record_transport_failure, save_cache,
+    tushare_enabled, tushare_query,
+)
 from .web_search import FinancialWebSearchService
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*inplace.*")
 
+_LIVE_SESSIONS = {"OPEN_AUCTION", "PRE_CONTINUOUS", "MORNING", "AFTERNOON", "LATE_SESSION", "CLOSE_AUCTION"}
+_FINALIZED_SESSIONS = {"CLOSED", "NON_TRADING_DAY"}
 
 
 def normalize_code6(symbol_or_code: str) -> str:
@@ -83,10 +91,7 @@ def to_tencent_prefix_code(symbol_or_code: str) -> str:
 
 def classify_asset_type(symbol_or_code: str) -> str:
     """Distinguish exchange-traded funds (`ETF`) from individual equities (`STOCK`)."""
-    code = normalize_code6(symbol_or_code)
-    if code.startswith(("51", "52", "56", "58", "159", "16")):
-        return "ETF"
-    return "STOCK"
+    return "ETF" if is_etf(canonical_symbol(symbol_or_code)) else "STOCK"
 
 
 def _safe_float(val: Any) -> float | None:
@@ -111,10 +116,25 @@ def clean_numbers(value):
     return value
 
 
-def daily_flow(bill: pd.DataFrame) -> dict:
+def _flow_verdict(main_cny: float | None) -> str | None:
+    if main_cny is None:
+        return None
+    if main_cny > 5e6:
+        return "主力明显净流入"
+    if main_cny < -5e6:
+        return "主力明显净流出"
+    return "主力资金基本均衡"
+
+
+def daily_flow(bill: pd.DataFrame, *, source: str = "eastmoney") -> dict:
+    dates = [iso_date(str(day)) for day in bill["日期"]]
+    calendar = trading_days()
+    if (not dates or len(dates) != len(set(dates))
+            or any(day.replace("-", "") not in calendar for day in dates)):
+        raise ValueError("资金流日期异常")
+    bill = bill.sort_values("日期")
     last = bill.iloc[-1]
-    date = str(last["日期"])[:10]
-    datetime.strptime(date, "%Y-%m-%d")
+    date = str(last["日期"])
     main = _safe_float(last.get("主力净流入"))
     recent = [_safe_float(n) for n in bill["主力净流入"].tail(5)] if "主力净流入" in bill else []
 
@@ -123,6 +143,7 @@ def daily_flow(bill: pd.DataFrame) -> dict:
         return round(amount / 10000, 2) if amount is not None else None
 
     return {
+        "source": source,
         "date": date, "as_of_date": date, "is_intraday_realtime": False,
         "today_main_net_inflow_wan": wan("主力净流入"),
         "today_main_net_ratio_pct": _safe_float(last.get("主力净流入占比")),
@@ -132,11 +153,249 @@ def daily_flow(bill: pd.DataFrame) -> dict:
         "5d_cumulative_main_net_wan": (
             round(sum(recent) / 10000, 2) if len(recent) == 5 and None not in recent else None
         ),
-        "flow_verdict": (
-            None if main is None else "主力明显净流入" if main > 5e6
-            else "主力明显净流出" if main < -5e6 else "主力资金基本均衡"
-        ),
+        "flow_verdict": _flow_verdict(main),
     }
+
+
+def _eastmoney_daily_flow(symbol: str) -> dict:
+    secid = eastmoney_secid(symbol)
+    resp = requests.get(
+        "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+        params={"secid": secid, "klt": 101, "lmt": 5, "fields1": "f1,f2,f3,f7",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57"}, timeout=4,
+    )
+    resp.raise_for_status()
+    data = resp.json()["data"]
+    if f"{data['market']}.{data['code']}" != secid:
+        raise ValueError("资金流标的不匹配")
+    rows = [row.split(",") for row in data["klines"]]
+    columns = "日期 主力净流入 小单净流入 中单净流入 大单净流入 超大单净流入 主力净流入占比".split()
+    return daily_flow(pd.DataFrame(rows, columns=columns))
+
+
+def _sina_daily_flow(symbol: str) -> dict:
+    resp = requests.get(
+        "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb",
+        params={"page": 1, "num": 5, "sort": "opendate", "asc": 0, "daima": to_tencent_prefix_code(symbol)},
+        headers={"User-Agent": "Mozilla/5.0"}, timeout=4,
+    )
+    resp.raise_for_status()
+    records = []
+    for row in resp.json():
+        elg, lg = _safe_float(row.get("r0_net")), _safe_float(row.get("r1_net"))
+        main = elg + lg if None not in (elg, lg) else None
+        totals = [_safe_float(row.get(k)) for k in ("r0", "r1", "r2", "r3")]
+        total = sum(totals) if None not in totals and min(totals) >= 0 else 0
+        records.append({
+            "日期": row["opendate"], "主力净流入": main, "超大单净流入": elg, "大单净流入": lg,
+            "小单净流入": row.get("r3_net"),
+            "主力净流入占比": round(main / total * 100, 2) if main is not None and 0 < total and abs(main) <= total else None,
+        })
+    return daily_flow(pd.DataFrame(records), source="sina")
+
+
+def _tushare_daily_flow(symbol: str) -> dict:
+    rows = tushare_query(
+        "moneyflow",
+        {"ts_code": symbol, "start_date": (datetime.now(CN_TZ) - timedelta(days=20)).strftime("%Y%m%d")},
+        fields="ts_code,trade_date,buy_elg_amount,sell_elg_amount,buy_lg_amount,sell_lg_amount,buy_sm_amount,sell_sm_amount",
+    )
+    records = []
+    for row in rows:
+        if row.get("ts_code") != symbol:
+            raise ValueError("资金流标的不匹配")
+        amounts = {}
+        for key, label in (("elg", "超大单净流入"), ("lg", "大单净流入"), ("sm", "小单净流入")):
+            buy, sell = (_safe_float(row.get(f"{side}_{key}_amount")) for side in ("buy", "sell"))
+            amounts[label] = (buy - sell) * 10000 if None not in (buy, sell) else None
+        elg, lg = amounts["超大单净流入"], amounts["大单净流入"]
+        records.append({"日期": datetime.strptime(row["trade_date"], "%Y%m%d").date().isoformat(),
+                        "主力净流入": elg + lg if None not in (elg, lg) else None, **amounts})
+    return daily_flow(pd.DataFrame(records), source="tushare")
+
+
+def _eastmoney_base(symbol):
+    if is_cooling("eastmoney_push2"):
+        return {}
+    fields = {"f162": "市盈率(动)", "f167": "市净率", "f127": "所处行业", "f116": "总市值",
+              "f198": "板块编号", "f173": "ROE", "f187": "净利率", "f186": "毛利率"}
+    secid = eastmoney_secid(symbol)
+    try:
+        response = requests.get(
+            "https://push2.eastmoney.com/api/qt/stock/get",
+            params={"secid": secid, "invt": 2, "fltt": 2, "fields": ",".join(["f57", "f107", *fields])},
+            timeout=4,
+        )
+        response.raise_for_status()
+        data = response.json()["data"]
+        if f"{data['f107']}.{data['f57']}" != secid:
+            return {}
+        row = {label: data[k] for k, label in fields.items() if data.get(k) not in (None, "", "-", "--")}
+        if row:
+            record_success("eastmoney_push2")
+        return row
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        record_transport_failure("eastmoney_push2", exc)
+        return {}
+
+
+def _etf_holdings(code):
+    resp = requests.get(
+        "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNInverstPosition",
+        params={"FCODE": code, "appType": "ttjj", "plat": "Iphone", "product": "EFund",
+                "deviceid": "stock-copilot", "serverVersion": "6.2.8", "version": "6.2.8"},
+        headers={"User-Agent": "EMProjJijin/6.2.8 (iPhone; iOS 13.6; Scale/2.00)"}, timeout=4,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    holdings = [{"code": str(row["GPDM"]), "name": str(row["GPJC"]),
+                 "weight_pct": _safe_float(row.get("JZBL")), "weight_change": _safe_float(row.get("PCTNVCHG"))}
+                for row in data["Datas"]["fundStocks"][:10]]
+    return iso_date(data["Expansion"]), holdings
+
+
+def _eastmoney_f10_fundamentals(symbol: str) -> dict[str, Any]:
+    code, market = symbol.split(".")
+    f10_code = f"{market}{code}"
+    hdrs = {"User-Agent": "Mozilla/5.0"}
+    out: dict[str, Any] = {}
+    fin = requests.get(
+        "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew",
+        params={"type": 0, "code": f10_code}, headers=hdrs, timeout=4,
+    )
+    fin.raise_for_status()
+    fin_rows = fin.json().get("data") or []
+    if fin_rows:
+        latest = max(fin_rows, key=lambda r: (str(r.get("REPORT_DATE") or ""), str(r.get("UPDATE_DATE") or "")))
+        if latest.get("SECURITY_CODE") == code and latest.get("SECUCODE", symbol) == symbol:
+            if latest.get("REPORT_DATE"):
+                out["报告期"] = iso_date(latest["REPORT_DATE"][:10])
+            roe = latest.get("ROEJQ") if latest.get("ROEJQ") is not None else latest.get("ROETB")
+            if roe is not None:
+                out["ROE"] = roe
+            if latest.get("XSMLL") is not None:
+                out["毛利率"] = latest["XSMLL"]
+            if latest.get("XSJLL") is not None:
+                out["净利率"] = latest["XSJLL"]
+            if latest.get("PARENTNETPROFIT") is not None:
+                out["净利润"] = latest["PARENTNETPROFIT"]
+    try:
+        surv = requests.get(
+            "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax",
+            params={"code": f10_code}, headers=hdrs, timeout=4,
+        )
+        surv.raise_for_status()
+        jbzl = (surv.json().get("jbzl") or [{}])[0]
+        industry = jbzl.get("EM2016") or jbzl.get("SSHY")
+        if industry and jbzl.get("SECURITY_CODE") == code and jbzl.get("SECUCODE", symbol) == symbol:
+            out["所处行业"] = str(industry)
+    except Exception:
+        pass
+    return out
+
+
+def _tushare_fundamentals(symbol: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+
+    def query(api, fields, **params):
+        try:
+            rows = tushare_query(api, {"ts_code": symbol, **params}, fields="ts_code," + fields)
+            return [row for row in rows if row.get("ts_code") == symbol]
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            return []
+
+    basic = query("stock_basic", "industry")
+    if basic and basic[0].get("industry"):
+        out["所处行业"] = basic[0]["industry"]
+    fina = query("fina_indicator", "end_date,ann_date,update_flag,roe_waa,roe,grossprofit_margin,netprofit_margin",
+                 start_date=(datetime.now(CN_TZ) - timedelta(days=730)).strftime("%Y%m%d"))
+    if not fina:
+        return out
+
+    def revision(row):
+        return (row.get("end_date") or "", row.get("ann_date") or "", str(row.get("update_flag") or ""))
+
+    latest = max(fina, key=revision)
+    period = latest["end_date"]
+    out.update({"报告期": datetime.strptime(period, "%Y%m%d").date().isoformat(),
+                "ROE": latest.get("roe_waa") if latest.get("roe_waa") is not None else latest.get("roe"),
+                "毛利率": latest.get("grossprofit_margin"),
+                "净利率": latest.get("netprofit_margin")})
+    # Only consolidated profit attributable to the parent is comparable with F10 PARENTNETPROFIT.
+    income = query("income", "end_date,ann_date,update_flag,report_type,n_income_attr_p",
+                   period=period, report_type="1")
+    same_period = [r for r in income if r.get("end_date") == period and str(r.get("report_type")) == "1"]
+    if same_period:
+        out["净利润"] = max(same_period, key=revision).get("n_income_attr_p")
+    return out
+
+
+def _stock_fundamentals(symbol):
+    mainland = symbol.endswith((".SH", ".SZ", ".BJ"))
+    sources = []
+    if mainland and not is_index(symbol) and tushare_enabled():
+        sources.append(("tushare", _tushare_fundamentals))
+    sources.append(("eastmoney_push2", _eastmoney_base))
+    if mainland and not is_index(symbol):
+        sources.append(("eastmoney_f10", _eastmoney_f10_fundamentals))
+
+    values, source = {}, None
+    for name, fetch in sources:
+        if name == "eastmoney_push2" and values:
+            continue
+        try:
+            data = fetch(symbol)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
+            continue
+        if name == "eastmoney_f10" and source == "eastmoney_push2" and data.get("报告期"):
+            # Undated snapshot ratios may belong to a different quarter.
+            for ratio in ("ROE", "毛利率", "净利率"):
+                values.pop(ratio, None)
+            source = name
+        for key, value in data.items():
+            if key in values or value is None or str(value).strip() in ("", "-", "--", "nan", "<NA>"):
+                continue
+            if key not in ("所处行业", "板块编号", "报告期"):
+                if _safe_float(value) is None:
+                    continue
+                if values.get("报告期") and data.get("报告期") != values["报告期"]:
+                    continue
+            values[key] = value
+            source = source or name
+        required = {"所处行业", "ROE", "净利率", "净利润"}
+        if "银行" not in str(values.get("所处行业", "")):
+            required.add("毛利率")
+        if required <= values.keys():
+            break
+    return values, source
+
+
+def _fill_historical_fields(path, fields, started):
+    degraded = {}
+    fields["degraded_fields"] = degraded
+    now = datetime.now(CN_TZ).isoformat(timespec="seconds")
+    try:
+        with FileLock(str(path) + ".lock", timeout=1):
+            saved = read_cache(path)
+            for field in ("industry", "board_code", "roe_pct", "gross_margin_pct", "net_margin_pct",
+                          "latest_net_profit_yi"):
+                previous = saved.get(field)
+                if not isinstance(previous, dict):
+                    previous = {}
+                # Older builds mixed adjusted and parent profit in the same cache field.
+                if field == "latest_net_profit_yi" and not previous.get("started_ns"):
+                    previous = {}
+                if field == "gross_margin_pct" and "银行" in str(fields["industry"]):
+                    fields[field] = None
+                    continue
+                if fields[field] is None:
+                    fields[field] = previous.get("value")
+                    degraded[field] = previous.get("fetched_at")
+                elif previous.get("started_ns", 0) <= started:
+                    saved[field] = {"value": fields[field], "fetched_at": now, "started_ns": started}
+            save_private_json(path, saved)
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 def minute_bars(symbol):
@@ -186,8 +445,10 @@ def late_session(symbol: str, now: datetime) -> dict:
         return {"date": day, "status": "not_in_late_session"}
     incomplete = {"date": day, "status": "incomplete"}
     try:
+        if is_cooling("eastmoney_push2his"):
+            raise RuntimeError("push2his cooling")
         source = "eastmoney_15m"
-        frame = ef.stock.get_quote_history(normalize_code6(symbol), klt=15, beg=day.replace("-", ""), fqt=0)
+        frame = eastmoney_klines(canonical_symbol(symbol), day, interval=15, adjustment=0)
         bars = frame.set_index(frame["日期"].astype(str).str.slice(0, 16))
         expected = [f"{day} {minute // 60:02}:{minute % 60:02}"
                     for start in (570, 780) for minute in range(start + 15, start + 121, 15)]
@@ -199,7 +460,11 @@ def late_session(symbol: str, now: datetime) -> dict:
                 or None in amounts or min(amounts) < 0 or sum(amounts) <= 0):
             raise ValueError("15 分钟线不完整")
         tail_amount = sum(amounts[-2:])
-    except Exception:
+        record_success("eastmoney_push2his")
+    except SymbolMismatch as exc:
+        return {**incomplete, "error": str(exc)}
+    except Exception as exc:
+        record_transport_failure("eastmoney_push2his", exc)
         source = "sina_1m"
         if not canonical_symbol(symbol).endswith((".SH", ".SZ", ".BJ")):
             return incomplete
@@ -226,6 +491,19 @@ def late_session(symbol: str, now: datetime) -> dict:
     }
 
 
+def _fresh_quote(quote, now, ttl):
+    try:
+        stamp = datetime.fromisoformat(quote["as_of"])
+        return 0 <= (now - stamp).total_seconds() <= ttl and session_at(stamp) == session_at(now)
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def _flow_current(flow, day):
+    return (isinstance(flow, dict) and "error" not in flow and flow.get("as_of_date") == day
+            and _safe_float(flow.get("today_main_net_inflow_wan")) is not None)
+
+
 class MarketDossierService:
     """Fetches and caches 4D market intelligence packets for stocks and ETFs."""
 
@@ -236,11 +514,27 @@ class MarketDossierService:
         self._csi300_cache: tuple[str, pd.DataFrame] | None = None
         self.web_search = FinancialWebSearchService()
 
-    def _cache_path(self, symbol: str, include_web_search: bool = False) -> Path:
-        now = datetime.now(CN_TZ)
+    def _cache_path(self, symbol: str, include_web_search: bool = False, *, now=None) -> Path:
+        now = now or datetime.now(CN_TZ)
         date_tag = f"{now:%Y%m%d}_{session_at(now)}"
         suffix = "_ws" if include_web_search else ""
-        return self.cache_dir / f"{symbol}_{date_tag}{suffix}_v2.json"
+        return self.cache_dir / f"{symbol}_{date_tag}{suffix}_v3.json"
+
+    def _cold_cache_current(self, symbol, asset_type, packet):
+        # A packet assembled near a component's expiry must not extend its lifetime.
+        components = [(f"cold_fund_{symbol}.json", 86400), (f"cold_news_{asset_type}_{symbol}.json", 1800)]
+        if asset_type == "STOCK":
+            components.append((f"cold_news_ann_{symbol}.json", 1800))
+        try:
+            packed = packet.stat().st_mtime
+            now = time.time()
+            for name, ttl in components:
+                modified = (self.cache_dir / name).stat().st_mtime
+                if modified > packed or now - modified > ttl:
+                    return False
+            return True
+        except OSError:
+            return False
 
     def build_dossier(
         self,
@@ -249,30 +543,36 @@ class MarketDossierService:
         include_web_search: bool = False,
     ) -> dict[str, Any]:
         """Collect complete 4D intelligence packet for a single stock or ETF."""
+        started = time.time_ns()
+        now = datetime.now(CN_TZ)
         symbol = canonical_symbol(symbol_or_code)
         code = normalize_code6(symbol)
-        asset_type = classify_asset_type(code)
-
-        cache_file = self._cache_path(symbol, include_web_search=include_web_search)
-        if not force_refresh and cache_file.exists():
-            age = time.time() - cache_file.stat().st_mtime
-            if 0 <= age <= self.cache_ttl_seconds:
-                try:
-                    return clean_numbers(json.loads(cache_file.read_text(encoding="utf-8")))
-                except Exception:
-                    pass
+        asset_type = classify_asset_type(symbol)
+        phase = session_at(now)
+        cache_file = self._cache_path(symbol, include_web_search, now=now)
+        live = phase in _LIVE_SESSIONS
+        ttl = min(self.cache_ttl_seconds, 15) if live else self.cache_ttl_seconds
+        if not force_refresh:
+            saved = read_cache(cache_file, ttl)
+            stamp = saved.pop("_started_ns", None)
+            if saved and isinstance(stamp, int) and 0 <= started - stamp <= ttl * 10**9:
+                if ((not live or _fresh_quote(saved.get("quote", {}), now, ttl))
+                        and self._cold_cache_current(symbol, asset_type, cache_file)):
+                    return clean_numbers(saved)
 
         try:
             quote_orderbook = self._fetch_tencent_orderbook_and_quote(symbol, asset_type)
         except (ValueError, OverflowError, requests.RequestException):
             quote_orderbook = {"error": "盘口格式异常"}
-        technicals = self._fetch_technicals(symbol)
+        technicals = self._fetch_technicals(symbol, use_cache=not force_refresh, now=now)
         sec_name = quote_orderbook.get("name") or technicals.get("name") or code
-        capital_flow = self._fetch_capital_flow_and_late_session(symbol)
+        capital_flow = self._fetch_capital_flow_and_late_session(symbol, force_refresh=force_refresh, now=now)
         news_catalysts = self._fetch_news_and_announcements(
-            code, asset_type, sec_name=sec_name, include_web_search=include_web_search
+            symbol, asset_type, sec_name=sec_name, include_web_search=include_web_search, force_refresh=force_refresh
         )
-        fundamentals = self._fetch_fundamentals_or_etf_profile(symbol, asset_type, quote_orderbook)
+        fundamentals = self._fetch_fundamentals_or_etf_profile(
+            symbol, asset_type, quote_orderbook, force_refresh=force_refresh
+        )
 
         dossier: dict[str, Any] = {
             "symbol": symbol,
@@ -280,7 +580,7 @@ class MarketDossierService:
             "name": quote_orderbook.get("name") or technicals.get("name") or code,
             "asset_type": asset_type,
             "generated_at": datetime.now(tz=CN_TZ).isoformat(timespec="seconds"),
-            "session": session_at(datetime.now(CN_TZ)),
+            "session": phase,
             "1_price_and_technicals": technicals,
             "quote": {k: quote_orderbook.get(k) for k in ("price", "prev_close", "as_of", "error")},
             "2_orderbook_and_capital_flow": {
@@ -300,34 +600,57 @@ class MarketDossierService:
         }
 
         dossier = clean_numbers(dossier)
-        if capital_flow["late_session_30m"]["status"] == "incomplete":
+        finished = datetime.now(CN_TZ)
+        if session_at(finished) != phase or finished.date() != now.date():
+            dossier["session_changed"] = True
+            dossier["quote"]["fresh"] = False
             return dossier
-        try:
-            save_private_json(cache_file, dossier)
-        except OSError:
-            pass
+        if live and not _fresh_quote(dossier["quote"], finished, ttl):
+            dossier["quote"]["fresh"] = False
+            return dossier
+        if phase in _FINALIZED_SESSIONS:
+            dates = closed_days(now)
+            quote_time = dossier["quote"].get("as_of") or ""
+            if not dates or quote_time[:10] != dates[-1] or quote_time[11:16] < "15:00":
+                dossier["quote"]["fresh"] = False
+                return dossier
+            if (technicals.get("latest_trade_date") != dates[-1]
+                    or not _flow_current(capital_flow.get("capital_flow"), dates[-1])
+                    or capital_flow["late_session_30m"]["status"] == "incomplete"):
+                return dossier
+        if (symbol.endswith(".HK") or technicals.get("error") or technicals.get("incomplete")
+                or news_catalysts.get("unavailable") or quote_orderbook.get("error") or phase == "CALENDAR_UNKNOWN"
+                or set(fundamentals.get("degraded_fields", {})) - {"board_code"}
+                or (asset_type == "ETF" and not fundamentals.get("top10_constituent_stocks"))):
+            return dossier
+        save_cache(cache_file, dossier, started)
         return dossier
 
-    def _get_csi300_history(self, as_of: str) -> pd.DataFrame | None:
+    def _get_csi300_history(self, as_of: str, *, use_cache: bool = True, now=None) -> pd.DataFrame | None:
         cached = self._csi300_cache
-        if as_of and cached is not None and cached[0] == as_of:
+        if use_cache and as_of and cached is not None and cached[0] == as_of:
             return cached[1]
         try:
-            beg = (datetime.now(tz=CN_TZ) - timedelta(days=160)).strftime("%Y%m%d")
-            df = daily_history(BENCHMARK, beg)
+            beg = ((now or datetime.now(CN_TZ)) - timedelta(days=160)).strftime("%Y%m%d")
+            df = daily_history(BENCHMARK, beg, use_cache=use_cache, cache_dir=self.cache_dir, now=now)
             if df is not None and not df.empty:
-                self._csi300_cache = (as_of, df)
+                if df["日期"].iloc[-1] == as_of and not df.attrs.get("incomplete"):
+                    self._csi300_cache = (as_of, df)
                 return df
+        except SymbolMismatch:
+            raise
         except Exception:
             return None
         return None
 
-    def _fetch_technicals(self, symbol: str) -> dict[str, Any]:
+    def _fetch_technicals(self, symbol: str, *, use_cache: bool = True, now=None) -> dict[str, Any]:
         code = normalize_code6(symbol)
-        days = closed_days()[-81:]
-        beg = (datetime.now(tz=CN_TZ) - timedelta(days=160)).strftime("%Y%m%d")
+        days = closed_days(now)[-81:]
+        beg = ((now or datetime.now(CN_TZ)) - timedelta(days=160)).strftime("%Y%m%d")
         try:
-            df = daily_history(symbol, beg)
+            df = daily_history(symbol, beg, use_cache=use_cache, cache_dir=self.cache_dir, now=now)
+        except SymbolMismatch as exc:
+            return {"error": str(exc)}
         except Exception:
             return {"error": "日线拉取失败或数据格式异常"}
 
@@ -419,7 +742,10 @@ class MarketDossierService:
 
         # Alpha vs CSI 300 over 20 trading days
         alpha_20d = None
-        csi = self._get_csi300_history(days[-1] if days else "")
+        try:
+            csi = self._get_csi300_history(days[-1] if days else "", use_cache=use_cache, now=now)
+        except SymbolMismatch as exc:
+            return {"error": str(exc)}
         dates = df["日期"].astype(str).tail(21).tolist()
         if (ret_20d is not None and csi is not None and "日期" in csi
                 and dates == csi["日期"].astype(str).tail(21).tolist()):
@@ -446,6 +772,9 @@ class MarketDossierService:
         return {
             "name": str(df["股票名称"].iloc[-1]) if "股票名称" in df.columns else code,
             "latest_trade_date": str(df["日期"].iloc[-1]),
+            **({"incomplete": True} if raw_daily.attrs.get("incomplete") or csi is None
+               or csi.attrs.get("incomplete") or csi.empty or not days
+               or df["日期"].iloc[-1] != days[-1] or csi["日期"].iloc[-1] != days[-1] else {}),
             "close": round(last_price, 4),
             "today_change_pct": _safe_float(df["涨跌幅"].iloc[-1]),
             "return_5d_pct": ret_5d,
@@ -571,62 +900,99 @@ class MarketDossierService:
             },
         }
 
-    def _fetch_capital_flow_and_late_session(self, symbol: str) -> dict[str, Any]:
-        try:
-            flow = daily_flow(ef.stock.get_history_bill(normalize_code6(symbol)))
-        except Exception:
-            flow = {"error": "日度资金流缺失", "is_intraday_realtime": False}
-        return {"capital_flow": flow, "late_session_30m": late_session(symbol, datetime.now(CN_TZ))}
+    def _fetch_capital_flow_and_late_session(
+        self, symbol: str, *, force_refresh: bool = False, now=None
+    ) -> dict[str, Any]:
+        started = time.time_ns()
+        now = now or datetime.now(CN_TZ)
+        sym = canonical_symbol(symbol)
+        day = now.date().isoformat()
+        phase = session_at(now)
+        dates = closed_days(now)
+        cutoff = dates[-1] if dates else None
+        warm_path = self.cache_dir / f"warm_flow_{sym}.json"
+        if not force_refresh and phase == "CLOSED":
+            saved = read_cache(warm_path)
+            late = saved.get("late_session_30m")
+            if (saved.get("_started_ns") and _flow_current(saved.get("capital_flow"), day)
+                    and isinstance(late, dict) and late.get("status") == "complete" and late.get("date") == day):
+                return {"capital_flow": saved["capital_flow"], "late_session_30m": late}
+
+        feeds = []
+        if sym.endswith((".SH", ".SZ", ".BJ")):
+            if not is_etf(sym) and not is_index(sym) and tushare_enabled():
+                feeds.append(_tushare_daily_flow)
+            if not is_cooling("eastmoney_push2his"):
+                feeds.append(_eastmoney_daily_flow)
+            feeds.append(_sina_daily_flow)
+        flow = {"error": "日度资金流缺失", "is_intraday_realtime": False}
+        for fetch in feeds:
+            try:
+                candidate = fetch(sym)
+                stamp = candidate["as_of_date"]
+                if stamp > day or not _flow_current(candidate, stamp):
+                    continue
+                if fetch is _eastmoney_daily_flow:
+                    record_success("eastmoney_push2his")
+                if stamp > flow.get("as_of_date", ""):
+                    flow = candidate
+                if not cutoff or stamp >= cutoff:
+                    break
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                if fetch is _eastmoney_daily_flow:
+                    record_transport_failure("eastmoney_push2his", exc)
+
+        late = late_session(sym, now)
+        result = {"capital_flow": flow, "late_session_30m": late}
+        if (phase == "CLOSED" and _flow_current(flow, day)
+                and late.get("status") == "complete" and late.get("date") == day):
+            save_cache(warm_path, result, started)
+        return result
 
     def _fetch_news_and_announcements(
         self,
-        code: str,
+        symbol: str,
         asset_type: str,
         sec_name: str = "",
         include_web_search: bool = False,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        announcements: list[dict[str, str]] = []
-        if asset_type == "STOCK":
+        started = time.time_ns()
+        code = normalize_code6(symbol)
+        unavailable = []
+        news_cache = self.cache_dir / f"cold_news_{asset_type}_{canonical_symbol(symbol)}.json"
+        ann_cache = news_cache.with_name(f"cold_news_ann_{canonical_symbol(symbol)}.json")
+        announcements = None if force_refresh else read_cache(ann_cache, 1800).get("items")
+        news_items = None if force_refresh else read_cache(news_cache, 1800).get("items")
+        if asset_type != "STOCK":
+            announcements = []
+        elif not isinstance(announcements, list):
             try:
                 resp = requests.get(
                     "https://np-anotice-stock.eastmoney.com/api/security/ann",
-                    params={
-                        "sr": -1,
-                        "page_size": 6,
-                        "page_index": 1,
-                        "ann_type": "A",
-                        "stock_list": code,
-                    },
-                    headers={"User-Agent": "Mozilla/5.0"},
-                    timeout=6,
+                    params={"sr": -1, "page_size": 6, "page_index": 1, "ann_type": "A", "stock_list": code},
+                    headers={"User-Agent": "Mozilla/5.0"}, timeout=4,
                 )
-                items = resp.json().get("data", {}).get("list") or []
-                for it in items[:6]:
-                    announcements.append(
-                        {
-                            "date": str(it.get("notice_date", ""))[:10],
-                            "title": str(it.get("title", "")).strip(),
-                        }
-                    )
+                resp.raise_for_status()
+                items = resp.json()["data"]["list"]
+                announcements = [{"date": str(it["notice_date"])[:10], "title": str(it["title"]).strip()}
+                                 for it in items[:6]]
+                save_cache(ann_cache, {"items": announcements}, started)
             except Exception:
-                pass
-
-        news_items: list[dict[str, str]] = []
-        try:
-            df_news = ak.stock_news_em(symbol=code)
-            if df_news is not None and not df_news.empty:
-                for _, row in df_news.head(6).iterrows():
-                    summary = str(row.get("新闻内容", "")).strip()
-                    news_items.append(
-                        {
-                            "published_at": str(row.get("发布时间", "")),
-                            "source": str(row.get("文章来源", "")),
-                            "title": str(row.get("新闻标题", "")),
-                            "snippet": summary[:140] + ("..." if len(summary) > 140 else ""),
-                        }
-                    )
-        except Exception:
-            pass
+                announcements = []
+                unavailable.append("official_announcements")
+        if not isinstance(news_items, list):
+            try:
+                df_news = ak.stock_news_em(symbol=code)
+                news_items = [
+                    {"published_at": str(row.get("发布时间", "")), "source": str(row.get("文章来源", "")),
+                     "title": str(row["新闻标题"]).strip(), "snippet": str(row.get("新闻内容", "")).strip()[:140]}
+                    for _, row in df_news.head(6).iterrows()
+                ]
+                save_cache(news_cache, {"items": news_items}, started)
+            except Exception:
+                news_items = []
+                unavailable.append("recent_media_news")
 
         web_search_intel: dict[str, Any] | None = None
         if include_web_search:
@@ -643,6 +1009,7 @@ class MarketDossierService:
                 web_search_intel.update(results=hits, count=len(hits))
 
         return {
+            **({"unavailable": unavailable} if unavailable else {}),
             "official_announcements": announcements,
             "recent_media_news": news_items,
             "enhanced_web_search": web_search_intel,
@@ -653,91 +1020,61 @@ class MarketDossierService:
         }
 
     def _fetch_fundamentals_or_etf_profile(
-        self, symbol: str, asset_type: str, quote_info: dict[str, Any]
+        self, symbol: str, asset_type: str, quote_info: dict[str, Any], *, force_refresh: bool = False
     ) -> dict[str, Any]:
-        code = normalize_code6(symbol)
-        base_dict = {}
-        for _ in range(1 if asset_type == "ETF" else 2):
-            try:
-                row = dict(ef.stock.get_base_info(code))
-                base_dict.update({k: v for k, v in row.items() if pd.notna(v) and str(v) not in ("", "-", "--")})
-                if asset_type == "ETF" or _safe_float(base_dict.get("ROE")) is not None:
-                    break
-            except Exception:
-                continue
-
+        started = time.time_ns()
+        sym = canonical_symbol(symbol)
+        cold_path = self.cache_dir / f"cold_fund_{sym}.json"
+        cold = read_cache(cold_path, 21600 if force_refresh else 86400)
+        if not cold.get("_started_ns"):
+            cold = {}
         if asset_type == "ETF":
-            top_holdings: list[dict[str, Any]] = []
-            report_date = ""
-            try:
-                pos_df = ef.fund.get_invest_position(code)
-                if pos_df is not None and not pos_df.empty:
-                    report_date = str(pos_df["公开日期"].iloc[0]) if "公开日期" in pos_df.columns else ""
-                    for _, r in pos_df.head(10).iterrows():
-                        top_holdings.append(
-                            {
-                                "code": str(r.get("股票代码", "")),
-                                "name": str(r.get("股票简称", "")),
-                                "weight_pct": _safe_float(r.get("持仓占比")),
-                                "weight_change": _safe_float(r.get("较上期变化")),
-                            }
-                        )
-            except Exception:
-                pass
+            holdings = cold.get("top10_constituent_stocks")
+            report_date = cold.get("top10_holdings_report_date", "")
+            if not holdings:
+                try:
+                    report_date, holdings = _etf_holdings(normalize_code6(sym))
+                    if holdings and all(r["code"] and r["name"] and r["weight_pct"] is not None for r in holdings):
+                        save_cache(cold_path, {"top10_holdings_report_date": report_date,
+                                               "top10_constituent_stocks": holdings}, started)
+                except (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError):
+                    holdings = []
+            scale = quote_info.get("total_mkt_cap_yi")
+            if scale is None:
+                raw = _safe_float(_eastmoney_base(sym).get("总市值"))
+                if raw and raw > 1e6:
+                    scale = round(raw / 1e8, 2)
+            return {"profile_type": "ETF", "fund_scale_yi": scale, "iopv_estimate": quote_info.get("iopv"),
+                    "premium_discount_pct": quote_info.get("etf_premium_discount_pct"),
+                    "top10_holdings_report_date": report_date, "top10_constituent_stocks": holdings}
 
-            fund_scale_yi = _safe_float(base_dict.get("总市值"))
-            if fund_scale_yi and fund_scale_yi > 1e6:
-                fund_scale_yi = round(fund_scale_yi / 1e8, 2)
-            else:
-                fund_scale_yi = quote_info.get("total_mkt_cap_yi")
-
-            return {
-                "profile_type": "ETF",
-                "fund_scale_yi": fund_scale_yi,
-                "iopv_estimate": quote_info.get("iopv"),
-                "premium_discount_pct": quote_info.get("etf_premium_discount_pct"),
-                "top10_holdings_report_date": report_date,
-                "top10_constituent_stocks": top_holdings,
+        fields = cold.get("fields") if cold.get("complete") else None
+        raw = {}
+        if not isinstance(fields, dict):
+            raw, source = _stock_fundamentals(sym)
+            profit = _safe_float(raw.get("净利润"))
+            fields = {
+                "source": source, "industry": raw.get("所处行业"), "board_code": raw.get("板块编号"),
+                "roe_pct": _safe_float(raw.get("ROE")), "gross_margin_pct": _safe_float(raw.get("毛利率")),
+                "net_margin_pct": _safe_float(raw.get("净利率")),
+                "latest_net_profit_yi": round(profit / 1e8, 3) if profit is not None else None,
             }
+            core = ("industry", "roe_pct", "net_margin_pct", "latest_net_profit_yi")
+            if "银行" not in str(fields["industry"]):
+                core += ("gross_margin_pct",)
+            complete = all(fields[k] is not None for k in core)
+            _fill_historical_fields(self.cache_dir / f"base_{sym}.json", fields, started)
+            if complete:
+                save_cache(cold_path, {"complete": True, "fields": fields}, started)
 
-        # Individual Stock Fundamentals
-        mcap = _safe_float(base_dict.get("总市值"))
-        mcap_yi = round(mcap / 1e8, 2) if (mcap and mcap > 1e6) else quote_info.get("total_mkt_cap_yi")
-        net_profit = _safe_float(base_dict.get("净利润"))
-        net_profit_yi = round(net_profit / 1e8, 3) if net_profit is not None else None
-
-        profile = {
-            "profile_type": "STOCK",
-            "industry": str(base_dict.get("所处行业", "-")),
-            "board_code": str(base_dict.get("板块编号", "-")),
-            "total_market_cap_yi": mcap_yi,
-            "float_market_cap_yi": quote_info.get("float_mkt_cap_yi"),
-            "pe_ttm": quote_info.get("pe_ttm"),
-            "pe_dynamic": _safe_float(base_dict.get("市盈率(动)")),
-            "pb": _safe_float(base_dict.get("市净率")) or quote_info.get("pb"),
-            "roe_pct": _safe_float(base_dict.get("ROE")),
-            "gross_margin_pct": _safe_float(base_dict.get("毛利率")),
-            "net_margin_pct": _safe_float(base_dict.get("净利率")),
-            "latest_net_profit_yi": net_profit_yi,
+        mcap = quote_info.get("total_mkt_cap_yi")
+        raw_cap = _safe_float(raw.get("总市值"))
+        if mcap is None and raw_cap and raw_cap > 1e6:
+            mcap = round(raw_cap / 1e8, 2)
+        pb = quote_info.get("pb")
+        return {
+            "profile_type": "STOCK", **fields,
+            "total_market_cap_yi": mcap, "float_market_cap_yi": quote_info.get("float_mkt_cap_yi"),
+            "pe_ttm": quote_info.get("pe_ttm"), "pe_dynamic": _safe_float(raw.get("市盈率(动)")),
+            "pb": pb if pb is not None else _safe_float(raw.get("市净率")),
         }
-        cache = self.cache_dir / f"base_{canonical_symbol(symbol)}.json"
-        try:
-            saved = json.loads(cache.read_text())
-        except (OSError, ValueError):
-            saved = {}
-        now = datetime.now(CN_TZ).isoformat(timespec="seconds")
-        degraded = {}
-        for field in ("industry", "board_code", "roe_pct", "gross_margin_pct",
-                      "net_margin_pct", "latest_net_profit_yi"):
-            value = profile[field]
-            if value is None or str(value) in ("", "-", "--", "None", "nan", "<NA>"):
-                previous = saved.get(field, {})
-                profile[field] = previous.get("value")
-                degraded[field] = previous.get("fetched_at")
-            else:
-                saved[field] = {"value": value, "fetched_at": now}
-        try:
-            save_private_json(cache, saved)
-        except OSError:
-            pass
-        return {**profile, "degraded_fields": degraded}

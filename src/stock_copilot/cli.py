@@ -500,7 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="ALL",
         help="标的代码（如 600001.SH,510001.SH，默认 ALL 拉取全部在持标的）",
     )
-    p_dossier.add_argument("--refresh", action="store_true", help="忽略30分钟本地行情缓存强制重拉")
+    p_dossier.add_argument("--refresh", action="store_true", help="刷新报价、日线、资金流和公告新闻，6小时内的完整基本面或ETF重仓仍复用，增强搜索独立缓存")
     p_dossier.add_argument(
         "--web-search", action="store_true", help="同时附带博查/DeepSeek联网赛道催化搜索"
     )

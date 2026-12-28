@@ -9,11 +9,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 
 
-def load_dotenv_file(env_path: Path | None = None, *, only: set[str] | None = None) -> None:
-    """Lightweight zero-dependency `.env` loader (does not overwrite existing env vars)."""
+def dotenv_values(env_path: Path | None = None) -> dict[str, str]:
+    values = {}
     env_path = env_path or ENV_FILE
-    if not env_path.exists():
-        return
     try:
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -22,12 +20,20 @@ def load_dotenv_file(env_path: Path | None = None, *, only: set[str] | None = No
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip().strip("'").strip('"')
-            if only is not None and key not in only:
-                continue
-            if key and (key not in os.environ or (only and not os.getenv(key))):
-                os.environ[key] = val
-    except OSError:
+            if key:
+                values.setdefault(key, val)
+    except (OSError, UnicodeError):
         pass
+    return values
+
+
+def load_dotenv_file(env_path: Path | None = None, *, only: set[str] | None = None) -> None:
+    for key, val in dotenv_values(env_path).items():
+        # The long-lived market client reads this key on demand, including rotations and removal.
+        if key == "TUSHARE_TOKEN" or (only is not None and key not in only):
+            continue
+        if key not in os.environ or (only and not os.getenv(key)):
+            os.environ[key] = val
 
 
 load_dotenv_file()
