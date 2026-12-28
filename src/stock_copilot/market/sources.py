@@ -135,6 +135,29 @@ class TushareError(RuntimeError):
         super().__init__(f"Tushare {api_name} 请求失败 ({code})")
 
 
+class AdjustmentUnavailable(ValueError):
+    pass
+
+
+def failure_reason(exc: Exception) -> str:
+    """Keep credentials, request URLs and arbitrary upstream text out of responses and caches."""
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, AdjustmentUnavailable):
+        return "adjustment_unavailable"
+    if isinstance(exc, TushareError):
+        if exc.code == "unavailable":
+            return "cooldown"
+        return "permission_or_quota" if exc.code in (2002, 40203, 40204) else "api_error"
+    if isinstance(exc, (KeyError, IndexError)):
+        return "missing_fields"
+    if isinstance(exc, (ValueError, TypeError, AttributeError, OverflowError)):
+        return "invalid_data"
+    if isinstance(exc, OSError):
+        return "network"
+    return "unavailable"
+
+
 def tushare_query(api_name: str, params: dict[str, Any], *, fields: str = "", timeout: float = 4.0) -> list[dict]:
     token = tushare_token()
     source = f"tushare:{api_name}"

@@ -214,7 +214,7 @@ def test_stale_flow_not_cached_and_valid_fallback_wins(market, monkeypatch):
     path = market.cache_dir / "warm_flow_600001.SH.json"
     for expected in (stale, fresh, fresh):
         actual = market._fetch_capital_flow_and_late_session("600001.SH", now=at("15:02"))
-        assert actual["capital_flow"] == expected
+        assert expected.items() <= actual["capital_flow"].items()
         assert path.exists() == (expected == fresh)
     assert ts.call_count == 2
 
@@ -403,3 +403,56 @@ def test_dated_ratios_and_profit_cannot_mix_reporting_periods(market, monkeypatc
     result = market._fetch_fundamentals_or_etf_profile(sym, "STOCK", {})
     assert result["roe_pct"] == 6 and result["degraded_fields"]["latest_net_profit_yi"]
     assert not (market.cache_dir / f"cold_fund_{sym}.json").exists()
+
+
+def test_flow_source_switch_preserves_primary_and_recovers(market, monkeypatch):
+    sym = "600001.SH"
+    day = "2026-12-17"
+    base = {"as_of_date": day, "today_main_net_inflow_wan": -15, "5d_cumulative_main_net_wan": -32}
+    main = Mock(side_effect=[dict(base, source="eastmoney"), TimeoutError("private"), dict(base, source="eastmoney")])
+    fallback = Mock(return_value=dict(base, source="sina", today_main_net_inflow_wan=3, **{"5d_cumulative_main_net_wan": 5}))
+    monkeypatch.setattr(d, "_eastmoney_daily_flow", main)
+    monkeypatch.setattr(d, "_sina_daily_flow", fallback)
+    monkeypatch.setattr(d, "late_session", Mock(return_value={"date": day, "status": "complete"}))
+    fetch = market._fetch_capital_flow_and_late_session
+    first = fetch(sym, now=at("15:01"))["capital_flow"]
+    assert first["unit"] == "wan_cny" and not first["is_fallback"]
+    second = fetch(sym, now=at("15:02"), force_refresh=True)["capital_flow"]
+    assert second["source"] == "sina" and second["methodology"] == "r0_net_plus_r1_net"
+    assert second["source_changed"] and second["is_fallback"] and not second["cross_source_comparable"]
+    assert second["source_errors"] == {"eastmoney": "timeout"}
+    assert second["5d_cumulative_main_net_wan"] == 5
+    assert fetch(sym, now=at("15:03"))["capital_flow"] == second
+    for name, expected in [("sina", 3), ("eastmoney", -15)]:
+        saved = json.loads((market.cache_dir / f"flow_{name}_{sym}.json").read_text())
+        assert saved["today_main_net_inflow_wan"] == expected and saved["fetched_at"]
+    third = fetch(sym, now=at("15:06"))["capital_flow"]
+    assert third["source"] == "eastmoney" and third["source_changed"] and not third["is_fallback"]
+
+
+def test_dossier_and_risk_daily_errors_are_safe(market, monkeypatch):
+    from stock_copilot.market import risk
+    monkeypatch.setattr(risk, "eastmoney_klines", Mock(side_effect=TimeoutError("credential")))
+    monkeypatch.setattr(risk, "_tencent_daily_history", Mock(side_effect=KeyError("credential")))
+    sym = "600001.SH"
+    result = market._fetch_technicals(sym, now=at("15:05"))
+    assert result["source_errors"] == {"eastmoney": "timeout", "tencent": "missing_fields"}
+    panel = risk.price_panel([sym], risk.closed_days()[-61:])
+    assert panel.attrs["price_sources"][sym]["source_errors"]["tencent"] == "missing_fields"
+    assert "credential" not in str(result) + str(panel.attrs)
+
+
+def test_upgrade_preserves_previous_closing_source(market, monkeypatch):
+    day = "2026-12-17"
+    previous = {"source": "eastmoney", "as_of_date": day, "today_main_net_inflow_wan": -8}
+    late = {"date": day, "status": "complete"}
+    path = market.cache_dir / "warm_flow_600001.SH.json"
+    path.write_text(json.dumps({"capital_flow": previous, "late_session_30m": late,
+                                "_started_ns": d.time.time_ns() - 10**9}))
+    monkeypatch.setattr(d, "_eastmoney_daily_flow", Mock(side_effect=ConnectionError))
+    monkeypatch.setattr(d, "_sina_daily_flow", Mock(return_value=dict(previous, source="sina", today_main_net_inflow_wan=4)))
+    monkeypatch.setattr(d, "late_session", Mock(return_value=late))
+    result = market._fetch_capital_flow_and_late_session("600001.SH", now=at("15:05"))
+    assert result["capital_flow"]["source_changed"]
+    old = json.loads((market.cache_dir / "flow_eastmoney_600001.SH.json").read_text())
+    assert old["today_main_net_inflow_wan"] == -8 and old["fetched_at"]

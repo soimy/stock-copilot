@@ -8,7 +8,6 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
-import pandas as pd
 import requests
 from akshare.utils.cons import headers
 from bs4 import BeautifulSoup
@@ -20,7 +19,7 @@ from .dossier import (
 )
 from .risk import SymbolMismatch, eastmoney_secid, tencent_page
 from .session import CN_TZ, session_at, trading_days
-from .sources import is_cooling, record_success, record_transport_failure
+from .sources import failure_reason, is_cooling, record_success, record_transport_failure
 
 INDICES = ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH", "000300.SH")
 LIVE = {"MORNING", "AFTERNOON", "LATE_SESSION"}
@@ -211,8 +210,8 @@ def cached(path: Path, ttl: int, phase, day, load, *args):
         json.dumps(data, allow_nan=False)
     except SymbolMismatch as exc:
         return {"error": str(exc)}
-    except Exception:
-        data = MISSING
+    except Exception as exc:
+        data = {**MISSING, "reason": failure_reason(exc)}
     try:
         save_private_json(path, {"session": phase, "day": day, "data": data})
     except OSError:
@@ -268,7 +267,8 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False, *, s
                 submit(kind + symbol, 90, eastmoney, symbol, kind)
     done, _ = wait(tasks.values(), timeout=2.6)
     pool.shutdown(wait=False, cancel_futures=True)
-    results = {name: task.result() for name, task in tasks.items() if task in done}
+    results = {name: task.result() if task in done else {**MISSING, "reason": "timeout"}
+               for name, task in tasks.items()}
     quotes = results.get(key, {})
     now = datetime.now(CN_TZ)
     phase = session_at(now)
@@ -281,7 +281,7 @@ def intraday_pulse(cache_dir, symbols, include_market_breadth, watch=False, *, s
         return phase in LIVE and session_at(stamp) in LIVE and 0 <= age <= limit
 
     def quote(symbol):
-        row = quotes.get(symbol, MISSING)
+        row = quotes.get(symbol, quotes if "error" in quotes else MISSING)
         return {**row, "fresh": (current(row, 20) and (row.get("price") or 0) > 0
                                    and (row.get("volume_lots") or 0) > 0)}
 

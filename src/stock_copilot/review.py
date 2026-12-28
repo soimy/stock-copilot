@@ -166,6 +166,7 @@ def decision_review(service, symbol="", limit=50):
     if days:
         try:
             panel = price_panel(sorted(symbols), days, adjustment=2)
+            result["price_sources"] = panel.attrs["price_sources"]
         except SymbolMismatch as exc:
             return {**result, "error": str(exc)}
         history = trade_history(days[0], days[-1], local=True)

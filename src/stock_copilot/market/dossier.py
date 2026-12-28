@@ -33,13 +33,13 @@ from filelock import FileLock
 from ..auth import save_private_json, workspace
 from ..config import iso_date, private_dir
 from .risk import (
-    BENCHMARK, SymbolMismatch, aligned_close, closed_days, daily_history, eastmoney_klines,
+    BENCHMARK, DailyUnavailable, SymbolMismatch, aligned_close, closed_days, daily_history, eastmoney_klines,
     eastmoney_secid, instrument_risk, is_etf, is_index,
 )
 from .session import CN_TZ, session_at, trading_days
 from .sources import (
     is_cooling, read_cache, record_success, record_transport_failure, save_cache,
-    tushare_enabled, tushare_query,
+    DEFAULT_COOLDOWN_SECONDS, failure_reason, tushare_enabled, tushare_query, tushare_token,
 )
 from .web_search import FinancialWebSearchService
 
@@ -48,6 +48,8 @@ warnings.filterwarnings("ignore", message=".*inplace.*")
 
 _LIVE_SESSIONS = {"OPEN_AUCTION", "PRE_CONTINUOUS", "MORNING", "AFTERNOON", "LATE_SESSION", "CLOSE_AUCTION"}
 _FINALIZED_SESSIONS = {"CLOSED", "NON_TRADING_DAY"}
+_FLOW_METHODS = {"sina": "r0_net_plus_r1_net", "eastmoney": "eastmoney_main_net",
+                 "tushare": "net_elg_plus_net_lg"}
 
 
 def normalize_code6(symbol_or_code: str) -> str:
@@ -499,6 +501,18 @@ def _fresh_quote(quote, now, ttl):
         return False
 
 
+def _flow_reusable(flow, now):
+    if not isinstance(flow, dict) or "is_fallback" not in flow:
+        return False
+    if not flow["is_fallback"]:
+        return True
+    try:
+        age = (now - datetime.fromisoformat(flow["fetched_at"])).total_seconds()
+        return 0 <= age < DEFAULT_COOLDOWN_SECONDS
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
 def _flow_current(flow, day):
     return (isinstance(flow, dict) and "error" not in flow and flow.get("as_of_date") == day
             and _safe_float(flow.get("today_main_net_inflow_wan")) is not None)
@@ -518,7 +532,7 @@ class MarketDossierService:
         now = now or datetime.now(CN_TZ)
         date_tag = f"{now:%Y%m%d}_{session_at(now)}"
         suffix = "_ws" if include_web_search else ""
-        return self.cache_dir / f"{symbol}_{date_tag}{suffix}_v3.json"
+        return self.cache_dir / f"{symbol}_{date_tag}{suffix}_v4.json"
 
     def _cold_cache_current(self, symbol, asset_type, packet):
         # A packet assembled near a component's expiry must not extend its lifetime.
@@ -556,7 +570,9 @@ class MarketDossierService:
             saved = read_cache(cache_file, ttl)
             stamp = saved.pop("_started_ns", None)
             if saved and isinstance(stamp, int) and 0 <= started - stamp <= ttl * 10**9:
-                if ((not live or _fresh_quote(saved.get("quote", {}), now, ttl))
+                cached_flow = saved.get("2_orderbook_and_capital_flow", {}).get("main_capital_flow", {})
+                if ((not cached_flow.get("is_fallback") or _flow_reusable(cached_flow, now))
+                        and (not live or _fresh_quote(saved.get("quote", {}), now, ttl))
                         and self._cold_cache_current(symbol, asset_type, cache_file)):
                     return clean_numbers(saved)
 
@@ -651,8 +667,10 @@ class MarketDossierService:
             df = daily_history(symbol, beg, use_cache=use_cache, cache_dir=self.cache_dir, now=now)
         except SymbolMismatch as exc:
             return {"error": str(exc)}
-        except Exception:
-            return {"error": "日线拉取失败或数据格式异常"}
+        except DailyUnavailable as exc:
+            return {"error": str(exc), "source_errors": exc.errors}
+        except Exception as exc:
+            return {"error": "日线拉取失败或数据格式异常", "reason": failure_reason(exc)}
 
         if df is None or df.empty:
             return {"error": "未获取到历史日线数据"}
@@ -774,6 +792,7 @@ class MarketDossierService:
             "latest_trade_date": str(df["日期"].iloc[-1]),
             "source": raw_daily.attrs.get("source"),
             "adjustment_basis": raw_daily.attrs.get("adjustment_basis"),
+            "source_errors": raw_daily.attrs.get("source_errors", {}),
             **({"incomplete": True} if raw_daily.attrs.get("incomplete") or csi is None
                or csi.attrs.get("incomplete") or csi.empty or not days
                or df["日期"].iloc[-1] != days[-1] or csi["日期"].iloc[-1] != days[-1] else {}),
@@ -913,36 +932,66 @@ class MarketDossierService:
         dates = closed_days(now)
         cutoff = dates[-1] if dates else None
         warm_path = self.cache_dir / f"warm_flow_{sym}.json"
-        if not force_refresh and phase == "CLOSED":
-            saved = read_cache(warm_path)
-            late = saved.get("late_session_30m")
-            if (saved.get("_started_ns") and _flow_current(saved.get("capital_flow"), day)
-                    and isinstance(late, dict) and late.get("status") == "complete" and late.get("date") == day):
-                return {"capital_flow": saved["capital_flow"], "late_session_30m": late}
+        saved = read_cache(warm_path) if phase == "CLOSED" else {}
+        previous = saved.get("capital_flow")
+        late = saved.get("late_session_30m")
+        prior = previous.get("source") if isinstance(previous, dict) else None
+        old_start = saved.get("_started_ns")
+        # Preserve a pre-upgrade closing observation before a fallback can replace it.
+        if (isinstance(prior, str) and prior in _FLOW_METHODS and "methodology" not in previous and isinstance(old_start, int)
+                and 0 < old_start <= started and _flow_current(previous, previous.get("as_of_date"))
+                and previous.get("as_of_date")):
+            archived = {**previous, "unit": "wan_cny", "methodology": _FLOW_METHODS[prior],
+                        "fetched_at": datetime.fromtimestamp(old_start / 1e9, CN_TZ).isoformat(timespec="seconds")}
+            save_cache(self.cache_dir / f"flow_{prior}_{sym}.json", archived, old_start)
+        if (not force_refresh and saved.get("_started_ns") and _flow_current(previous, day)
+                and _flow_reusable(previous, now) and isinstance(late, dict)
+                and late.get("status") == "complete" and late.get("date") == day):
+            return {"capital_flow": previous, "late_session_30m": late}
 
-        feeds = []
+        feeds, errors = [], {}
+        primary = "eastmoney"
         if sym.endswith((".SH", ".SZ", ".BJ")):
-            if not is_etf(sym) and not is_index(sym) and tushare_enabled():
-                feeds.append(_tushare_daily_flow)
-            if not is_cooling("eastmoney_push2his"):
-                feeds.append(_eastmoney_daily_flow)
-            feeds.append(_sina_daily_flow)
+            if not is_etf(sym) and not is_index(sym) and tushare_token():
+                primary = "tushare"
+                if is_cooling("tushare"):
+                    errors[primary] = "cooldown"
+                else:
+                    feeds.append((primary, _tushare_daily_flow))
+            if is_cooling("eastmoney_push2his"):
+                errors["eastmoney"] = "cooldown"
+            else:
+                feeds.append(("eastmoney", _eastmoney_daily_flow))
+            feeds.append(("sina", _sina_daily_flow))
         flow = {"error": "日度资金流缺失", "is_intraday_realtime": False}
-        for fetch in feeds:
+        for name, fetch in feeds:
             try:
                 candidate = fetch(sym)
                 stamp = candidate["as_of_date"]
                 if stamp > day or not _flow_current(candidate, stamp):
+                    errors[name] = "invalid_data"
                     continue
-                if fetch is _eastmoney_daily_flow:
+                if name == "eastmoney":
                     record_success("eastmoney_push2his")
                 if stamp > flow.get("as_of_date", ""):
-                    flow = candidate
+                    flow = {**candidate, "source": name, "unit": "wan_cny", "methodology": _FLOW_METHODS[name],
+                            "is_fallback": name != primary, "cross_source_comparable": False,
+                            "fetched_at": now.isoformat(timespec="seconds")}
                 if not cutoff or stamp >= cutoff:
                     break
+                errors[name] = "stale"
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
-                if fetch is _eastmoney_daily_flow:
+                errors[name] = failure_reason(exc)
+                if name == "eastmoney":
                     record_transport_failure("eastmoney_push2his", exc)
+
+        flow["source_errors"] = errors
+        if "source" in flow:
+            flow["source_changed"] = bool(prior and prior != flow["source"])
+            if flow["is_fallback"] or flow["source_changed"]:
+                flow["note"] = "仅供参考，资金流统计口径随来源变化，不宜跨源比较方向或累计。"
+            if phase == "CLOSED" and _flow_current(flow, day):
+                save_cache(self.cache_dir / f"flow_{flow['source']}_{sym}.json", flow, started)
 
         late = late_session(sym, now)
         result = {"capital_flow": flow, "late_session_30m": late}

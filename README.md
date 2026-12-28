@@ -232,7 +232,7 @@ stock-copilot watchlist run --interval 30
 
 - `dossier` 按 AKShare 本地交易日历判断交易阶段，超出范围显示 `CALENDAR_UNKNOWN`。连续交易和集合竞价期间整包最多复用 15 秒，其他已知阶段最多 30 分钟。查阅 `quote.as_of`、`latest_trade_date` 和资金流 `as_of_date`。跨阶段返回的结果带有 `session_changed`，报价过期时标记 `quote.fresh=false`。
 - `dossier --refresh` 与 MCP 的 `force_refresh_market=true` 会重新拉取报价、日线和基准、资金流、公告及新闻。6 小时内的完整基本面或 ETF 重仓仍可复用。增强搜索独立缓存，强制重搜用 `search --refresh`。
-- 尾盘指标仅在收盘后分时数据完整时产生。东财 15 分钟线不可用时尝试新浪当日分钟线，成交额占比用 `amount_share_of_day_pct`。历史资金流保留 `today_*` 字段，按 `source` 和实际日期解读。
+- 尾盘指标仅在收盘后分时数据完整时产生。东财 15 分钟线不可用时尝试新浪当日分钟线，成交额占比用 `amount_share_of_day_pct`。历史资金流保留 `today_*` 字段，按 `source`、`methodology` 和实际日期解读。若 `is_fallback` 或 `source_changed` 为真，仅作参考，避免跨源比较净额或判断方向反转。日线缺失原因可查 `source_errors`，组合风险和复盘按标的查看 `price_sources`。
 - `latest_net_profit_yi` 表示归母净利润，单位为亿元。银行毛利率留空。历史回填字段在 `degraded_fields` 标注原抓取时间，未取到时为 null。增强搜索优先用 DeepSeek 检索研报、财报和业绩。
 
 当前版本仍有几项已知限制。重复写入同一决策可能在 JSONL 镜像中产生重复行，同时按代码和关键词检索时请复核结果。

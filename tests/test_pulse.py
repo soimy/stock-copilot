@@ -146,3 +146,18 @@ def test_breadth_cards_and_legacy_table(monkeypatch):
                     '<td>上涨</td><td>10</td><td>下跌</td><td>12</td></tr>'
                     '<tr><td>涨停</td><td>3</td><td>跌停</td><td>4</td></tr></table>').encode()
     assert p.breadth() == expected
+
+
+@pytest.mark.parametrize("error,reason", [(TimeoutError(), "timeout"), (ValueError(), "invalid_data"),
+                                           (KeyError(), "missing_fields"), (ConnectionError(), "network")])
+def test_pulse_diagnoses_failed_sources(tmp_path, error, reason):
+    result = p.cached(tmp_path / "breadth.json", 60, "CLOSED", "2026-12-28", Mock(side_effect=error))
+    assert result["reason"] == reason and "error" in result
+
+
+def test_quote_inherits_batch_failure_reason(tmp_path, monkeypatch):
+    symbol = "600001.SH"
+    monkeypatch.setattr(p.MarketDossierService, "batch_quotes", Mock(side_effect=TimeoutError))
+    result = p.intraday_pulse(tmp_path, [symbol], False, sources={symbol: {"quote"}})
+    quote = result["instruments"][0]["quote"]
+    assert quote["reason"] == "timeout" and not quote["fresh"]
