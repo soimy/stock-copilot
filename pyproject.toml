@@ -10,6 +10,7 @@ dependencies = [
     "rich>=13.7.0",
     "mcp>=2.3.0,<3",
     "akshare>=1.14.0",
+    "beautifulsoup4>=4.12",
     "requests>=2.31",
     "pytdx>=1.72",
     "pandas>=2.2.0",

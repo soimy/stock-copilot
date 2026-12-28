@@ -772,6 +772,8 @@ class MarketDossierService:
         return {
             "name": str(df["股票名称"].iloc[-1]) if "股票名称" in df.columns else code,
             "latest_trade_date": str(df["日期"].iloc[-1]),
+            "source": raw_daily.attrs.get("source"),
+            "adjustment_basis": raw_daily.attrs.get("adjustment_basis"),
             **({"incomplete": True} if raw_daily.attrs.get("incomplete") or csi is None
                or csi.attrs.get("incomplete") or csi.empty or not days
                or df["日期"].iloc[-1] != days[-1] or csi["日期"].iloc[-1] != days[-1] else {}),

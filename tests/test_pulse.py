@@ -121,3 +121,28 @@ def test_prior_levels_rejects_wrong_security_suspension_and_short_history(monkey
     cached = tmp_path / "levels.json"
     result = p.cached(cached, 86400, "prior_v2", "2026-12-28", p.prior_levels, "510300.SH", "2026-12-28")
     assert "标的不匹配" in result["error"] and not cached.exists()
+
+
+def test_breadth_cards_and_legacy_table(monkeypatch):
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW
+    monkeypatch.setattr(p, "datetime", clock)
+    page = Mock()
+    monkeypatch.setattr(p.requests, "get", Mock(return_value=page))
+    counts = {"上涨": 10, "下跌": 12, "平盘": 1, "停牌": 2, "涨停": 3, "跌停": 4, "真实涨停": 1}
+    stamp = "2026-12-17 10:01:00"
+    cards = f'<div class="ma-meta-line">更新时间：{stamp}</div><div class="ma-kpi-sub">样本 25 家</div>'
+    cards += "".join(f'<div class="ma-metric-card"><span class="ma-metric-label">{k}</span>'
+                     f'<strong class="ma-metric-value is-up">{v}</strong></div>' for k, v in counts.items())
+    page.content = cards.encode()
+    expected = {"as_of": stamp, "up": 10, "down": 12, "limit_up": 3, "limit_down": 4}
+    assert p.breadth() == expected
+    for broken in (cards.replace("25 家", "26 家"), cards.replace("17 10", "16 10"),
+                   cards.replace("17 10", "17 11"), cards.replace(">涨停<", ">ST涨停<")):
+        page.content = broken.encode()
+        with pytest.raises(ValueError):
+            p.breadth()
+    page.content = (f'<div class="market-activity-time">{stamp}</div><table><tr>'
+                    '<td>上涨</td><td>10</td><td>下跌</td><td>12</td></tr>'
+                    '<tr><td>涨停</td><td>3</td><td>跌停</td><td>4</td></tr></table>').encode()
+    assert p.breadth() == expected

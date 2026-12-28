@@ -19,7 +19,7 @@ Stock-Copilot 默认以零额外 API Key 运行。东方财富 `push2.eastmoney.
 
 | 数据维度 | `TUSHARE_TOKEN` 已配置 | 默认（零密钥）主备顺序 | 备注 |
 | :--- | :--- | :--- | :--- |
-| **历史日线（前/后/不复权）** | `Tushare Pro` (`daily`/`fund_daily`/`index_daily` + `adj_factor`/`fund_adj`) → 东财 `push2his` → 腾讯 `newfqkline` | 东财 `push2his`（熔断则跳过） → 腾讯 `proxy.finance.qq.com/.../newfqkline/get` | 腾讯每次请求 640 根，向前翻页。仅指数允许用原始日线满足复权请求。港股不套用内地收盘缓存 |
+| **历史日线（前/后/不复权）** | `Tushare Pro` (`daily`/`fund_daily`/`index_daily` + `adj_factor`/`fund_adj`) → 东财 `push2his` → 腾讯 `newfqkline` | 东财 `push2his`（熔断则跳过） → 腾讯 `proxy.finance.qq.com/.../newfqkline/get` | 腾讯每次请求 640 根，向前翻页。指数允许原始日线。ETF 仅在独立核验无分红拆分后允许用原始日线满足前复权请求。港股不套用内地收盘缓存 |
 | **前 20 日高低点（`pulse`/`watch`）** | 同右 | 腾讯 `newfqkline`（24h 缓存） | 核验市场、代码、日期、价格与成交量，排除当日，前 20 个交易日缺一则不出高低点 |
 | **实时报价 / 五档 / ETF IOPV** | 同右 | 腾讯 `qt.gtimg.cn`（批量请求） | 单次批量拉取全部标的与指数 |
 | **尾盘 30m 异动** | 同右 | 东财 15m（熔断则跳过） → 新浪 1m（`quotes.sina.cn`） | `source` 字段标明 `eastmoney_15m` 或 `sina_1m` |
@@ -32,6 +32,9 @@ Stock-Copilot 默认以零额外 API Key 运行。东方财富 `push2.eastmoney.
 ---
 
 ### 数据口径
+
+- 腾讯缺少 `qfqday` 时，仅对代码与基金档案标题均指向 ETF 的标的，核对天天基金分红送配页。两张表须分别明确显示无分红、无拆分，且腾讯每根原始日线的事件字段均为空对象。任一校验失败时保留缺口。此路径不用于后复权。技术面、组合 `price_sources` 和盯盘高低点标明 `source=tencent`、`adjustment_basis=raw_no_actions`。日线缓存保留来源，按收盘日失效。
+- 市场广度读取乐咕乐股的涨跌概览卡片，兼容旧表格。核对当日时间、卡片样本总数与涨跌停家数，收盘后拒绝盘中快照。
 
 - 日线日期须严格递增且唯一。盘中仅保留上一收盘日及以前的数据。交易日历未知或港股缺少独立日历时排除当天，禁用收盘缓存。腾讯翻页去掉重叠日期，无法向前推进时报错。不复权日线在除权事件缺乏基准价时将涨跌幅留空。
 - Tushare 交易日与因子按日期匹配，因子须为有限正数。前复权用当日因子除以末日因子，后复权乘当日因子。指数跳过复权。日线成交额统一为元，腾讯万元乘 10,000，Tushare 千元乘 1,000。
