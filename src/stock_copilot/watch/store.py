@@ -332,6 +332,17 @@ def _record_scan(db, at, scanned, missing, duration):
     """, (at.date().isoformat(), scanned, missing, duration, duration, duration, at.isoformat()))
 
 
+@contextmanager
+def _commit(db):
+    with authorized_write() as verify, db:
+        db.execute("BEGIN IMMEDIATE")
+        workspace()
+        yield
+        # Waiting for a ledger lock or advancing a large batch can cross the deadline.
+        if verify:
+            verify()
+
+
 def scan():
     started = monotonic()
     with _db() as db:
@@ -343,9 +354,7 @@ def scan():
         for attempt in range(2):
             quotes = _collect(rows)
             recheck = {}
-            with authorized_write(), db:
-                db.execute("BEGIN IMMEDIATE")
-                workspace()
+            with _commit(db):
                 at = now()
                 session = session_at(at)
                 for row in rows:
@@ -419,9 +428,7 @@ def resolve(event_id, revision, result, rationale):
             if saved:
                 return saved
             quotes = _collect([row], result)
-            with authorized_write(), db:
-                db.execute("BEGIN IMMEDIATE")
-                workspace()
+            with _commit(db):
                 at = now()
                 _, saved = _review(db, event_id, revision, result, rationale, at)
                 if saved:

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {cpSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {cpSync,mkdtempSync,rmSync,writeFileSync,readdirSync,readFileSync,statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 
@@ -17,6 +17,7 @@ test("paired workspaces use shared schemas, requester OAuth and trusted prompts"
     cpSync(new URL(file,import.meta.url),join(dir,file),{recursive:true});
   const tools=["copilot_connection","copilot_get_daily_brief","copilot_get_intraday_pulse"].map(name=>({name,parameters:{type:"object"}}));
   tools[0].parameters.properties={action:{enum:["status","connect","connect_workspace","defer","disconnect","cancel"]}};
+  tools.push({name:"copilot_watch_automation",parameters:{properties:{action:{enum:["status","enable","disable"]}}}});
   writeFileSync(join(dir,"weixin-admin/workspace-tools.json"),JSON.stringify(tools));
   const plugin=(await import(join(dir,"weixin-admin/index.mjs"))).default;
   const mod=join(dir,"auth.mjs"),investorFile=join(dir,"investor.json");
@@ -94,12 +95,24 @@ test("paired workspaces use shared schemas, requester OAuth and trusted prompts"
       return Response.json({text:"已取消"});
     }
     if (url===origin+"/weixin") {
+      if (body.text==="开启盯盘" || body.text.startsWith("确认盯盘 ") || body.text==="取消盯盘") {
+        assert.equal(opts.headers["X-Stock-Access-SHA256"],hash("owner-token"));
+        if (body.text==="开启盯盘") return Response.json({text:"自动盯盘核对",watchAction:"c".repeat(32)});
+        if (body.text==="取消盯盘") return Response.json({text:"已取消申请"});
+        assert.equal(body.text,"确认盯盘 "+"c".repeat(32));
+        return Response.json({text:"委托已开启",watchGrant:"d".repeat(64),until:Math.ceil(Date.now()/1000)+600});
+      }
       if (body.text==="解绑") return Response.json({text:"核对断开",unlinkAction:"f".repeat(12)});
       confirmed=body.text==="确认解绑 "+"f".repeat(12);
       return Response.json({text:"已断开"});
     }
     assert.equal(url,server.url);
     assert.equal(opts.headers.Authorization,"Bearer owner-token");
+    if (body.params.name==="copilot_watch_automation")
+      return Response.json({result:{structuredContent:{state:"disabled",
+        host_action:body.params.arguments.action==="enable"?"watch_enable":null}}});
+    if (body.params.name==="copilot_status")
+      return Response.json({result:{structuredContent:{workspace_access:true,connected:true,mode:"server",environment:"weixin"}}});
     if (body.params.name===connection.name)
       return Response.json({result:{structuredContent:{state:"ready",host_action:"disconnect_workspace"}}});
     assert.deepEqual(body.params,{name:brief.name,arguments:args});
@@ -126,6 +139,23 @@ test("paired workspaces use shared schemas, requester OAuth and trusted prompts"
   assert.equal(await send("确认"),"已断开");
   assert.equal(confirmed,true);
   assert.equal(await send("确认"),undefined);
+  const watch=factory(host).at(-1);
+  assert.ok((await run(watch,{action:"enable",sender:"Owner"})).error);
+  assert.equal((await run(watch,{action:"enable"})).step,"watch");
+  assert.equal(prompts.at(-1).text,"自动盯盘核对");
+  assert.equal(await send("取消"),"已取消申请");
+  assert.deepEqual(await run(watch,{action:"enable"}),{state:"pending",step:"watch",interaction:"prompt_sent"});
+  assert.match(await send("确认盯盘 "+"c".repeat(32)),/原私聊/);
+  assert.match(await send("确认",{SenderId:"Bob"}),/无法验证/);
+  assert.match(await send("确认",{ReplyToId:"ref"}),/勿引用/);
+  assert.equal(await send("确认"),"委托已开启");
+  assert.equal(await send("确认"),undefined);
+  const jobs=investorFile+".watch";
+  const [filename]=readdirSync(jobs);
+  assert.equal(statSync(join(jobs,filename)).mode & 0o777,0o600);
+  const saved=readFileSync(join(jobs,filename),"utf8");
+  assert.deepEqual(JSON.parse(saved),{account,sender,name,token:"d".repeat(64),until:JSON.parse(saved).until});
+  assert.ok(!JSON.stringify(prompts).includes("d".repeat(64)));
   changed=true;
   assert.ok((await run(brief,args)).error);
   const count=fetch.mock.callCount();

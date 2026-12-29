@@ -20,6 +20,7 @@ from ..ledger_db import LedgerDatabase
 from ..sync.oauth import broker_auth
 from ..sync.tzzb_adapter import sync_portfolio
 from ..mcp_server import mcp
+from . import watch
 from .admission import Peer, WeixinSettings, digest
 from .mobile_ledger import (
     VERBS, MobileConfig, MobileLedger, broker_files, differences, ledger_status, may_enroll, renewal_baseline,
@@ -352,6 +353,8 @@ class Investor(Provider):
                 attempt = secrets.token_urlsafe(32)
                 db.execute("UPDATE consent SET browser=? WHERE actor=?", (digest(attempt), actor))
                 return {"connect": attempt}
+            if guided and verb in watch.VERBS:
+                return watch.consent(self, db, actor, proof, verb, ref)
             if guided and verb in {"核对变更", "确认变更", "取消变更"}:
                 session = self.ledgers[actor].session(db, proof)
                 if session and self.family_scopes(db, actor, session[1]) == ["workspace"]:
@@ -413,23 +416,29 @@ class Investor(Provider):
         except Exception:
             return {"text": "本次核对未完成，保留原快照。请重新核对账户。"}
 
-    def access_for(self, ws, actor, proof, *, deadline=None):
+    def access_for(self, ws, actor, proof, *, deadline=None, watch_version=None):
         service, settings = self, self.settings
         cache = service.root / "market-cache" / ws.user_id
         memory = service.root / "memory-users" / ws.user_id
 
         def state(db):
-            row = db.execute(
-                "SELECT family FROM grants JOIN applications USING(actor) "
-                "WHERE actor=? AND uid=? AND access=? AND status='approved' "
-                "AND expires>unixepoch() AND deadline>unixepoch()", (actor, ws.user_id, proof)).fetchone()
+            if watch_version:
+                row = watch.current(db, actor)
+                if not row or row["uid"] != ws.user_id or row["version"] != watch_version:
+                    return None
+            else:
+                row = db.execute(
+                    "SELECT family FROM grants JOIN applications USING(actor) "
+                    "WHERE actor=? AND uid=? AND access=? AND status='approved' "
+                    "AND expires>unixepoch() AND deadline>unixepoch()", (actor, ws.user_id, proof)).fetchone()
             if deadline and time.time() >= deadline:
                 return None
             if not row or service.workspace_for(ws.user_id) != ws or cache.is_symlink() or cache.parent.is_symlink():
                 return None
             connected = service.family_scopes(db, actor, row["family"]) == ["workspace"]
             if connected and (not safe_root(memory) or any((ws.root / f).is_symlink() for f in
-                    ("tzzb.json", "tzzb.lock", ws.db_path.name, "market_cache", "search_cache"))):
+                    ("tzzb.json", "tzzb.lock", ws.db_path.name, ws.db_path.name + "-wal", ws.db_path.name + "-shm",
+                     ws.db_path.name + "-journal", "market_cache", "search_cache"))):
                 return None
             return connected
 
@@ -444,9 +453,11 @@ class Investor(Provider):
         def write_guard():
             # Hold the authorization lock only over the local commit.
             with service.db() as db:
-                if not initial or state(db) != initial:
-                    raise AuthError("工作区连接已失效")
-                yield
+                def verify():
+                    if not initial or state(db) != initial:
+                        raise AuthError("工作区连接已失效")
+                verify()
+                yield verify
 
         connected = bool(initial)
 
@@ -471,17 +482,25 @@ class Investor(Provider):
                     "broker_available": ready or available, "broker_auth": auth,
                     "text": service.ledger_text("独立投资工作区已连接。" + ledger_status(ws, settings.mobile, auth))}
 
+        if watch_version:
+            if not connected:
+                raise AuthError("自动盯盘委托失效")
+            return ToolAccess(frozenset({"copilot_scan_watchlist", "copilot_get_watch_events"}),
+                              valid, dict, cache, None, write_guard,
+                              service.root / "connection-preferences" / (ws.user_id + ".json"))
         public = PUBLIC | {"copilot_status", "copilot_connection"}
         route = next(r for r in self.routes if r.actor == actor)
         key = digest(route.account_sha256 + route.sender_sha256)
         return ToolAccess(None if connected else public, valid, status, cache, memory if connected else None,
-                          write_guard, service.root / "connection-preferences" / (key + ".json"))
+                          write_guard, service.root / "connection-preferences" / (key + ".json"),
+                          (lambda: watch.status(service, actor)) if connected and settings.contacts else None)
 
 
 def create_investor_app(settings: InvestorSettings, port: int):
     service = Investor(settings, f"http://127.0.0.1:{port}")
     endpoints = [Route("/weixin", service.direct, methods=["POST"])]
     if settings.contacts:
+        endpoints.append(Route("/weixin/watch", watch.WatchHost(service).endpoint, methods=["POST"]))
         endpoints.append(Route("/weixin/contact", service.contact, methods=["POST"]))
         endpoints.append(Route("/weixin/public", service.public, methods=["POST"]))
     return oauth_app(service, mcp, endpoints, access_for=service.access_for)

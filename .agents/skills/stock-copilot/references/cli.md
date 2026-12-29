@@ -22,6 +22,7 @@
 | 一次持仓预警检查 | `copilot_get_alerts` | `watch --once` |
 | 只读预览盯盘计划 | `copilot_preview_watch_plan` | `watchlist preview --stdin` |
 | 创建或替换盯盘计划 | `copilot_put_watch_plan` | `watchlist put --stdin` |
+| 自动盯盘委托 | `copilot_watch_automation` | `watchlist automation status` |
 | 查询计划 | `copilot_list_watch_plans` | `watchlist list` |
 | 暂停、恢复或取消计划 | `copilot_control_watch_plan` | `watchlist pause --plan-id <编号> --revision 1` |
 | 扫描一次 | `copilot_scan_watchlist` | `watchlist run --once` |

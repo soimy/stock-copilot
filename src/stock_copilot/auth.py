@@ -151,6 +151,7 @@ class ToolAccess:
     memory_root: Path | None
     write_guard: Callable[[], AbstractContextManager]
     connection_preference: Path
+    watch_status: Callable[[], dict] | None = None
 
 
 tool_access: ContextVar[ToolAccess | None] = ContextVar("tool_access", default=None)

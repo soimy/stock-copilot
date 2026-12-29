@@ -100,6 +100,12 @@ export async function workspaceCall(ctx,pin,cfg,name,args) {
     {account:ctx.AccountId,sender:ctx.From,name,arguments:args},120000);
 }
 
+export function watchCall(job,pin,cfg,operation) {
+  const {origin,headers} = settings(pin,cfg);
+  return post(origin + "/weixin/watch", {...headers,Authorization:"Bearer " + job.token},
+    {account:job.account,sender:job.sender,operation},120000);
+}
+
 export async function investorReply(ctx, pin, cfg, purpose="workspace") {
   const {server,origin,redirectUrl,headers} = settings(pin,cfg);
   if (ctx.Body.length > 256) throw Error("Invalid command");
@@ -107,7 +113,8 @@ export async function investorReply(ctx, pin, cfg, purpose="workspace") {
     timestamp:Math.floor(ctx.Timestamp / 1000), text:ctx.Body.trim()};
   const bridge = {Authorization:"Bearer " + pin.secret};
   bridge["X-Stock-Guided"]="1";
-  const protectedCommand = ledgerCommand.test(command.text) || /^(?:核对变更$|取消变更$|确认变更 )/.test(command.text);
+  const protectedCommand = ledgerCommand.test(command.text) ||
+    /^(?:开启盯盘$|关闭盯盘$|取消盯盘$|确认盯盘 )/.test(command.text) || /^(?:核对变更$|取消变更$|确认变更 )/.test(command.text);
   const result = protectedCommand ? {} : await post(origin + "/weixin", bridge, command);
   if (result.text) return result;
   const {oauth,identity} = await requester(ctx,pin,server);

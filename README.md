@@ -75,6 +75,7 @@ CLI 依次检查本次命令的 `--personal`、环境变量、保存的登录。
 | `watch --once` | `copilot_get_alerts` | 扫描最近持仓的行情条件 |
 | `watchlist preview --stdin` | `copilot_preview_watch_plan` | 只读校验并预览执行范围 |
 | `watchlist put --stdin` | `copilot_put_watch_plan` | 按明确要求创建或替换多阶段计划 |
+| `watchlist automation [status/enable/disable]` | `copilot_watch_automation` | 查看委托或申请由可信宿主办理，未接入宿主时返回 unavailable |
 | `watchlist list [--plan-id ID]` | `copilot_list_watch_plans` | 检查阶段、行情时刻、回调故障和当日扫描统计 |
 | `watchlist pause/resume/cancel --plan-id ID --revision N` | `copilot_control_watch_plan` | 暂停、恢复或取消指定版本 |
 | `watchlist run --once` | `copilot_scan_watchlist` | 推进当前工作区所有生效计划一次 |

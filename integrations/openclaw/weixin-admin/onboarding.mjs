@@ -24,7 +24,7 @@ export function createOnboarding() {
       if (!live()) return retry;
       const connect = /^[a-f0-9]{8}$/.test(result.connectAction ?? "");
       const unlink = /^[a-f0-9]{12}$/.test(result.unlinkAction ?? "");
-      const prompt = unlink ? "unlink" : /^[a-f0-9]{24}$/.test(result.changeAction ?? "") ? "change" : null;
+      const prompt = /^[a-f0-9]{32}$/.test(result.watchAction ?? "") ? "watch" : unlink ? "unlink" : /^[a-f0-9]{24}$/.test(result.changeAction ?? "") ? "change" : null;
       if (connect || prompt || result.phone) {
         if (!await deliver(result.text, live) || !live()) {
           clear();
@@ -42,7 +42,7 @@ export function createOnboarding() {
     if (hostAction && hostAction !== "cancel") {
       if (current) return "接入或核对正在进行中，请先完成或取消。";
       const command = {connect_workspace:"投资接入",workspace_only:"投资接入",connect_broker:"授权账本",
-        disconnect_workspace:"解绑",review_accounts:"核对变更"}[hostAction];
+        disconnect_workspace:"解绑",review_accounts:"核对变更",watch_enable:"开启盯盘",watch_disable:"关闭盯盘"}[hostAction];
       if (!command) throw Error("Invalid interaction");
       const purpose = hostAction === "workspace_only" ? "workspace_only" : "workspace";
       set("busy", null, undefined, purpose);
@@ -57,7 +57,7 @@ export function createOnboarding() {
     if (body === "取消") {
       clear();
       if (!current) return "当前没有可取消的接入。";
-      const response = await request(current.step === "change" ? "取消变更" :
+      const response = await request(current.step === "watch" ? "取消盯盘" : current.step === "change" ? "取消变更" :
         ["connect","unlink"].includes(current.step) ? "取消连接" : "取消账本");
       return response.text ?? response;
     }
@@ -65,13 +65,13 @@ export function createOnboarding() {
     if (body === "确认") {
       if (!current?.action || ctx.Timestamp <= current.after) return "当前没有可确认的内容。请先查看最新消息。";
       const {step,action,purpose} = current;
-      const command = {unlink:"确认解绑 ", connect:"确认连接 ", card:"确认账本 ", change:"确认变更 "}[step] + action;
+      const command = {unlink:"确认解绑 ", connect:"确认连接 ", card:"确认账本 ", change:"确认变更 ", watch:"确认盯盘 "}[step] + action;
       set("busy", null, undefined, purpose);
       try {
         return await finish(await request(command, purpose), purpose);
       } catch {
         clear();
-        return "未能核实结果，请重新查询连接或账本状态。";
+        return step === "watch" ? "未能核实结果，请重新查询自动盯盘状态。" : "未能核实结果，请重新查询连接或账本状态。";
       }
     }
     if (current?.action) return "请核对上一条消息，单独回复「确认」或「取消」。";

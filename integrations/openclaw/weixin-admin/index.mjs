@@ -10,7 +10,7 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 // Pasted browser URLs must never be forwarded to the model or a bridge.
 const sensitiveUrl = /(?:\/broker\/oauth\/callback|\/open\?ticket=|[?&#](?:access_token|refresh_token|code_verifier|state)=)/iu;
 const approvalText = /核对词|(?:通过|拒绝|停用|撤回|申请号)[\s:：「“]*[a-f0-9]{12}|[a-f0-9]{12}[^a-f0-9]+[a-f0-9]{8}/iu;
-const sensitiveText = /(?:核对授权|确认账本|账户不符|确认解绑|确认连接)[\s:：「“]*[0-9a-f]{4,}|同花顺 · 快照|项持仓 · 券商更新|^(?:核对授权|确认账本|账户不符|确认解绑|确认连接)/iu;
+const sensitiveText = /(?:核对授权|确认账本|账户不符|确认解绑|确认连接|确认盯盘)[\s:：「“]*[0-9a-f]{4,}|同花顺 · 快照|项持仓 · 券商更新|^(?:核对授权|确认账本|账户不符|确认解绑|确认连接)/iu;
 const sensitive = text => approvalText.test(text) || sensitiveText.test(text) || /核对演练|演练核对/u.test(text);
 const enabled = new Set(["管理员接入", "管理员状态", "待处理", "如何邀请"]);
 // Keep approval codes out of chat even if the user mistypes the reference or spacing.
@@ -46,7 +46,7 @@ export default {
         !ctx.ReplyToBody && !ctx.ReplyToQuoteText && !ctx.ReplyToIsQuote &&
         !ctx.ForwardedFrom && event.sendPolicy === "allow";
       const ordinary = !drill && !enabled.has(body) && !reserved.test(body);
-      const internal = /^(?:确认记忆|确认分析|确认变更|取消变更)\s+[a-f0-9]{8}/u.test(body);
+      const internal = /^(?:确认记忆|确认分析|确认变更|取消变更|确认盯盘)\s+[a-f0-9]{8}/u.test(body);
       const reply = text => {
         const queuedFinal = event.sendPolicy === "allow" && host.dispatcher.sendFinalReply({text});
         return {handled: true, queuedFinal, counts: host.dispatcher.getQueuedCounts()};

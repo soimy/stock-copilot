@@ -495,6 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
                               ("resolve", "回传复核结果")):
         command = plans.add_parser(action, help=help_text)
         command.add_argument("--stdin", required=True, action="store_true", help="从标准输入读取 JSON")
+    automation = plans.add_parser("automation", help="查看自动盯盘状态或请求宿主办理委托")
+    automation.add_argument("action", nargs="?", default="status", choices=("status", "enable", "disable"))
     plans.add_parser("list", help="查看计划和最近扫描情况").add_argument("--plan-id")
     for action, help_text in (("pause", "暂停"), ("resume", "从头恢复"), ("cancel", "取消")):
         control = plans.add_parser(action, help=help_text + "指定版本的计划")
@@ -650,6 +652,8 @@ def run_watchlist(cred: Credentials, args: argparse.Namespace) -> int:
         except TypeError as exc:
             raise ValueError(f"盯盘参数不匹配，{exc}") from None
         result = invoke(tool, **params)
+    elif action == "automation":
+        result = invoke(api.copilot_watch_automation, action=args.action)
     elif action == "list":
         result = invoke(api.copilot_list_watch_plans, plan_id=args.plan_id)
     elif action == "events":

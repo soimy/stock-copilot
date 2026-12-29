@@ -1,13 +1,14 @@
 // Tool definitions come from the same registry as CLI and MCP. Proofs stay in the host.
 import {readFileSync} from "node:fs";
 import {acceptedContact, investorReply, workspaceCall} from "./investor.mjs";
+import {saveWatch} from "./watch.mjs";
 import {createOnboarding} from "./onboarding.mjs";
 
 const channel = "openclaw-weixin";
 const response = data => ({content:[{type:"text",text:JSON.stringify(data)}],details:{}});
 const unavailable = () => response({error:"当前私聊的投资工具不可用，请核对连接状态。"});
 const brokerSteps = new Set(["connect","phone","sync","card","undelivered"]);
-const actions = {connect:["connect_workspace","connect_broker"],connect_workspace:["connect_workspace"],
+const actions = {enable:["watch_enable"],disable:["watch_disable"],connect:["connect_workspace","connect_broker"],connect_workspace:["connect_workspace"],
   disconnect:["disconnect_workspace"],review_accounts:["review_accounts"]};
 
 function allowed(cfg, account) {
@@ -40,7 +41,12 @@ export function registerWorkspace(api, readFile) {
     }
     const request = async (Body,purpose) => {
       const reply = await investorReply({...ctx,Body},pin,await check(),purpose);
-      await check();
+      const cfg = await check();
+      if (reply.watchGrant) {
+        if (ctx.Body.trim() !== "确认" || !Body.startsWith("确认盯盘 ")) throw Error("Unexpected grant");
+        await saveWatch(api.pluginConfig.investorFile,ctx,pin,cfg,reply);
+        return {text:reply.text};
+      }
       return reply;
     };
     const deliver = async (text,live) => {
@@ -81,21 +87,22 @@ export function registerWorkspace(api, readFile) {
       try {
         const ctx = {AccountId:account,From:sender,Provider:channel,MessageSidFull:crypto.randomUUID(),
           Timestamp:Date.now(),Body:""};
-        const connection = tool.name === "copilot_connection";
+        const automation = tool.name === "copilot_watch_automation";
+        const connection = automation || tool.name === "copilot_connection";
         const action = connection ? args.action ?? "status" : undefined;
         if (connection && (Object.keys(args).some(k=>k!=="action") ||
             !tool.parameters.properties.action.enum.includes(action))) return unavailable();
         const flow = await interaction(ctx,()=>host.getRuntimeConfig?.(),()=>host.assertInvocationCurrent?.(),
           action === "connect" || action === "connect_workspace");
         const pending = flow.pending();
-        if (connection && pending && !["cancel","defer"].includes(action))
+        if (connection && pending && !["cancel","defer"].includes(action) && !(automation && action === "status"))
           return response({state:"pending",step:pending,host_action:null});
         const data = await workspaceCall(ctx,flow.pin,host.getRuntimeConfig(),tool.name,args);
         await flow.check();
         if (action === "defer" || action === "cancel") {
           const ledger = brokerSteps.has(pending);
           const remote = !pending && ["waiting_for_broker","checking","confirm_accounts"].includes(data.state);
-          if (ledger || remote || (action === "cancel" && ["change","unlink"].includes(pending))) {
+          if (ledger || remote || (action === "cancel" && ["change","unlink","watch"].includes(pending))) {
             const text = await flow.run(remote ? "cancel_broker" : "cancel", data);
             return response({...data,host_action:null,interaction:"cancel_requested",text});
           }

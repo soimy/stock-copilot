@@ -311,11 +311,27 @@ def copilot_put_watch_plan(
 
 
 @mcp.tool(description=(
+    "查看工作区自动盯盘委托。仅按用户明确要求用 enable 或 disable 申请开启或关闭，由原私聊本人确认。"
+    "授权不代表正在扫描。另查 copilot_list_watch_plans 的实际扫描、行情时效和通知故障。"
+))
+def copilot_watch_automation(action: Literal["status", "enable", "disable"] = "status") -> dict[str, Any]:
+    workspace()
+    access = tool_access.get()
+    if not access or not access.watch_status:
+        return {"state": "unavailable", "host_action": None, "scheduler": "unknown",
+                "notifications": "unavailable", "review": "unavailable"}
+    result = access.watch_status()
+    request = action == ("disable" if result["state"] == "enabled" else "enable")
+    return {**result, "host_action": "watch_" + action if request else None}
+
+
+@mcp.tool(description=(
+    "active 仅表示计划启用。分别报告 automation 委托、宿主、通知与复核能力，实际扫描和行情时间。"
     "按需筛选盯盘计划，查看阶段、检查次数、最近缺失时间与字段、最长连续缺失次数及待复核事件。"
     "scan_stats 汇总整个工作区北京时间当日的轮次、耗时、缺失率、首次扫描和扣除午休的最大间隔秒数。"
 ))
 def copilot_list_watch_plans(plan_id: str | None = None) -> dict[str, Any]:
-    return _watch_call(watch.plans, plan_id)
+    return {**_watch_call(watch.plans, plan_id), "automation": copilot_watch_automation()}
 
 
 @mcp.tool(description="按授权暂停、恢复或取消指定版本。暂停会关闭未处理事件并停止该计划的防守，需持续防守时先核实独立风险计划。恢复从初始阶段开始。")
