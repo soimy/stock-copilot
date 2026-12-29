@@ -106,11 +106,11 @@ export function watchBinding(pin,cfg) {
     headers["X-Stock-Transport"]])).digest("hex");
 }
 
-export function watchCall(job,pin,cfg,operation) {
+export function watchCall(job,pin,cfg,operation,args={}) {
   if (watchBinding(pin,cfg) !== job.binding) throw Error("Watch route changed");
   const {origin,headers} = settings(pin,cfg);
   return post(origin + "/weixin/watch", {...headers,Authorization:"Bearer " + job.token},
-    {account:job.account,sender:job.sender,operation},120000);
+    {...args,account:job.account,sender:job.sender,operation},120000);
 }
 
 export async function investorReply(ctx, pin, cfg, purpose="workspace") {

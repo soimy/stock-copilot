@@ -263,3 +263,123 @@ def test_scan_failures_busy_calendar_and_recovery(linked, monkeypatch):
     p.now = p.now.replace(year=2099)
     assert job(p.client, token, "scan").json()["skipped"] == "CALENDAR_UNKNOWN"
     assert call(p, TOOL)["scan_error"] == "calendar_unknown" and len(seen) == 2
+
+
+def background(p, token, operation, **params):
+    if operation == "poll":
+        params.setdefault("notifications", True)
+    result = job(p.client, token, operation, **params)
+    assert result.is_success, (operation, result.status_code)
+    return result.json()
+
+
+def risk(p):
+    call(p, "copilot_put_watch_plan", request_id=str(uuid4()), plan=example())
+    event, = call(p, "copilot_scan_watchlist")["events"]
+    assert event["reason"] == "risk"
+    return event["event_id"]
+
+
+def test_contiguous_cursor_concurrent_claims_and_crash_recovery(linked):
+    p = linked
+    old = risk(p)
+    token = enable(p)
+    first, second = risk(p), risk(p)
+
+    def run(op, **args):
+        return background(p, token, op, **args)
+
+    expected = [{"kind":"notify.requested", "event_id":e} for e in [first, second]]
+    assert run("poll")["jobs"] == expected and run("claim", event_id=old) == {}
+    with ThreadPoolExecutor(2) as pool:
+        decisions = list(pool.map(lambda _: run("claim", event_id=first), range(2)))
+    assert decisions.count({"attempt":1}) == decisions.count({}) == 1
+    assert run("dispatch", event_id=first, attempt=1)["event"]["active"]
+    assert run("dispatch", event_id=first, attempt=1) == {}
+    assert run("receipt", event_id=first, attempt=1, outcome="not_sent")["recorded"]
+    assert not run("receipt", event_id=first, attempt=1, outcome="accepted")["recorded"]
+    assert run("poll")["jobs"] == expected[1:]
+    assert run("claim", event_id=second) == {"attempt":1}
+    assert run("dispatch", event_id=second, attempt=1)["event"]["reason"] == "risk"
+    assert run("receipt", event_id=second, attempt=1, outcome="accepted")["recorded"]
+    assert len(run("events")["events"]) == 2  # Second accepted while first is still pending.
+    p.now += timedelta(seconds=15)
+    assert run("poll")["jobs"] == expected[:1]
+    assert run("claim", event_id=first) == {"attempt":2}
+    assert run("dispatch", event_id=first, attempt=2)["event"]["event_id"] == first
+    # Lost receipt after a possible send. A new host must not send again.
+    assert not run("poll")["jobs"] and not run("claim", event_id=first)
+    status = call(p, TOOL)
+    assert status["notifications"] == "available"
+    assert status["delivery"]["channel_accepted"] == status["delivery"]["unverified"] == 1
+    assert status["delivery"]["phone_received"] is status["delivery"]["read"] is None
+    p.now += timedelta(seconds=120)
+    assert not run("poll")["jobs"] and not run("events")["events"]
+    assert call(p, TOOL)["delivery"]["unverified"] == 1
+
+
+@pytest.mark.parametrize("invalidate", ["pause", "replace", "expire", "revoke"])
+def test_delivery_gate_rechecks_plan_and_consent(linked, invalidate):
+    p = linked
+    token = enable(p)
+    plan = example()
+    plan["guards"][0]["to"] = "cooldown"
+    pid = call(p, "copilot_put_watch_plan", request_id="active", plan=plan)["plan_id"]
+    event, = call(p, "copilot_scan_watchlist")["events"]
+    event_id = event["event_id"]
+    assert background(p, token, "poll")["jobs"]
+    if invalidate == "expire":
+        p.now += timedelta(seconds=110)
+    assert background(p, token, "claim", event_id=event_id) == {"attempt":1}
+    if invalidate == "pause":
+        call(p, "copilot_control_watch_plan", plan_id=pid, revision=1, action="pause")
+    elif invalidate == "replace":
+        call(p, "copilot_put_watch_plan", request_id="new", plan_id=pid, revision=1, plan=example())
+    elif invalidate == "expire":
+        p.now += timedelta(seconds=10)
+    else:
+        assert job(p.client, token, "revoke").is_success
+        assert job(p.client, token, "dispatch", event_id=event_id, attempt=1).status_code == 403
+        assert not background(p, enable(p), "poll")["jobs"]
+        return
+    assert not background(p, token, "dispatch", event_id=event_id, attempt=1)
+    counts = call(p, TOOL)["delivery"]
+    assert counts["expired" if invalidate == "expire" else "withdrawn"] == 1
+    assert not background(p, token, "poll")["jobs"]
+
+
+def test_inbox_pages_and_external_resolutions(linked):
+    p = linked
+    token = enable(p)
+    call(p, "copilot_put_watch_plan", request_id="review", plan=dict(example(), initial="review"))
+    from stock_copilot.openclaw import watch_delivery
+    from stock_copilot import mcp_server
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store.market, "fetch", lambda needs: {s:quote(p.now) for s in needs})
+        event, = call(p, "copilot_scan_watchlist")["events"]
+        result = call(p, "copilot_resolve_watch_review", event_id=event["event_id"], revision=1,
+                      result="CONFIRMED", rationale="synthetic")
+        alert, = result["events"]
+        original = mcp_server.copilot_get_watch_events
+        patch.setattr(watch_delivery.tools, "copilot_get_watch_events", lambda after: original(after=after, limit=1))
+        assert background(p, token, "poll")["jobs"] == [{"kind":"notify.requested", "event_id":alert["event_id"]}]
+    assert background(p, token, "claim", event_id=alert["event_id"]) == {"attempt":1}
+    p.now += timedelta(seconds=31)
+    assert background(p, token, "poll")["jobs"]
+    assert not background(p, token, "dispatch", event_id=alert["event_id"], attempt=1)
+    assert background(p, token, "claim", event_id=alert["event_id"]) == {"attempt":2}
+
+
+def test_channel_outage_and_expiry_remain_visible(linked):
+    p = linked
+    token = enable(p)
+    risk(p)
+    assert background(p, token, "poll", notifications=False)["jobs"]
+    status = call(p, TOOL)
+    assert status["notifications"] == "unavailable" and status["delivery"]["pending"] == 1
+    risk(p)
+    p.now += timedelta(seconds=120)
+    assert background(p, token, "poll")["jobs"] == []
+    status = call(p, TOOL)
+    assert status["notifications"] == "available" and status["delivery"]["expired"] == 2
+    assert status["delivery"]["withdrawn"] == 0

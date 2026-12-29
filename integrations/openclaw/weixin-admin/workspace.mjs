@@ -1,7 +1,7 @@
 // Tool definitions come from the same registry as CLI and MCP. Proofs stay in the host.
 import {readFileSync} from "node:fs";
 import {acceptedContact, investorReply, workspaceCall} from "./investor.mjs";
-import {registerWatch, saveWatch} from "./watch.mjs";
+import {registerWatch, retireWatch, saveWatch} from "./watch.mjs";
 import {createOnboarding} from "./onboarding.mjs";
 
 const channel = "openclaw-weixin";
@@ -42,6 +42,7 @@ export function registerWorkspace(api, readFile) {
     }
     const request = async (Body,purpose) => {
       const reply = await investorReply({...ctx,Body},pin,await check(),purpose);
+      if (reply.retiredWatch) retireWatch(api.pluginConfig.investorFile,reply.retiredWatch);
       const cfg = await check();
       if (reply.watchGrant) {
         if (ctx.Body.trim() !== "确认" || !Body.startsWith("确认盯盘 ")) throw Error("Unexpected grant");

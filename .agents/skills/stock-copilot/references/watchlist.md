@@ -6,7 +6,7 @@
 
 用户明确要求开启或关闭整个工作区自动盯盘时，用 `copilot_watch_automation({"action":"enable"})` 或 `copilot_watch_automation({"action":"disable"})` 申请，等待原私聊本人单独确认。包括后续启用的计划。状态查询用 `copilot_watch_automation({})`，到期、解绑或关闭后需要重新确认。仅保存计划、接入账本、连接工作区都不会开启后台。
 
-回答“在盯吗”时查 `copilot_list_watch_plans`。逐项报告计划是否启用、`automation` 委托与期限、调度是否在线、今日 `scan_stats` 次数及最后检查、各计划最近完整扫描 `last_scan`、行情 `as_of` 与缺失、通知和复核能力及故障。`scheduler=online` 表示宿主最近 45 秒请求过调度，`last_background_scan` 是最近实际后台检查。核对 `session` 与 `scan_error`，午休和无有效计划可以空转。仅 `active`、只有一次手动扫描或授权但宿主离线均不能声称持续运行。无送达证据不能说手机已收到。
+回答“在盯吗”时查 `copilot_list_watch_plans`。逐项报告计划是否启用、`automation` 委托与期限、调度是否在线、今日 `scan_stats` 次数及最后检查、各计划最近完整扫描 `last_scan`、行情 `as_of` 与缺失、通知和复核能力及故障。`scheduler=online` 表示宿主最近 45 秒请求过调度，`last_background_scan` 是最近实际后台检查。核对 `session` 与 `scan_error`，午休和无有效计划可以空转。仅 `active`、只有一次手动扫描或授权但宿主离线均不能声称持续运行。核对 `automation.delivery` 中待发、到期、撤回、重试、失败和待核实计数。`channel_accepted` 仅表示渠道受理，手机送达和已读未知。
 
 创建或替换调用 `copilot_put_watch_plan`，查看和管理用 `copilot_list_watch_plans`、`copilot_control_watch_plan`。核实宿主已启动 `watchlist run` 或定时调用 `copilot_scan_watchlist`，无法确认扫描器在运行时，说明仅保存了计划，不能承诺自动盯盘或推送。按游标用 `copilot_get_watch_events` 补取，按工作区和事件 ID 去重，跳过失效事件。
 

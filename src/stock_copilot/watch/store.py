@@ -446,3 +446,25 @@ def resolve(event_id, revision, result, rationale):
             webhook.schedule()
             return response
         raise WatchError("盯盘状态已更新，请重试复核")
+
+
+def active_event(event_id):
+    """Revalidate the current plan at handoff, including a final transition's notification."""
+    with _db() as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT * FROM watch_events WHERE event_id=?", (event_id,)).fetchone()
+        at = now()
+        if not row:
+            return None
+        event = _read_event(row, at)
+        state = _snapshot(_get(db, row["plan_id"]))
+        progress = state["progress"]
+        if (not event["active"] or event["revision"] != state["revision"]
+                or not datetime.fromisoformat(event["occurred_at"]) <= at < datetime.fromisoformat(state["plan"]["valid_until"])
+                or session_at(at) not in LIVE):
+            return None
+        if event["type"] == "notify.requested" and progress["status"] in ("active", "completed"):
+            return event
+        if (event["type"] == "review.requested" and progress["status"] == "active"
+                and progress["pending"] == event_id):
+            return event

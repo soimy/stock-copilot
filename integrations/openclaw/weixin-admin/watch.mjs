@@ -2,6 +2,7 @@
 import {createHash, randomUUID} from "node:crypto";
 import {lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync} from "node:fs";
 import {isAbsolute, join} from "node:path";
+import {pollWatch} from "./watch-delivery.mjs";
 import {acceptedContact, watchCall, watchBinding} from "./investor.mjs";
 
 function watchDirectory(file) {
@@ -11,6 +12,12 @@ function watchDirectory(file) {
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
     throw Error("Private watch directory required");
   return dir;
+}
+
+export function retireWatch(file, version) {
+  if (!/^[a-f0-9]{64}$/.test(version)) throw Error("Invalid watch version");
+  try { unlinkSync(join(watchDirectory(file),version)); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
 }
 
 export async function saveWatch(file, ctx, pin, cfg, result) {
@@ -37,18 +44,19 @@ export function registerWatch(api, readFile, allowed) {
   if (!file || !isAbsolute(file)) return;
 
   function forget(path) {
-    try { unlinkSync(path); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    try { unlinkSync(path); return true; } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
 
-  async function processJob(path, version, live) {
+  async function processJob(path, version, live, operation, failed) {
     const info = lstatSync(path);
     if (!info.isFile() || info.uid !== process.getuid() || info.mode & 0o077 || info.size > 2048) return;
     const job = JSON.parse(readFileSync(path,"utf8"));
     if (!/^[a-f0-9]{64}$/.test(job.token) || createHash("sha256").update(job.token).digest("hex") !== version ||
         !Number.isSafeInteger(job.until)) return;
     const {account,sender,name} = job;
-    const current = () => live() && Date.now() < job.until*1000;
-    if (!current()) return forget(path);
+    if (Date.now() >= job.until*1000) return forget(path);
+    const current = () => live() && Date.now() < job.until*1000 &&
+      lstatSync(path,{throwIfNoEntry:false})?.ino === info.ino;
 
     async function route() {
       const settings = readFile();
@@ -68,7 +76,7 @@ export function registerWatch(api, readFile, allowed) {
           target?.agentId !== "stock-copilot" || target.accountId !== account || target.channel !== channel ||
           target.sessionKey !== session || !binding || binding !== job.binding) {
         // A lost pairing must not start again when the same account returns.
-        forget(path);
+        if (!forget(path)) throw Error("Retired watch binding");
         const secret = name === "stock-workspace" ? settings.secret :
           settings.contacts?.channels?.find(c=>c.name===name)?.secret;
         await watchCall(job,{...settings,secret,name},cfg,"revoke");
@@ -77,8 +85,11 @@ export function registerWatch(api, readFile, allowed) {
       return {pin,cfg};
     }
     try {
-      const {pin,cfg} = await route();
-      if (current()) await watchCall(job,pin,cfg,"scan");
+      if (operation === "poll") await pollWatch(api,job,route,current,failed);
+      else {
+        const {pin,cfg} = await route();
+        if (current()) await watchCall(job,pin,cfg,"scan");
+      }
     } catch (error) {
       if (error.status === 403) forget(path);
       else throw error;
@@ -97,9 +108,13 @@ export function registerWatch(api, readFile, allowed) {
         try {
           const dir = watchDirectory(file);
           for (const version of readdirSync(dir)) {
-            if (!/^[a-f0-9]{64}$/.test(version) || running.has(version)) continue;
-            running.add(version);
-            void processJob(join(dir,version),version,live).catch(failed).finally(()=>running.delete(version));
+            if (!/^[a-f0-9]{64}$/.test(version)) continue;
+            for (const operation of ["scan","poll"]) {
+              const key = version+operation;
+              if (running.has(key)) continue;
+              running.add(key);
+              void processJob(join(dir,version),version,live,operation,failed).catch(failed).finally(()=>running.delete(key));
+            }
           }
         } catch { failed(); }
       };

@@ -371,7 +371,10 @@ class Investor(Provider):
                 db.execute("UPDATE consent SET confirmed=1 WHERE actor=?", (actor,))
                 return {"callback": self.callback_url(db, grant)}
             if verb in {"取消连接", "解绑", "确认解绑"}:
+                active = watch.current(db, actor) if guided and self.settings.contacts and verb == "确认解绑" else None
                 kind, _, text = self.approved(db, row, verb, ref.strip(), now)
+                if kind == "unlink" and active:
+                    return {"text": text, "unlinked": True, "retiredWatch": active["version"]}
                 if guided and kind == "unlink_prompt":
                     return {"text": "将断开整个工作区连接，保留账本及记忆。同花顺授权由你在官方页面管理。"
                             "请在两分钟内回复「确认」或「取消」。", "unlinkAction": text.split()[-1]}

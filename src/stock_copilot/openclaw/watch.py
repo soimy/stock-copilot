@@ -3,9 +3,10 @@
 import secrets
 import time
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from filelock import FileLock, Timeout
+from pydantic import Field, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
@@ -14,6 +15,7 @@ from ..auth import AuthError, bind_workspace
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
 from ..watch import store
+from . import watch_delivery as delivery
 from .admission import digest
 from .weixin import Source
 
@@ -61,7 +63,7 @@ def status(service, actor):
                 "last_attempt": stamp(run["attempted"]) if run else None,
                 "last_background_scan": run["checked_at"] if run else None,
                 "scan_error": run["error"] if run else None,
-                "notifications": "unavailable", "review": "unavailable"}
+                **delivery.status(db, row["version"] if row else None, state == "enabled", now)}
 
 
 def revoke(db, actor):
@@ -113,7 +115,7 @@ def consent(service, db, actor, proof, verb, ref):
         return EXPIRED
     revoke(db, actor)
     if not enabling:
-        return {"text": "已关闭自动盯盘，保留计划与历史。"}
+        return {"text": "已关闭自动盯盘，保留计划与历史。", "retiredWatch": active["version"]}
     token = secrets.token_hex(32)
     db.execute("INSERT INTO watch_grants VALUES(?,?,?,?,?,?,NULL,?)",
                (digest(token), actor, ws.user_id, family, SCOPE, deadline, saved["latest_cursor"]))
@@ -125,11 +127,15 @@ class Job(Source):
     operation: Literal["scan", "events", "revoke"]
 
 
+_REQUEST = TypeAdapter(Annotated[Job | delivery.Poll | delivery.Claim | delivery.Dispatch | delivery.Receipt,
+                                 Field(discriminator="operation")])
+
+
 class WatchHost:
     def __init__(self, service):
         self.service = service
         with service.db() as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + delivery.SCHEMA)
 
     async def endpoint(self, request):
         headers = request.headers
@@ -140,7 +146,7 @@ class WatchHost:
             return JSONResponse({}, 401)
         route = next((r for r in self.service.routes if r.transport_sha256 == digest(transport[0])), None)
         try:
-            job = Job.model_validate_json(await request.body())
+            job = _REQUEST.validate_json(await request.body())
         except ValueError:
             return JSONResponse({}, 400)
         if not route or route.account_sha256 != digest(job.account) or route.sender_sha256 != digest(job.sender):
@@ -175,8 +181,16 @@ class WatchHost:
         with bind_workspace(lambda: ws, access=access):
             if job.operation == "scan":
                 result = self.scan(ws, version, check)
-            else:
+            elif job.operation == "events":
                 result = tools.copilot_get_watch_events(after=grant["cursor"])
+            elif job.operation == "poll":
+                result = delivery.poll(service, check, job)
+            else:
+                with service.db() as db:
+                    check(db)
+                    operation = {"claim": delivery.claim, "dispatch": delivery.dispatch, "receipt": delivery.receipt}
+                    result = operation[job.operation](db, version, job)
+                    check(db)
         if not access.valid():
             raise AuthError("委托已撤销")
         return result
