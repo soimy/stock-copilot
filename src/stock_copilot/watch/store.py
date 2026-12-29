@@ -392,6 +392,7 @@ def scan():
                                       (e["cursor"],)).fetchone()]
         webhook.schedule()
         return {"events": emitted, "session": session, "scanned": scanned,
+                "checked_at": last_checked_at.isoformat() if last_checked_at else None,
                 "duration_ms": duration, "missing_plans": missing,
                 "conflicts": len(conflicts), "latest_cursor": _latest(db)}
 

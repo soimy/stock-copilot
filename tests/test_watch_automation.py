@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -162,3 +163,103 @@ def test_expiry_after_final_check_rolls_back_ledger(linked, monkeypatch):
     assert not call(p, "copilot_get_watch_events")["events"]
     plan, = call(p, "copilot_list_watch_plans")["plans"]
     assert plan["status"] == "active" and plan["scan_count"] == 0
+
+
+def test_single_manual_scan_is_not_continuous_and_resume_after_lunch(linked, monkeypatch):
+    p = linked
+    p.now = START.replace(day=29, hour=11, minute=18, second=35)
+    history = []
+
+    def fetch(needs):
+        history.append(needs)
+        return {s: quote(p.now, 12) for s in needs}
+
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    for i in range(4):
+        plan = dict(example(), valid_until="2026-12-30T14:57:00+08:00")
+        if i >= 2:
+            plan["states"] = {"seek":{"transitions":[{"when":{"lt":["quote.price", 8]}, "to":"done",
+                                                       "notify":"risk"}]}, "done":{"terminal":True}}
+        call(p, "copilot_put_watch_plan", request_id=str(i), plan=plan)
+    assert call(p, "copilot_scan_watchlist")["scanned"] == 4
+    p.now = p.now.replace(hour=12, minute=36, second=0)
+    first = call(p, "copilot_list_watch_plans")
+    assert all(r["status"] == "active" and not r["missing"] for r in first["plans"])
+    assert first["scan_stats"]["rounds"] == 1 and first["scan_stats"]["missing_checks"] == 0
+    assert first["scan_stats"]["last_scan_at"] == "2026-12-29T11:18:35+08:00"
+    assert first["automation"]["state"] == "disabled" and first["automation"]["scheduler"] == "offline"
+    card = guided(p, "开启盯盘")
+    assert card["text"].count("含复核") == 2
+    token = guided(p, "确认盯盘 " + card["watchAction"])["watchGrant"]
+    assert job(p.client, token, "scan").json()["skipped"] == "LUNCH_BREAK"
+    idle = call(p, TOOL)
+    assert idle["scheduler"] == "online" and not idle["last_background_scan"] and len(history) == 1
+    p.now = p.now.replace(hour=13, minute=0)
+    assert call(p, TOOL)["scheduler"] == "offline"
+    assert job(p.client, token, "scan").json()["scanned"] == 4
+    assert job(p.client, token, "scan").json()["skipped"] == "interval"
+    assert call(p, TOOL)["last_background_scan"] == p.now.isoformat()
+    assert call(p, "copilot_list_watch_plans")["scan_stats"]["rounds"] == 2
+    p.now = p.now.replace(day=30, hour=10)
+    assert job(p.client, token, "scan").json()["scanned"] == 4
+    assert call(p, "copilot_list_watch_plans")["scan_stats"]["rounds"] == 1
+    assert len(history) == 3
+
+
+def test_background_hundred_quiet_rounds_no_broker_or_model(linked, monkeypatch):
+    from stock_copilot import mcp_server
+    p = linked
+    token = enable(p)
+    assert job(p.client, token, "scan").json()["scanned"] == 0
+    for i in range(2):
+        call(p, "copilot_put_watch_plan", request_id=str(i), plan=example())
+    calls = []
+
+    def fetch(needs):
+        calls.append(needs)
+        return {s: quote(p.now, 12) for s in needs}
+
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    monkeypatch.setattr(mcp_server, "copilot_sync_portfolio", lambda *_: pytest.fail("broker sync"))
+    for _ in range(100):
+        p.now += timedelta(seconds=15)
+        assert job(p.client, token, "scan").json()["events"] == []
+    assert calls == [{"600001.SH":{"quote.price"}}] * 100
+    assert call(p, "copilot_list_watch_plans")["scan_stats"]["rounds"] == 100
+    assert not job(p.client, token).json()["events"] and not p.calls
+
+
+def test_scan_failures_busy_calendar_and_recovery(linked, monkeypatch):
+    p = linked
+    plan = call(p, "copilot_put_watch_plan", request_id="first", plan=example())
+    token = enable(p)
+
+    def offline(needs):
+        assert job(p.client, token, "scan").json()["skipped"] == "busy"
+        raise OSError("synthetic failure")
+
+    monkeypatch.setattr(store.market, "fetch", offline)
+    assert job(p.client, token, "scan").status_code == 503
+    assert call(p, TOOL)["scan_error"] == "scan_failed"
+    p.now += timedelta(seconds=15)
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s:{} for s in needs})
+    assert job(p.client, token, "scan").json()["missing_plans"] == 1
+    data = call(p, "copilot_list_watch_plans")
+    assert data["plans"][0]["last_scan"] is None and data["automation"]["scan_error"] == "market_missing"
+    seen = []
+
+    def conflict(needs):
+        if not seen:
+            call(p, "copilot_put_watch_plan", request_id="edit", plan=example(), plan_id=plan["plan_id"], revision=1)
+        seen.append(needs)
+        return {s:quote(p.now, 12) for s in needs}
+
+    p.now += timedelta(seconds=15)
+    monkeypatch.setattr(store.market, "fetch", conflict)
+    assert job(p.client, token, "scan").json()["scanned"] == 1
+    assert len(seen) == 2 and not call(p, TOOL)["scan_error"]
+    p.now = p.now.replace(hour=15)
+    assert job(p.client, token, "scan").json()["skipped"] == "CLOSED"
+    p.now = p.now.replace(year=2099)
+    assert job(p.client, token, "scan").json()["skipped"] == "CALENDAR_UNKNOWN"
+    assert call(p, TOOL)["scan_error"] == "calendar_unknown" and len(seen) == 2

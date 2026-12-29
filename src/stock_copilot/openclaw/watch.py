@@ -5,12 +5,14 @@ import time
 from datetime import datetime
 from typing import Literal
 
+from filelock import FileLock, Timeout
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from .. import mcp_server as tools
 from ..auth import AuthError, bind_workspace
-from ..market.session import CN_TZ
+from ..market.pulse import LIVE
+from ..market.session import CN_TZ, session_at
 from ..watch import store
 from .admission import digest
 from .weixin import Source
@@ -21,6 +23,8 @@ CREATE TABLE IF NOT EXISTS watch_grants(
     version TEXT PRIMARY KEY, actor TEXT NOT NULL, uid TEXT NOT NULL, family TEXT NOT NULL,
     scope TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER, cursor INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS current_watch ON watch_grants(actor) WHERE revoked IS NULL;
+CREATE TABLE IF NOT EXISTS watch_runtime(
+    version TEXT PRIMARY KEY, attempted REAL NOT NULL, checked_at TEXT, error TEXT);
 """
 EXPIRED = {"text": "盯盘确认已失效或计划有变，请重新核对。"}
 VERBS = {"开启盯盘", "关闭盯盘", "确认盯盘", "取消盯盘"}
@@ -49,8 +53,15 @@ def status(service, actor):
                              (actor,)).fetchone()
             if row and row["revoked"] is None:
                 state = "expired" if row["expires"] <= time.time() else "revoked"
+        run = row and db.execute("SELECT * FROM watch_runtime WHERE version=?", (row["version"],)).fetchone()
+        now = store.now()
+        online = state == "enabled" and run and 0 <= now.timestamp() - run["attempted"] <= 45
         return {"state": state, "expires_at": stamp(row["expires"]) if row else None,
-                "scheduler": "offline", "notifications": "unavailable", "review": "unavailable"}
+                "scheduler": "online" if online else "offline", "session": session_at(now),
+                "last_attempt": stamp(run["attempted"]) if run else None,
+                "last_background_scan": run["checked_at"] if run else None,
+                "scan_error": run["error"] if run else None,
+                "notifications": "unavailable", "review": "unavailable"}
 
 
 def revoke(db, actor):
@@ -163,9 +174,44 @@ class WatchHost:
             raise AuthError("委托不可用")
         with bind_workspace(lambda: ws, access=access):
             if job.operation == "scan":
-                result = tools.copilot_scan_watchlist()
+                result = self.scan(ws, version, check)
             else:
                 result = tools.copilot_get_watch_events(after=grant["cursor"])
         if not access.valid():
             raise AuthError("委托已撤销")
         return result
+
+    def scan(self, ws, version, check):
+        # A second gateway or a retry after a lost response must not double-sample.
+        lock = FileLock(self.service.root / f"watch-{ws.user_id}.lock")
+        try:
+            lock.acquire(timeout=0)
+        except Timeout:
+            return {"skipped": "busy"}
+        try:
+            with self.service.db() as db:
+                check(db)
+                now = store.now()
+                if not db.execute("""INSERT INTO watch_runtime(version,attempted,error) VALUES(?,?,'in_progress')
+                        ON CONFLICT(version) DO UPDATE SET attempted=excluded.attempted,error='in_progress'
+                        WHERE excluded.attempted-attempted>=12""", (version, now.timestamp())).rowcount:
+                    return {"skipped": "interval"}
+            result = {}
+            error = "scan_failed"
+            try:
+                phase = session_at(now)
+                if phase not in LIVE:
+                    error = "calendar_unknown" if phase == "CALENDAR_UNKNOWN" else None
+                    return {"skipped": phase}
+                result = tools.copilot_scan_watchlist()
+                if "error" not in result:
+                    error = ("conflict" if result["conflicts"] else
+                             "market_missing" if result["missing_plans"] else None)
+                return result
+            finally:
+                with self.service.db() as db:
+                    check(db)
+                    db.execute("""UPDATE watch_runtime SET error=?,checked_at=COALESCE(?,checked_at)
+                                  WHERE version=?""", (error, result.get("checked_at"), version))
+        finally:
+            lock.release()

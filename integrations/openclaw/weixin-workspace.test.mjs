@@ -41,7 +41,7 @@ test("paired workspaces use shared schemas, requester OAuth and trusted prompts"
     bindings:[{type:"route",agentId:"stock-copilot",match:{channel,accountId:account}}],
     mcp:{servers:{[name]:server,"stock-workspace-1":{...server,headers:{"X-Stock-Transport":"t".repeat(40)}}}}};
   let factory,allowed=[],changed=false,confirmed=false;
-  plugin.register({pluginConfig:config,on(n,fn){hooks[n]=fn;},registerTool(fn,opts){
+  plugin.register({pluginConfig:config,registerService(s){assert.equal(s.id,"stock-watch");},on(n,fn){hooks[n]=fn;},registerTool(fn,opts){
     factory=fn;
     assert.deepEqual(opts.names,tools.map(t=>t.name));
   },runtime:{channel:{pairing:{readAllowFromStore:()=>allowed},outbound:{loadAdapter:()=>({
@@ -154,7 +154,9 @@ test("paired workspaces use shared schemas, requester OAuth and trusted prompts"
   const [filename]=readdirSync(jobs);
   assert.equal(statSync(join(jobs,filename)).mode & 0o777,0o600);
   const saved=readFileSync(join(jobs,filename),"utf8");
-  assert.deepEqual(JSON.parse(saved),{account,sender,name,token:"d".repeat(64),until:JSON.parse(saved).until});
+  const {binding,until,...job}=JSON.parse(saved);
+  assert.match(binding,/^[a-f0-9]{64}$/);
+  assert.deepEqual(job,{account,sender,name,token:"d".repeat(64)});
   assert.ok(!JSON.stringify(prompts).includes("d".repeat(64)));
   changed=true;
   assert.ok((await run(brief,args)).error);

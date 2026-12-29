@@ -1,7 +1,7 @@
 // Tool definitions come from the same registry as CLI and MCP. Proofs stay in the host.
 import {readFileSync} from "node:fs";
 import {acceptedContact, investorReply, workspaceCall} from "./investor.mjs";
-import {saveWatch} from "./watch.mjs";
+import {registerWatch, saveWatch} from "./watch.mjs";
 import {createOnboarding} from "./onboarding.mjs";
 
 const channel = "openclaw-weixin";
@@ -22,6 +22,7 @@ function allowed(cfg, account) {
 export function registerWorkspace(api, readFile) {
   const registry = JSON.parse(readFileSync(new URL("./workspace-tools.json", import.meta.url),"utf8"));
   const onboard = createOnboarding();
+  registerWatch(api,readFile,allowed);
 
   async function interaction(ctx, config, current, enroll=false) {
     async function resolve(create) {

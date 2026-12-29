@@ -100,7 +100,14 @@ export async function workspaceCall(ctx,pin,cfg,name,args) {
     {account:ctx.AccountId,sender:ctx.From,name,arguments:args},120000);
 }
 
+export function watchBinding(pin,cfg) {
+  const {origin,headers,redirectUrl} = settings(pin,cfg);
+  return createHash("sha256").update(JSON.stringify([origin,redirectUrl,pin.name,pin.secret,
+    headers["X-Stock-Transport"]])).digest("hex");
+}
+
 export function watchCall(job,pin,cfg,operation) {
+  if (watchBinding(pin,cfg) !== job.binding) throw Error("Watch route changed");
   const {origin,headers} = settings(pin,cfg);
   return post(origin + "/weixin/watch", {...headers,Authorization:"Bearer " + job.token},
     {account:job.account,sender:job.sender,operation},120000);
