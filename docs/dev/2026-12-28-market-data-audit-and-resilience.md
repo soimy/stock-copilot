@@ -1,7 +1,7 @@
 # 2026-12-28 行情数据源审计报告、付费评估与 P0/P1 落地进展
 
 > 日期：2026-12-28
-> 关联规格：[行情数据源、多源降级与分层缓存策略](../specs/2026-12-28-market-data-resilience.md)
+> 关联规格：[行情数据源、多源降级与分层缓存策略](2026-12-28-market-data-resilience.md)
 
 ---
 
@@ -63,23 +63,23 @@
 ## 4. 本次已落地进展（P0 + P1 + `TUSHARE_TOKEN`）
 
 ### 新增与变更文件
-- 新增 [src/stock_copilot/market/sources.py](../../../src/stock_copilot/market/sources.py)：
+- 新增 [src/stock_copilot/market/sources.py](../../src/stock_copilot/market/sources.py)：
   - 线程安全熔断器（`is_cooling` / `record_success` / `record_failure` / `trip` / `reset_breakers`，默认连续 2 次失败冷却 180s）。
   - 审查后改为按 `secid` 直连东财，行情请求单独设超时。已移除 `efinance` 及其全局补丁，项目直接声明 `requests` 并更新锁文件。
   - `tushare_token()` / `tushare_enabled()` / `tushare_query()`：纯 `requests.post` 接入 `https://api.tushare.pro`（无新增 SDK 依赖），支持按需从 `.env` 热加载 `TUSHARE_TOKEN`。
-- 修改 [src/stock_copilot/market/risk.py](../../../src/stock_copilot/market/risk.py)：
+- 修改 [src/stock_copilot/market/risk.py](../../src/stock_copilot/market/risk.py)：
   - `daily_history()` 路由：`Tushare Pro`（配置 `TUSHARE_TOKEN` 时优先，覆盖 `daily`/`fund_daily`/`index_daily` + `adj_factor`/`fund_adj`）→ 东财 `push2his`（受熔断保护）→ 腾讯 `newfqkline`（校验 `qt[0]`/`qt[2]`、支持 `qfq`/`hfq`/不复权、超 640 交易日向前翻页）。
   - 盘后日线缓存 `market_cache/daily/<symbol>_adj<n>.json`：在请求发起前锁定 `session_at`（防止 14:59 在途未收盘价误写为收盘缓存），`dossier`/`risk`/`review` 共享复用。
-- 修改 [src/stock_copilot/market/dossier.py](../../../src/stock_copilot/market/dossier.py)：
+- 修改 [src/stock_copilot/market/dossier.py](../../src/stock_copilot/market/dossier.py)：
   - 日度资金流：`Tushare moneyflow`（配置 Token 且为个股时）→ 东财 `push2his` → 新浪 `MoneyFlow`（覆盖个股与 ETF，标明 `source`）。
   - 尾盘 30m：复用 `eastmoney_push2his` 冷却，熔断期内直接走 `sina_1m`。
   - 个股基本面：`Tushare stock_basic + fina_indicator + income`（配置 Token 时）→ 东财 `push2` → 东财 F10（`emweb.securities.eastmoney.com`）→ `base_<symbol>.json` 历史兜底；ETF 跳过冗余 `push2` 调用。
   - 冷热分层缓存：盘中整包缓存上限 15s（盘后 1800s）；盘后 `warm_flow_*.json` 当日复用；完整基本面/ETF 十大重仓 `cold_fund_*.json` 24h 缓存（`force_refresh` 时 6h 内复用且始终叠加实时估值/IOPV）；公告与新闻 `cold_news_*.json` 30m 缓存。
-- 修改 [src/stock_copilot/market/pulse.py](../../../src/stock_copilot/market/pulse.py)：
+- 修改 [src/stock_copilot/market/pulse.py](../../src/stock_copilot/market/pulse.py)：
   - `prior_levels` 切到腾讯 `newfqkline`，修复北交所与 ETF 小数精度问题。
   - 东财盘中资金流加入独立冷却 `eastmoney_push2_flow`。
-- 修改 [.env.example](../../../.env.example)、[README.md](../../../README.md)、[docs/dev/README.md](../README.md)，新增规格 [docs/dev/specs/2026-12-28-market-data-resilience.md](../specs/2026-12-28-market-data-resilience.md)。
-- 测试与隔离：[tests/conftest.py](../../../tests/conftest.py)（隔离 `TUSHARE_TOKEN` 并重置熔断器）、[tests/test_risk_review.py](../../../tests/test_risk_review.py)、[tests/test_market_quality.py](../../../tests/test_market_quality.py)、[tests/test_pulse.py](../../../tests/test_pulse.py)。
+- 修改 [.env.example](../../.env.example)、[README.md](../../README.md)、[开发文档索引](2026-12-23-index.md)，新增规格 [docs/dev/2026-12-28-market-data-resilience.md](2026-12-28-market-data-resilience.md)。
+- 测试与隔离：[tests/conftest.py](../../tests/conftest.py)（隔离 `TUSHARE_TOKEN` 并重置熔断器）、[tests/test_risk_review.py](../../tests/test_risk_review.py)、[tests/test_market_quality.py](../../tests/test_market_quality.py)、[tests/test_pulse.py](../../tests/test_pulse.py)。
 
 ---
 
@@ -94,10 +94,10 @@
 
 ### 审查修复与复验
 
-- 日线响应和因子先验证券身份，再验日期、价格及因子有效性。错配经 [risk.py](../../../src/stock_copilot/market/risk.py) 和 [review.py](../../../src/stock_copilot/review.py) 传回调用方。腾讯复权请求缺少对应序列时仅指数可用原始日线。跳过无效价格时保留交易日缺口。
+- 日线响应和因子先验证券身份，再验日期、价格及因子有效性。错配经 [risk.py](../../src/stock_copilot/market/risk.py) 和 [review.py](../../src/stock_copilot/review.py) 传回调用方。腾讯复权请求缺少对应序列时仅指数可用原始日线。跳过无效价格时保留交易日缺口。
 - 使用请求起始阶段和真实末日校验盘后数据。日线、尾盘及资金流迟到时继续尝试备源。跨交易阶段、过期报价、基本面核心字段缺失、新闻部分失败均不写整包。分层缓存使用工作区内文件锁及原子替换，较早发起的慢响应不能覆盖更新结果。
 - 归母净利润统一取 `income.n_income_attr_p` 或 `PARENTNETPROFIT`，按同报告期匹配并转换为亿元。公告与媒体新闻独立重试。CLI 和 MCP 刷新说明已同步。
-- [数据源测试](../../../tests/test_market_sources.py) 覆盖热加载、权限与认证错误隔离、在途响应、异常返回和熔断恢复。[行情测试](../../../tests/test_market_quality.py) 与 [风险复盘测试](../../../tests/test_risk_review.py) 覆盖收盘边界、缓存有效期、并发覆盖和两名 HTTP 用户隔离。
+- [数据源测试](../../tests/test_market_sources.py) 覆盖热加载、权限与认证错误隔离、在途响应、异常返回和熔断恢复。[行情测试](../../tests/test_market_quality.py) 与 [风险复盘测试](../../tests/test_risk_review.py) 覆盖收盘边界、缓存有效期、并发覆盖和两名 HTTP 用户隔离。
 - 在临时工作区用合成数据对比本地 CLI、远程 CLI、stdio MCP 和 HTTP MCP。`dossier`、`risk`、`review`、`pulse` 的结构化结果一致。
 - 本机独立虚拟环境执行 `uv sync --locked --offline` 和 `uv run --locked pytest -q`，**323 项全部通过**，包含 `test_oauth_loopback_and_registration`。该用例单独复跑也通过。
 - 真实付费令牌的账户权限与线上报文仍未实测。东财 `push2` 和 `push2his` 的可用性仍取决于上游。市场广度备源、跨年交易日历自动更新、F10 缺少 `board_code` 的展示优化仍列为后续项。

@@ -1,17 +1,21 @@
 """Workspace-scoped plan progress and transactional event history."""
 
 import json
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from secrets import token_hex
 from time import monotonic
 
-from ..auth import workspace
+from ..auth import authorized_write, workspace
 from ..ledger_db import LedgerDatabase
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
 from . import engine, market, webhook
 from .rules import RESULTS, fields, validate_plan
+
+# Recheck the reviewer's local evidence after collecting quotes and locking the ledger.
+review_check = ContextVar("review_check", default=None)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_plans(
@@ -72,7 +76,7 @@ def _text(value):
 
 @contextmanager
 def _db():
-    with closing(LedgerDatabase()._connect()) as db:
+    with LedgerDatabase()._connect() as db:
         db.executescript(_SCHEMA)
         yield db
 
@@ -105,7 +109,7 @@ def _latest(db):
 
 
 def plans(plan_id=None):
-    with _db() as db, db:
+    with _db() as db:
         db.execute("BEGIN")
         rows = [_get(db, plan_id)] if plan_id is not None else db.execute("SELECT * FROM watch_plans")
         items = [_view(r["plan_id"], r["revision"], json.loads(r["plan"]), json.loads(r["progress"]))
@@ -182,7 +186,7 @@ def put(request_id, plan, plan_id=None, revision=None):
         raise WatchError("替换计划须同时指定计划 ID 和版本")
     plan = _validated(plan)
     payload = _json([plan_id, revision, plan])
-    with _db() as db, db:
+    with authorized_write(), _db() as db:
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute("SELECT * FROM watch_requests WHERE request_id=?", (request_id,)).fetchone()
         if previous:
@@ -214,7 +218,7 @@ def put(request_id, plan, plan_id=None, revision=None):
 def control(plan_id, revision, action):
     if type(revision) is not int or action not in ("pause", "resume", "cancel"):
         raise WatchError("无效的计划操作或版本")
-    with _db() as db, db:
+    with authorized_write(), _db() as db:
         db.execute("BEGIN IMMEDIATE")
         row = _get(db, plan_id, revision)
         plan, p = json.loads(row["plan"]), json.loads(row["progress"])
@@ -332,6 +336,17 @@ def _record_scan(db, at, scanned, missing, duration):
     """, (at.date().isoformat(), scanned, missing, duration, duration, duration, at.isoformat()))
 
 
+@contextmanager
+def _commit(db):
+    with authorized_write() as verify, db:
+        db.execute("BEGIN IMMEDIATE")
+        workspace()
+        yield
+        # Waiting for a ledger lock or advancing a large batch can cross the deadline.
+        if verify:
+            verify()
+
+
 def scan():
     started = monotonic()
     with _db() as db:
@@ -343,9 +358,7 @@ def scan():
         for attempt in range(2):
             quotes = _collect(rows)
             recheck = {}
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                workspace()
+            with _commit(db):
                 at = now()
                 session = session_at(at)
                 for row in rows:
@@ -383,6 +396,7 @@ def scan():
                                       (e["cursor"],)).fetchone()]
         webhook.schedule()
         return {"events": emitted, "session": session, "scanned": scanned,
+                "checked_at": last_checked_at.isoformat() if last_checked_at else None,
                 "duration_ms": duration, "missing_plans": missing,
                 "conflicts": len(conflicts), "latest_cursor": _latest(db)}
 
@@ -419,9 +433,10 @@ def resolve(event_id, revision, result, rationale):
             if saved:
                 return saved
             quotes = _collect([row], result)
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                workspace()
+            with _commit(db):
+                check = review_check.get()
+                if check and not check():
+                    result, rationale = "INSUFFICIENT_DATA", "复核期间持仓快照或时效发生变化"
                 at = now()
                 _, saved = _review(db, event_id, revision, result, rationale, at)
                 if saved:
@@ -438,3 +453,25 @@ def resolve(event_id, revision, result, rationale):
             webhook.schedule()
             return response
         raise WatchError("盯盘状态已更新，请重试复核")
+
+
+def active_event(event_id):
+    """Revalidate the current plan at handoff, including a final transition's notification."""
+    with _db() as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT * FROM watch_events WHERE event_id=?", (event_id,)).fetchone()
+        at = now()
+        if not row:
+            return None
+        event = _read_event(row, at)
+        state = _snapshot(_get(db, row["plan_id"]))
+        progress = state["progress"]
+        if (not event["active"] or event["revision"] != state["revision"]
+                or not datetime.fromisoformat(event["occurred_at"]) <= at < datetime.fromisoformat(state["plan"]["valid_until"])
+                or session_at(at) not in LIVE):
+            return None
+        if event["type"] == "notify.requested" and progress["status"] in ("active", "completed"):
+            return event
+        if (event["type"] == "review.requested" and progress["status"] == "active"
+                and progress["pending"] == event_id):
+            return event

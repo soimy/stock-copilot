@@ -521,12 +521,16 @@ def _flow_current(flow, day):
 class MarketDossierService:
     """Fetches and caches 4D market intelligence packets for stocks and ETFs."""
 
-    def __init__(self, cache_ttl_seconds: int = 1800):
-        self.cache_dir = private_dir(workspace().root) / "market_cache"
-        self.cache_dir.mkdir(exist_ok=True)
+    def __init__(self, cache_ttl_seconds: int = 1800, *, public_cache_dir: Path | None = None):
+        if public_cache_dir is None:
+            self.cache_dir = private_dir(workspace().root) / "market_cache"
+            self.cache_dir.mkdir(exist_ok=True)
+            self.web_search = FinancialWebSearchService()
+        else:
+            self.cache_dir = private_dir(public_cache_dir)
+            self.web_search = None
         self.cache_ttl_seconds = cache_ttl_seconds
         self._csi300_cache: tuple[str, pd.DataFrame] | None = None
-        self.web_search = FinancialWebSearchService()
 
     def _cache_path(self, symbol: str, include_web_search: bool = False, *, now=None) -> Path:
         now = now or datetime.now(CN_TZ)
@@ -557,6 +561,8 @@ class MarketDossierService:
         include_web_search: bool = False,
     ) -> dict[str, Any]:
         """Collect complete 4D intelligence packet for a single stock or ETF."""
+        if include_web_search and self.web_search is None:
+            raise ValueError("公开行情不使用个人搜索服务")
         started = time.time_ns()
         now = datetime.now(CN_TZ)
         symbol = canonical_symbol(symbol_or_code)

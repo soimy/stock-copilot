@@ -10,7 +10,7 @@ import pytest
 from stock_copilot.market import pulse
 from stock_copilot.market.session import CN_TZ
 
-WATCH_SPEC = Path(__file__).parents[1] / "docs/dev/specs/2026-12-21-watch-plan-design.md"
+WATCH_SPEC = Path(__file__).parents[1] / "docs/dev/2026-12-21-watch-plan-design.md"
 START = datetime(2026, 12, 21, 10, 1, 10, tzinfo=CN_TZ)
 
 

@@ -69,7 +69,7 @@ def feed(monkeypatch):
             raise state["batch"]
         return state["batch"].model_copy(deep=True)
 
-    monkeypatch.setattr(adapter, "access_token", lambda: "fixture")
+    monkeypatch.setattr(adapter, "access_token", lambda: ("fixture", False))
     monkeypatch.setattr(adapter, "_fetch", fetch)
     return state
 

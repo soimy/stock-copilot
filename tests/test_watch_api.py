@@ -65,6 +65,16 @@ def test_preview_exposes_direct_alert_scope_without_enabling(command, remote, sd
 
 
 @pytest.mark.parametrize("remote", [False, True])
+def test_automation_needs_trusted_host(command, remote, sdk_remote, monkeypatch):
+    if remote:
+        monkeypatch.setenv("STOCK_COPILOT_API_KEY", KeyStore().issue()["api_key"])
+        monkeypatch.setenv("STOCK_COPILOT_SERVER", "http://127.0.0.1:8000/mcp")
+    status = command("automation")
+    assert status["state"] == "unavailable" and status["host_action"] is None
+    assert status == command("list")["automation"] == command("automation", "enable") == command("automation", "disable")
+
+
+@pytest.mark.parametrize("remote", [False, True])
 def test_cli_lifecycle_and_review(command, remote, sdk_remote, monkeypatch):
     if remote:
         monkeypatch.setenv("STOCK_COPILOT_API_KEY", KeyStore().issue()["api_key"])
@@ -119,6 +129,10 @@ def test_stdio_sdk_rejects_overrides_and_shares_personal_workspace(monkeypatch, 
             assert (await session.call_tool("copilot_preview_watch_plan", {"plan": "{}"})).is_error
             result = await session.call_tool("copilot_list_watch_plans", {})
             assert result.structured_content["plans"] == [created]
+            automation = await session.call_tool("copilot_watch_automation", {"action":"enable"})
+            assert automation.structured_content == result.structured_content["automation"]
+            assert automation.structured_content["state"] == "unavailable"
+            assert (await session.call_tool("copilot_watch_automation", {"token":"other"})).is_error
             for key in ("user_id", "workspace", "webhook_url", "key"):
                 assert (await session.call_tool("copilot_scan_watchlist", {key: "x"})).is_error
             invalid = dict(plan_id=created["plan_id"], revision=True, action="pause")

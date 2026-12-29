@@ -1,4 +1,4 @@
-# 行情数据源、多源降级与分层缓存策略
+# 2026-12-28 行情数据源、多源降级与分层缓存策略
 
 > 适用模块：`src/stock_copilot/market/{sources,risk,dossier,pulse}.py`
 
