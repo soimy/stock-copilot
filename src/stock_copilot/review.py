@@ -9,7 +9,7 @@ from math import comb
 import numpy as np
 
 from .market.dossier import canonical_symbol
-from .market.risk import BENCHMARK, closed_days, drawdown, pct, price_panel
+from .market.risk import BENCHMARK, SymbolMismatch, closed_days, drawdown, pct, price_panel
 from .market.session import CN_TZ
 from .sync.tzzb_adapter import trade_history
 
@@ -164,7 +164,11 @@ def decision_review(service, symbol="", limit=50):
         raise ValueError("涉及标的超过 100 个，请缩小记录数或限定代码")
     days = days[first:]
     if days:
-        panel = price_panel(sorted(symbols), days, adjustment=2)
+        try:
+            panel = price_panel(sorted(symbols), days, adjustment=2)
+            result["price_sources"] = panel.attrs["price_sources"]
+        except SymbolMismatch as exc:
+            return {**result, "error": str(exc)}
         history = trade_history(days[0], days[-1], local=True)
         snapshots = set(history["snapshot_dates"])
         observed = defaultdict(list)

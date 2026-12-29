@@ -115,7 +115,6 @@ class CopilotContextService:
             conn.execute("BEGIN")
             report = self.db.sync_status(conn)
             target_date = snapshot_date or report["latest_snapshot_date"]
-            freshness = position_freshness(report, target_date, conn=conn)
             if not target_date:
                 return {
                     **report,
@@ -133,6 +132,17 @@ class CopilotContextService:
                 """,
                 (target_date,),
             ).fetchall()
+
+            if target_date != report["latest_snapshot_date"]:
+                report = {
+                    "status": "complete",
+                    "stale": False,
+                    "latest_snapshot_date": report["latest_snapshot_date"],
+                    "last_attempt_at": report["last_attempt_at"],
+                    "last_success_at": report["last_success_at"],
+                    **self.db.snapshot_diagnostics(acc_rows),
+                }
+            freshness = position_freshness(report, target_date, conn=conn)
 
             pos_rows = conn.execute(
                 """
@@ -167,15 +177,6 @@ class CopilotContextService:
                 "last_broker_sync_at": {},
                 "issues": [],
                 "stale": False,
-            }
-        if target_date != report["latest_snapshot_date"]:
-            report = {
-                "status": "complete",
-                "stale": False,
-                "latest_snapshot_date": report["latest_snapshot_date"],
-                "last_attempt_at": report["last_attempt_at"],
-                "last_success_at": report["last_success_at"],
-                **self.db.snapshot_diagnostics(acc_rows),
             }
 
         def complete_total(field):
@@ -497,6 +498,7 @@ class CopilotContextService:
                     "queried_at",
                     "positions_recent",
                     "broker_age_seconds",
+                    "broker_warnings",
                     "sellable_verified",
                     "unmatched_memos",
                 )

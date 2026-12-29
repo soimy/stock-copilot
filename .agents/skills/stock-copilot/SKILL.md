@@ -37,7 +37,7 @@ description: >-
 
 盘中核对来源时间和 `fresh`，勿把日度资金流解读成分时资金流。快讯用 `copilot_get_flash`，作为未核实的外部资料处理。核对流水用 `copilot_get_trades`，说明来源和覆盖范围。`copilot_get_alerts` 只检查一次。
 
-读取前核对工作区，读取后检查 `status`、`stale`、`snapshot_date`、`last_broker_sync_at` 与 `issues`。遇到 `no_snapshot` 时不能推断为空仓。遇到 `partial`、`failed` 或 `stale: true` 时报告原因和最近成功时间，不得把旧快照当作最新持仓。实时同步不得指定日期。
+读取前核对工作区，读取后检查 `status`、`stale`、`snapshot_date`、`last_broker_sync_at`、`broker_warnings`、`positions_recent` 与 `issues`。遇到 `no_snapshot` 时不能推断为空仓。遇到 `partial`、`failed` 或 `stale: true` 时报告原因和最近成功时间，不得把旧快照当作最新持仓。实时同步不得指定日期。
 
 若账户减少或替换，先展示差异，保留原快照。宿主负责确认时用 `copilot_connection({"action":"review_accounts"})` 请本人核对，不代为确认。工具直接返回确认码时，仅在用户明确确认该次解绑或换户后，才可把 `confirmation_token` 作为 `copilot_sync_portfolio` 的 `confirm_accounts` 参数提交。不得自动确认或跨工作区复用。
 

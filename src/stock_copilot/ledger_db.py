@@ -41,6 +41,7 @@ def position_freshness(report: dict, snapshot_date: str | None = None, *, conn=N
     """Local sync success and broker data age are independent."""
     now = datetime.now(timezone(timedelta(hours=8)))
     age = {}
+    warnings = []
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     for key, stamp in report["last_broker_sync_at"].items():
         seconds = None
@@ -53,14 +54,19 @@ def position_freshness(report: dict, snapshot_date: str | None = None, *, conn=N
         except (TypeError, ValueError, OverflowError):
             pass
         age[key] = seconds
+        if seconds is None:
+            warnings.append({"account_key": key, "code": "BROKER_SYNC_UNKNOWN",
+                             "message": "券商同步时间缺失或异常，无法核实持仓时效。"})
+        elif when < midnight or (now - when).total_seconds() > 300:
+            warnings.append({"account_key": key, "code": "BROKER_SYNC_OLD",
+                             "message": "券商同步已跨日或超过 5 分钟。持仓按快照展示，请在投资账本同步后重拉。"})
     recent = (
-        report["status"] == "complete" and not report["stale"] and bool(age)
+        report["status"] == "complete" and not report["stale"] and bool(age) and not warnings
         and (snapshot_date or report["latest_snapshot_date"]) == now.date().isoformat()
-        and all(n is not None and n <= 300 and n <= (now - midnight).total_seconds()
-                for n in age.values())
     )
     memos = outstanding(conn) if conn is not None else []
-    return {"broker_age_seconds": age, "positions_recent": recent and not memos,
+    return {"broker_age_seconds": age, "broker_warnings": warnings,
+            "positions_recent": recent and not memos,
             "sellable_verified": False, "unmatched_memos": memos}
 
 

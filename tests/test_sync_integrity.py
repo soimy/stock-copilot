@@ -320,3 +320,17 @@ def test_remote_cli_sync_and_confirm_through_sdk(user, feed, sdk_remote, monkeyp
     rc, accepted = cli("sync", "--confirm-accounts", report["confirmation_token"])
     assert rc == 0 and accepted["status"] == "complete"
     assert cli("dossier", "ALL")[1]["count"] == 0 and feed["calls"] == 3
+
+
+def test_historical_brief_uses_selected_snapshot_broker_times(user):
+    svc = CopilotContextService()
+    old = sample("a", days_ago=5)
+    svc.db.save_batch(old)
+    svc.db.save_batch(sample("ab"))
+    history = svc.get_portfolio_context(snapshot_date=old.snapshot_date)
+    assert set(history["broker_age_seconds"]) == {"common:a"}
+    assert history["broker_age_seconds"]["common:a"] >= 5 * 86400
+    assert history["broker_warnings"][0]["account_key"] == "common:a"
+    assert not history["positions_recent"] and not history["sellable_verified"]
+    current = svc.get_portfolio_context()
+    assert current["broker_warnings"] == [] and current["positions_recent"]

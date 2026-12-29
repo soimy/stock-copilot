@@ -472,7 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief.add_argument("--redact-identifiers", action="store_true", help="隐藏结构化账户标识，保留金额和持仓关系")
     p_brief.add_argument("--journal-limit", type=int, default=8, help="附带最近N条决策历史")
 
-    sub.add_parser("risk", help="按最新完整快照权重估算组合风险")
+    sub.add_parser("risk", help="按最新完整快照权重估算组合风险，查看 broker_warnings 核对券商同步时效")
     review = sub.add_parser("review", help="只读复盘投资记忆中的决策与本地流水")
     review.add_argument("--symbol", default="", help="仅复盘指定标的")
     review.add_argument("--limit", type=int, default=50, help="最近讨论轮数，1 至 200")
@@ -510,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pulse = sub.add_parser("pulse", help="盘口、分时与指数快照，不触发账本同步")
     pulse.add_argument("symbols", nargs="?", default="ALL")
-    pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额同比")
+    pulse.add_argument("--no-breadth", action="store_true", help="跳过市场广度和成交额与上一交易日同期的比较")
 
     # 5. dossier (4D Market Intelligence + Position + Symbol Memory JSON)
     p_dossier = sub.add_parser(
@@ -523,7 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="ALL",
         help="标的代码（如 600001.SH,510001.SH，默认 ALL 拉取全部在持标的）",
     )
-    p_dossier.add_argument("--refresh", action="store_true", help="忽略30分钟本地行情缓存强制重拉")
+    p_dossier.add_argument("--refresh", action="store_true", help="刷新报价、日线、资金流和公告新闻，6小时内的完整基本面或ETF重仓仍复用，增强搜索独立缓存")
     p_dossier.add_argument(
         "--web-search", action="store_true", help="同时附带博查/DeepSeek联网赛道催化搜索"
     )

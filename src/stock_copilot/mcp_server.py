@@ -182,6 +182,7 @@ def copilot_sync_portfolio(confirm_accounts: str | None = None) -> dict[str, Any
     description=(
         "获取多账户合并资产概览、跨账户共持敞口分析、各股/ETF成本安全垫、"
         "当日买卖流水及已授权的投资记忆。redact_identifiers 隐藏结构化账户标识，不清理自由文本。"
+        "请核对 broker_warnings 与 positions_recent。"
     ),
 )
 def copilot_get_daily_brief(
@@ -210,6 +211,7 @@ def copilot_get_daily_brief(
         "拉取指定标的（传 'ALL' 则自动拉取当前多账户全部在持股票与ETF，也可传逗号分隔如 '600001.SH,510001.SH'）"
         "的四维深度数据包：1.走势、技术指标、波动率、最大回撤及沪深300 Beta；2.收盘五档买卖盘口、内外盘、尾盘30分钟异动与主力资金流；"
         "3.官方公告与财经新闻；4.个股财务估值或ETF规模/折溢价/前十大重仓股，并附带该股持仓成本与历史讨论记忆。"
+        "force_refresh_market 刷新报价、日线、资金流和公告新闻，6小时内的完整基本面或ETF重仓仍复用，增强搜索独立缓存。"
     ),
 )
 def copilot_get_stock_dossiers(
@@ -231,7 +233,7 @@ def copilot_get_stock_dossiers(
     ))
 
 
-@mcp.tool(description="最新完整快照按总资产固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。不代表实际账户收益。")
+@mcp.tool(description="按 snapshot_date 的完整快照固定权重估算近60日波动率、相关性、风险贡献和沪深300 Beta。as_of 为行情截止日，请另查 broker_warnings 核对持仓时效。结果不代表实际账户收益。")
 def copilot_get_portfolio_risk() -> dict[str, Any]:
     return portfolio_result(portfolio_risk(_service().get_portfolio_context(recent_journal_limit=0)))
 

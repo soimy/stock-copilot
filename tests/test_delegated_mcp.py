@@ -129,6 +129,7 @@ def test_common_brief_across_transports(pilot, sdk_remote, capsys, monkeypatch):
     save_first(p)
     expected = call(p, "copilot_get_daily_brief", redact_identifiers=True)
     assert "common:" not in json.dumps(expected, ensure_ascii=False)
+    assert {w["account_key"] for w in expected["broker_warnings"]} == set(expected["last_broker_sync_at"])
     assert expected["persistent_memory"]["recent_decision_journal"] == []
     assert expected["combined_portfolio_overview"]["total_cash_cny"] == 20
     holding, = expected["merged_active_holdings"]
@@ -152,7 +153,7 @@ def test_common_brief_across_transports(pilot, sdk_remote, capsys, monkeypatch):
         outputs.append(json.loads(capsys.readouterr().out))
     for data in outputs:
         for section in ("combined_portfolio_overview", "accounts", "merged_active_holdings",
-                        "today_cleared_positions", "today_trades_summary", "last_broker_sync_at"):
+                        "today_cleared_positions", "today_trades_summary", "last_broker_sync_at", "broker_warnings"):
             assert data[section] == expected[section]
     assert call(p, "copilot_get_daily_brief", snapshot_date=p.batch.snapshot_date)["status"] == "complete"
     assert "error" in call(p, "copilot_sync_portfolio", confirm_accounts="guess")

@@ -2,9 +2,12 @@
 
 import pytest
 
+from stock_copilot.market.sources import reset_breakers
+
 
 @pytest.fixture(autouse=True)
 def isolated_storage(tmp_path, monkeypatch):
+    reset_breakers()
     monkeypatch.setenv("STOCK_COPILOT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("STOCK_COPILOT_AUTH_FILE", str(tmp_path / "client" / "credentials.json"))
     monkeypatch.setattr("stock_copilot.config.ENV_FILE", tmp_path / ".env")
@@ -15,8 +18,11 @@ def isolated_storage(tmp_path, monkeypatch):
         "BOCHA_API_KEY",
         "BOCHA_API_KEYS",
         "DEEPSEEK_API_KEY",
+        "TUSHARE_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
+    yield
+    reset_breakers()
 
 
 @pytest.fixture
