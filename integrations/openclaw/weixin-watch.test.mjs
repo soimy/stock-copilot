@@ -236,3 +236,78 @@ for (const delayed of [false,true]) {
     assert.ok(h.ops.some(o=>o.operation==="revoke"));
   });
 }
+
+function reviewInbox(h) {
+  h.cfg.plugins.entries["stock-weixin-admin"].llm={allowAgentIdOverride:true};
+  h.answer=data=>{
+    if (data.operation==="poll") return {jobs:data.review?[{kind:"review.requested",event_id:eventId}]:[]};
+    if (data.operation==="review") return {context:{question:"合成复核问题",symbol:"600001.SH"},
+      expires_at:new Date(Date.now()+60000).toISOString(),revision:3};
+    if (data.operation==="resolve") return {state:"recorded",resolution:{effective_result:"WAIT"}};
+    return inbox(data);
+  };
+  h.review=()=>({agentId:"stock-copilot",execution:{mode:"isolated-agent-runtime"},text:JSON.stringify({result:"CONFIRMED",rationale:"合成依据"})});
+}
+
+test("event review uses a tool-free completion without identity or DM credentials and never sends its opinion",async t=>{
+  const h=await host(t);
+  reviewInbox(h);
+  h.start();
+  await setImmediate();
+  h.stop();
+  assert.equal(h.reviews.length,1);
+  const [args]=h.reviews;
+  assert.equal(args.execution.mode,"isolated-agent-runtime");
+  assert.equal(args.agentId,"stock-copilot");
+  assert.equal(args.outputSchema.additionalProperties,false);
+  assert.deepEqual(JSON.parse(args.messages[0].content),{question:"合成复核问题",symbol:"600001.SH"});
+  assert.ok(!JSON.stringify(args).includes("Alice") && !args.tools && !args.sessionKey);
+  assert.deepEqual(h.ops.at(-1),{account:"bot",sender:"Alice",operation:"resolve",event_id:eventId,
+    attempt:1,revision:3,result:"CONFIRMED",rationale:"合成依据"});
+  assert.deepEqual([h.warnings,h.messages],[[],[]]);
+});
+
+for (const fault of ["extra","wrong-agent","wrong-runtime","missing","timeout","policy"]) {
+  test("review fails closed without strategy edits or fallback on "+fault,async t=>{
+    const h=await host(t);
+    reviewInbox(h);
+    const original=h.answer;
+    if (fault==="policy") delete h.cfg.plugins.entries["stock-weixin-admin"].llm;
+    if (fault==="missing") h.answer=data=>data.operation==="review"?
+      {...original(data),insufficient:"行情不足"}:original(data);
+    const valid=h.review();
+    if (fault==="timeout") h.review=()=>{throw Error("model unavailable");};
+    if (fault==="wrong-agent") h.review=()=>({...valid,agentId:"main"});
+    if (fault==="wrong-runtime") h.review=()=>({...valid,execution:{mode:"direct-provider"}});
+    if (fault==="extra") h.review=()=>({...valid,
+      text:'{"result":"CONFIRMED","rationale":"test","plan":{"guards":[]}}'});
+    h.start();
+    await setImmediate();
+    h.stop();
+    assert.equal(h.messages.length,0);
+    assert.equal(h.reviews.length,["missing","policy"].includes(fault)?0:1);
+    if (fault==="policy") assert.ok(!h.ops.some(o=>o.operation==="resolve"));
+    else assert.equal(h.ops.at(-1).result,"INSUFFICIENT_DATA");
+  });
+}
+
+test("review work stays independent of scanning and cannot return after a stop",async t=>{
+  const h=await host(t);
+  reviewInbox(h);
+  const original=h.answer;
+  let release;
+  const block=new Promise(resolve=>release=resolve);
+  h.review=async ()=>{await block;return {agentId:"stock-copilot",text:'{"result":"WAIT","rationale":"test"}'};};
+  h.answer=data=>data.operation==="poll" && h.reviews.length?{jobs:[]}:original(data);
+  h.start();
+  await setImmediate();
+  h.tick();
+  await setImmediate();
+  h.stop();
+  release();
+  await setImmediate();
+  assert.equal(h.reviews.length,1);
+  assert.equal(h.ops.filter(o=>o.operation==="scan").length,2);
+  assert.ok(!h.ops.some(o=>o.operation==="resolve"));
+  assert.equal(h.messages.length,0);
+});

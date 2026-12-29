@@ -15,7 +15,7 @@ from ..auth import AuthError, bind_workspace
 from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
 from ..watch import store
-from . import watch_delivery as delivery
+from . import watch_delivery as delivery, watch_review as review
 from .admission import digest
 from .weixin import Source
 
@@ -127,7 +127,8 @@ class Job(Source):
     operation: Literal["scan", "events", "revoke"]
 
 
-_REQUEST = TypeAdapter(Annotated[Job | delivery.Poll | delivery.Claim | delivery.Dispatch | delivery.Receipt,
+_REQUEST = TypeAdapter(Annotated[Job | delivery.Poll | delivery.Claim | delivery.Dispatch | delivery.Receipt |
+                                 review.Review | review.Resolve,
                                  Field(discriminator="operation")])
 
 
@@ -175,7 +176,8 @@ class WatchHost:
             ws = service.workspace_for(grant["uid"])
             if not ws:
                 raise AuthError("工作区不可用")
-        access = service.access_for(ws, actor, None, watch_version=version)
+        access = service.access_for(ws, actor, None, watch_version=version,
+                                    review=job.operation in ("review", "resolve"))
         if not access.valid():
             raise AuthError("委托不可用")
         with bind_workspace(lambda: ws, access=access):
@@ -185,6 +187,10 @@ class WatchHost:
                 result = tools.copilot_get_watch_events(after=grant["cursor"])
             elif job.operation == "poll":
                 result = delivery.poll(service, check, job)
+            elif job.operation == "review":
+                result = review.begin(service, check, version, job)
+            elif job.operation == "resolve":
+                result = review.resolve(service, check, version, job)
             else:
                 with service.db() as db:
                     check(db)

@@ -18,12 +18,16 @@ CREATE TABLE IF NOT EXISTS watch_inbox(
     attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(uid,event_id), UNIQUE(version,cursor));
 CREATE INDEX IF NOT EXISTS watch_queue ON watch_inbox(version,state,due);
+CREATE TABLE IF NOT EXISTS watch_review_basis(
+    version TEXT NOT NULL, event_id TEXT NOT NULL, position_digest TEXT, missing TEXT,
+    PRIMARY KEY(version,event_id));
 """
 
 
 class Poll(Source):
     operation: Literal["poll"]
     notifications: StrictBool
+    review: StrictBool = False
 
 
 class Claim(Source):
@@ -46,8 +50,11 @@ def status(db, version, enabled, now):
     live = enabled and channel and 0 <= now.timestamp() - channel["checked"] <= 45
     counts = dict(db.execute("""SELECT state,COUNT(*) FROM watch_inbox
         WHERE version=? AND kind='notify.requested' GROUP BY state""", (version,)))
+    reviews = dict(db.execute("""SELECT state,COUNT(*) FROM watch_inbox
+        WHERE version=? AND kind='review.requested' GROUP BY state""", (version,)))
     return {"notifications": "available" if live and channel["available"] else "unavailable",
-            "review": "unavailable", "delivery": {"channel_accepted": counts.get("accepted", 0),
+            "review": "available" if live and channel["review"] else "unavailable",
+            "review_counts": reviews, "delivery": {"channel_accepted": counts.get("accepted", 0),
             "pending": counts.get("queued", 0) + counts.get("reserved", 0),
             "expired": counts.get("expired", 0), "withdrawn": counts.get("inactive", 0),
             "retrying": counts.get("retry", 0), "failed": counts.get("failed", 0),
@@ -60,7 +67,7 @@ def advance(db, version):
     db.execute("""UPDATE watch_grants SET cursor=COALESCE((
         SELECT MAX(cursor) FROM watch_inbox WHERE version=? AND cursor < COALESCE((
             SELECT MIN(cursor) FROM watch_inbox WHERE version=?
-            AND state IN ('queued','retry','reserved','sending','reviewing')),9223372036854775807)
+            AND state IN ('queued','retry','reserved','sending','collecting','reviewing','limited','resolving')),9223372036854775807)
         ),cursor) WHERE version=?""", (version, version, version))
 
 
@@ -78,8 +85,6 @@ def poll(service, check, job):
                 kind = event["type"]
                 state = "queued" if event["active"] else (
                     "expired" if event["inactive_reason"] == "expired" else "inactive")
-                if kind == "review.requested" and event["active"]:
-                    state = "unsupported"
                 db.execute("""INSERT INTO watch_inbox(uid,event_id,version,cursor,kind,priority,expires,state)
                     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(uid,event_id) DO NOTHING""",
                     (grant["uid"], event["event_id"], version, event["cursor"], kind, int(event.get("reason") == "risk"),
@@ -90,15 +95,17 @@ def poll(service, check, job):
     with service.db() as db:
         check(db)
         now = store.now().timestamp()
-        db.execute("INSERT OR REPLACE INTO watch_channel VALUES(?,?,?,0)", (version, now, job.notifications))
+        db.execute("INSERT OR REPLACE INTO watch_channel VALUES(?,?,?,?)", (version, now, job.notifications, job.review))
         db.execute("""UPDATE watch_inbox SET state='queued' WHERE version=?
                       AND state='reserved' AND due<=?""", (version, now))
         db.execute("""UPDATE watch_inbox SET state=CASE state WHEN 'sending' THEN 'unknown'
                     WHEN 'retry' THEN 'failed' ELSE 'expired' END WHERE version=?
-                    AND state IN ('queued','retry','reserved','sending') AND expires<=?""", (version, now))
+                    AND state IN ('queued','retry','reserved','sending','collecting','reviewing','limited','resolving') AND expires<=?""", (version, now))
         advance(db, version)
         jobs = db.execute("""SELECT event_id,kind FROM watch_inbox WHERE version=?
-            AND state IN ('queued','retry') AND due<=? ORDER BY priority DESC,cursor LIMIT 100""", (version, now))
+            AND state IN ('queued','retry') AND due<=? AND
+            ((kind='notify.requested' AND ?) OR (kind='review.requested' AND ?))
+            ORDER BY priority DESC,cursor LIMIT 100""", (version, now, job.notifications, job.review))
         return {"jobs": [dict(row) for row in jobs]}
 
 
@@ -117,8 +124,7 @@ def claim(db, version, job):
         AND state IN ('queued','retry') AND due<=?""", (version, job.event_id, now)).fetchone()
     if not row:
         return {}
-    event = eligible(db, version, job.event_id)
-    if not event:
+    if not eligible(db, version, job.event_id, row["kind"]):
         return {}
     db.execute("""UPDATE watch_inbox SET state='reserved',due=?,attempts=attempts+1
         WHERE version=? AND event_id=?""", (now + 30, version, job.event_id))
@@ -128,7 +134,7 @@ def claim(db, version, job):
 def dispatch(db, version, job):
     # A crash after this commit is an unknown delivery, never an automatic retry.
     if not db.execute("""UPDATE watch_inbox SET state='sending' WHERE version=? AND event_id=?
-            AND state='reserved' AND attempts=? AND due>?""",
+            AND kind='notify.requested' AND state='reserved' AND attempts=? AND due>?""",
             (version, job.event_id, job.attempt, store.now().timestamp())).rowcount:
         return {}
     event = eligible(db, version, job.event_id)

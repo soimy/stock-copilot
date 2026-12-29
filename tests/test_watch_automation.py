@@ -374,7 +374,7 @@ def test_channel_outage_and_expiry_remain_visible(linked):
     p = linked
     token = enable(p)
     risk(p)
-    assert background(p, token, "poll", notifications=False)["jobs"]
+    assert not background(p, token, "poll", notifications=False)["jobs"]
     status = call(p, TOOL)
     assert status["notifications"] == "unavailable" and status["delivery"]["pending"] == 1
     risk(p)
@@ -383,3 +383,240 @@ def test_channel_outage_and_expiry_remain_visible(linked):
     status = call(p, TOOL)
     assert status["notifications"] == "available" and status["delivery"]["expired"] == 2
     assert status["delivery"]["withdrawn"] == 0
+
+
+@pytest.fixture
+def reviewing(linked, monkeypatch):
+    from stock_copilot import mcp_server
+    p = linked
+    p.price = 10
+    p.market = {"symbol":"600001.SH", **quote(p.now)}
+    monkeypatch.setattr(store.market, "fetch", lambda needs: {s:quote(p.now, p.price) for s in needs})
+    monkeypatch.setattr(mcp_server, "copilot_get_intraday_pulse",
+                        lambda *_a, **_kw: {"instruments":[p.market]})
+    monkeypatch.setattr(mcp_server, "copilot_get_flash",
+                        lambda keywords: {"items":[{"title":"合成快讯", "text":keywords}]})
+    p.key = enable(p)
+
+    def start(question="趋势是否仍成立？", **source):
+        plan = dict(example(), initial="review", **source)
+        plan["states"]["review"]["question"] = question
+        p.pid = call(p, "copilot_put_watch_plan", request_id="review", plan=plan)["plan_id"]
+        p.event, = call(p, "copilot_scan_watchlist")["events"]
+        assert background(p, p.key, "poll", review=False)["jobs"] == []
+        review, = background(p, p.key, "poll", review=True)["jobs"]
+        assert review["kind"] == "review.requested"
+        event_id = review["event_id"]
+        p.args = {"event_id":event_id, **background(p, p.key, "claim", event_id=event_id)}
+        return background(p, p.key, "review", **p.args)
+
+    p.start = start
+    p.finish = lambda result="CONFIRMED", **extra: background(
+        p, p.key, "resolve", **p.args, revision=1, result=result, rationale="合成趋势证据", **extra)
+    return p
+
+
+def test_restricted_review_records_once_and_preserves_strategy(reviewing):
+    p = reviewing
+    symbol = "600001.SH"
+    call(p, "memory_upsert_thesis", symbol=symbol, next_action_plan="原有计划")
+    task = p.start("原策略、历史逻辑和快讯是否支持？")
+    data = task["context"]
+    assert data["news"][0]["text"] == "600001" and data["theses"][0]["next_action_plan"] == "原有计划"
+    assert "position" not in data and "investor_profile" not in data and "account" not in data
+    assert not task["insufficient"] and task["revision"] == 1
+    assert not background(p, p.key, "review", **p.args)
+    assert not background(p, p.key, "poll", review=True)["jobs"]
+    assert not background(p, p.key, "resolve", **p.args, revision=2, result="WAIT", rationale="版本错误")
+    for extra in ({"plan":{}}, {"user_id":"other"}, {"symbol":"600002.SH"}, {"recipient":"bob"}):
+        assert job(p.client, p.key, "resolve", **p.args, revision=1, result="WAIT", rationale="test",
+                   **extra).status_code == 400
+    result = p.finish()
+    assert result["state"] == "recorded" and result["resolution"]["effective_result"] == "CONFIRMED"
+    assert not p.finish()
+    memory = call(p, "memory_query", symbol=symbol)
+    record, = memory["decision_journal"]
+    assert record["key_data_anchors"]["event_id"] == p.event["event_id"]
+    assert record["decisions"] == [] and memory["thesis_cards"][0]["next_action_plan"] == "原有计划"
+    alert, = background(p, p.key, "poll", review=True)["jobs"]
+    assert alert["kind"] == "notify.requested"
+    assert call(p, TOOL)["review_counts"]["recorded"] == 1
+
+
+@pytest.mark.parametrize("when", ["before", "during", "paused", "late", "revoked"])
+def test_review_cannot_outrun_risk_pause_deadline_or_revocation(reviewing, when):
+    p = reviewing
+    p.start()
+    p.now += timedelta(seconds=15)
+    if when in ("before", "during"):
+        p.price = 9
+        if when == "before":
+            event, = background(p, p.key, "scan")["events"]
+            assert event["reason"] == "risk" and not p.finish()
+        else:
+            result = p.finish()
+            assert result["resolution"]["reason"] == "guard_preempted"
+            assert result["resolution"]["effective_result"] is None
+        events = call(p, "copilot_get_watch_events")["events"]
+        assert [e.get("reason") for e in events if e["active"]] == ["risk"]
+    elif when == "revoked":
+        assert background(p, p.key, "revoke")["revoked"]
+        assert job(p.client, p.key, "resolve", **p.args, revision=1, result="CONFIRMED",
+                   rationale="test").status_code == 403
+    else:
+        if when == "paused":
+            call(p, "copilot_control_watch_plan", plan_id=p.pid, revision=1, action="pause")
+        else:
+            p.now += timedelta(seconds=120)
+        assert not p.finish()
+    assert not call(p, "memory_query")["decision_journal"]
+
+
+@pytest.mark.parametrize("source", ["stale", "no_snapshot", "warning"])
+def test_missing_context_cannot_be_overridden_by_model(reviewing, monkeypatch, source):
+    from stock_copilot import context_builder
+    p = reviewing
+    if source == "stale":
+        p.market["quote"]["fresh"] = False
+        task = p.start()
+    else:
+        if source == "warning":
+            monkeypatch.setattr(context_builder.CopilotContextService, "get_portfolio_context",
+                lambda *_, **__: {"positions_recent":True, "status":"complete", "stale":False,
+                    "broker_warnings":[{"account_key":"SECRET","code":"BROKER_SYNC_OLD"}]})
+        task = p.start("当前仓位支持这个判断吗？")
+        assert "holding" not in task["context"]["position"]
+        if source == "warning":
+            assert "BROKER_SYNC_OLD" in str(task) and "SECRET" not in str(task)
+    assert task["insufficient"]
+    result = p.finish()
+    assert result["resolution"]["effective_result"] == "INSUFFICIENT_DATA"
+    assert not p.calls and not call(p, "memory_query")["decision_journal"]
+
+
+def test_review_rechecks_after_blocked_data_fetch(reviewing, monkeypatch):
+    from stock_copilot import mcp_server
+    p = reviewing
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*args, **kwargs):
+        started.set()
+        assert release.wait(6)
+        return {"instruments":[p.market]}
+
+    monkeypatch.setattr(mcp_server, "copilot_get_intraday_pulse", slow)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(p.start)
+        try:
+            assert started.wait(6)
+            p.now += timedelta(seconds=15)
+            p.price = 9
+            assert background(p, p.key, "scan")["events"][0]["reason"] == "risk"
+        finally:
+            release.set()
+        assert not future.result()
+    assert not call(p, "memory_query")["decision_journal"]
+
+
+def test_missing_memory_acknowledgement_is_visible(reviewing, monkeypatch):
+    from stock_copilot import mcp_server
+    p = reviewing
+    p.start()
+    monkeypatch.setattr(mcp_server, "memory_record_turn", lambda **_: {"status":"failed"})
+    assert p.finish("WAIT")["state"] == "memory_failed"
+    assert call(p, TOOL)["review_counts"]["memory_failed"] == 1
+    assert not p.finish() and not call(p, "memory_query")["decision_journal"]
+
+
+@pytest.mark.parametrize("question", [
+    "我现在还能卖几股？", "请核实 sellable shares 足够吗？", "原策略是否有效？", "历史逻辑能否确认？",
+    "大盘广度如何？", "板块同期表现？", "分时能否确认？", "主力资金流是否支持？",
+])
+def test_missing_review_evidence_is_enforced_at_resolution(reviewing, question):
+    p = reviewing
+    task = p.start(question)
+    assert task["insufficient"]
+    assert p.finish()["resolution"]["effective_result"] == "INSUFFICIENT_DATA"
+    assert not p.calls and not call(p, "memory_query")["decision_journal"]
+
+
+@pytest.mark.parametrize("change", ["none", "stale", "quantity", "sellable"])
+def test_position_evidence_rechecked_after_quote_fetch_under_ledger_lock(reviewing, monkeypatch, change):
+    from stock_copilot.context_builder import CopilotContextService
+    p = reviewing
+    holding = {"symbol":"600001.SH", "total_shares":200, "account_key":"PRIVATE"}
+    ledger = {"positions_recent":True, "status":"complete", "stale":False, "broker_warnings":[],
+              "last_broker_sync_at":{"PRIVATE":p.now.isoformat()}, "snapshot_date":p.now.date().isoformat(),
+              "merged_active_holdings":[holding], "sellable_verified":False}
+    monkeypatch.setattr(CopilotContextService, "get_portfolio_context", lambda *_a, **_kw: ledger)
+    task = p.start("能卖多少股？" if change == "sellable" else "当前持股数量是否达标？")
+    assert bool(task["insufficient"]) == (change == "sellable")
+    assert task["context"]["position"]["holding"]["total_shares"] == 200 and "PRIVATE" not in str(task)
+    p.now += timedelta(seconds=15)
+
+    def fetch(needs):
+        if change == "stale":
+            ledger.update(positions_recent=False, broker_warnings=[{"code":"BROKER_SYNC_OLD"}])
+        if change == "quantity":
+            holding["total_shares"] = 100
+        return {s:quote(p.now) for s in needs}
+
+    monkeypatch.setattr(store.market, "fetch", fetch)
+    result = p.finish()
+    assert result["resolution"]["effective_result"] == ("CONFIRMED" if change == "none" else "INSUFFICIENT_DATA")
+    assert not p.calls and len(call(p, "memory_query")["decision_journal"]) == int(change == "none")
+
+
+def test_review_matches_older_source_by_symbol_and_turn_id(reviewing):
+    p = reviewing
+    turns = [call(p, "memory_record_turn", related_symbols=["600001.SH"], user_input_summary="合成问题",
+                  discussion_and_rationale=f"历史逻辑{i}")["turn_id"] for i in range(5)]
+    task = p.start("原策略是否合理？", turn_id=turns[0])
+    assert not task["insufficient"] and task["context"]["history"] == ["历史逻辑0"]
+
+
+def test_revoke_while_waiting_for_memory_file_lock(reviewing, monkeypatch):
+    from stock_copilot.memory.store import FileLock
+    p = reviewing
+    p.start()
+    waiting = threading.Event()
+    acquire = FileLock.acquire
+
+    def notify(lock, *args, **kwargs):
+        if lock.lock_file.endswith(".write.lock"):
+            waiting.set()
+        return acquire(lock, *args, **kwargs)
+
+    assert not call(p, "memory_query")["decision_journal"]
+    path, = (p.users.parent / "memory-users").glob("*/memory")
+    with ThreadPoolExecutor(1) as pool:
+        with FileLock(path / ".write.lock"):
+            monkeypatch.setattr(FileLock, "acquire", notify)
+            future = pool.submit(job, p.client, p.key, "resolve", **p.args,
+                                 revision=1, result="WAIT", rationale="合成判断")
+            assert waiting.wait(5)
+            assert background(p, p.key, "revoke")["revoked"]
+        assert future.result().status_code == 403
+    assert not call(p, "memory_query")["decision_journal"]
+
+
+def test_expiry_inside_memory_transaction_rolls_back(reviewing, monkeypatch):
+    from stock_copilot.memory.store import MemoryStore
+    from stock_copilot.openclaw import watch
+    p = reviewing
+    p.start()
+    connect = MemoryStore._connect
+
+    def traced(memory):
+        conn = connect(memory)
+
+        def expire(sql):
+            if "INSERT INTO decision_journal_fts" in sql:
+                monkeypatch.setattr(watch, "current", lambda *_: None)
+        conn.set_trace_callback(expire)
+        return conn
+
+    monkeypatch.setattr(MemoryStore, "_connect", traced)
+    assert job(p.client, p.key, "resolve", **p.args, revision=1, result="WAIT", rationale="合成依据").status_code == 403
+    assert not call(p, "memory_query")["decision_journal"]
+    assert not list((p.users.parent / "memory-users").glob("*/memory/journal/*"))

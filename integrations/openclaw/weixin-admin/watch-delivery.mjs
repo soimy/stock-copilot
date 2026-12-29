@@ -1,3 +1,4 @@
+import {canReview,reviewWatch} from "./watch-review.mjs";
 import {watchCall} from "./investor.mjs";
 
 const channel = "openclaw-weixin";
@@ -17,12 +18,14 @@ export async function pollWatch(api,job,route,current,failed) {
   try { adapter = await api.runtime.channel.outbound.loadAdapter(channel); } catch { /* Report unavailable. */ }
   const notifications = typeof adapter?.sendText === "function";
   const {pin,cfg} = await route();
-  const {jobs} = await watchCall(job,pin,cfg,"poll",{notifications});
+  const review = canReview(api,cfg);
+  const {jobs} = await watchCall(job,pin,cfg,"poll",{notifications,review});
 
-  async function deliver(event_id) {
+  async function deliver({event_id,kind}) {
     const {pin,cfg} = await route();
     const {attempt} = await watchCall(job,pin,cfg,"claim",{event_id});
     if (!attempt) return;
+    if (kind === "review.requested") return reviewWatch(api,job,route,current,event_id,attempt);
     const target = await route();
     const {event} = await watchCall(job,target.pin,target.cfg,"dispatch",{event_id,attempt});
     const latest = await route();
@@ -40,6 +43,7 @@ export async function pollWatch(api,job,route,current,failed) {
   }
 
   for (const item of jobs) {
-    if (notifications && item.kind === "notify.requested") void deliver(item.event_id).catch(failed);
+    if ((notifications && item.kind === "notify.requested") || (review && item.kind === "review.requested"))
+      void deliver(item).catch(failed);
   }
 }

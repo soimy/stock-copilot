@@ -163,7 +163,7 @@ def _serialized_write(method):
     """Serialize read-modify-write and mirror output within one workspace only."""
     @wraps(method)
     def write(self, *args, **kwargs):
-        with authorized_write(), self._write_lock:
+        with self._write_lock, authorized_write():
             return method(self, *args, **kwargs)
 
     return write
@@ -400,7 +400,6 @@ class MemoryStore:
     # ------------------------------------------------------------------
     # 3. Turn Discussion & Decision Journal
     # ------------------------------------------------------------------
-    @_serialized_write
     def record_turn(self, payload: dict[str, Any]) -> TurnDecisionRecord:
         """Persist one structured conversation/review turn into SQLite FTS5 + JSONL/Markdown."""
         now_dt = datetime.now(tz=CN_TZ)
@@ -437,6 +436,12 @@ class MemoryStore:
             }
         )
 
+        # Waiting for the workspace lock must not block revocation or extend a grant.
+        with self._write_lock, authorized_write() as verify:
+            self._save_turn(rec, verify)
+        return rec
+
+    def _save_turn(self, rec: TurnDecisionRecord, verify) -> None:
         record_json = rec.model_dump_json(indent=2)
         decisions_text = " ; ".join(
             f"{d.symbol} {d.name} {d.verdict} {d.trigger_condition} {d.rationale}"
@@ -481,6 +486,8 @@ class MemoryStore:
                     decisions_text,
                 ),
             )
+            if verify:
+                verify()
 
         # Auto-sync concrete decisions into StockThesisCard.next_action_plan if card exists or create stub
         for d in rec.decisions:
@@ -503,7 +510,6 @@ class MemoryStore:
                 )
 
         self._write_turn_mirrors(rec)
-        return rec
 
     def _write_turn_mirrors(self, rec: TurnDecisionRecord, *, repair: bool = False) -> None:
         """Caller holds the write lock. Repair a partial write without replaying the decision."""
@@ -563,8 +569,11 @@ class MemoryStore:
         symbol: str | None = None,
         keyword: str | None = None,
         limit: int = 10,
+        *, turn_id: str | None = None,
     ) -> list[TurnDecisionRecord]:
         """Retrieve historical discussions and decisions filtered by symbol or FTS5 keyword."""
+        if turn_id is not None and (not symbol or not symbol.strip() or keyword):
+            raise ValueError("按来源查询需指定标的且不带关键词")
         with self._connect() as conn:
             if keyword and keyword.strip():
                 kw = keyword.strip()
@@ -599,11 +608,11 @@ class MemoryStore:
                     """
                     SELECT record_json
                     FROM decision_journal
-                    WHERE related_symbols_json LIKE ?
+                    WHERE related_symbols_json LIKE ? AND (? IS NULL OR turn_id=?)
                     ORDER BY created_at DESC
                     LIMIT ?
                     """,
-                    (f'%"{sym}"%', limit),
+                    (f'%"{sym}"%', turn_id, turn_id, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(

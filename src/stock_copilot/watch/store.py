@@ -2,6 +2,7 @@
 
 import json
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from secrets import token_hex
 from time import monotonic
@@ -12,6 +13,9 @@ from ..market.pulse import LIVE
 from ..market.session import CN_TZ, session_at
 from . import engine, market, webhook
 from .rules import RESULTS, fields, validate_plan
+
+# Recheck the reviewer's local evidence after collecting quotes and locking the ledger.
+review_check = ContextVar("review_check", default=None)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS watch_plans(
@@ -430,6 +434,9 @@ def resolve(event_id, revision, result, rationale):
                 return saved
             quotes = _collect([row], result)
             with _commit(db):
+                check = review_check.get()
+                if check and not check():
+                    result, rationale = "INSUFFICIENT_DATA", "复核期间持仓快照或时效发生变化"
                 at = now()
                 _, saved = _review(db, event_id, revision, result, rationale, at)
                 if saved:

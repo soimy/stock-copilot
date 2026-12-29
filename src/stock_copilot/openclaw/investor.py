@@ -419,7 +419,7 @@ class Investor(Provider):
         except Exception:
             return {"text": "本次核对未完成，保留原快照。请重新核对账户。"}
 
-    def access_for(self, ws, actor, proof, *, deadline=None, watch_version=None):
+    def access_for(self, ws, actor, proof, *, deadline=None, watch_version=None, review=False):
         service, settings = self, self.settings
         cache = service.root / "market-cache" / ws.user_id
         memory = service.root / "memory-users" / ws.user_id
@@ -489,7 +489,7 @@ class Investor(Provider):
             if not connected:
                 raise AuthError("自动盯盘委托失效")
             return ToolAccess(frozenset({"copilot_scan_watchlist", "copilot_get_watch_events"}),
-                              valid, dict, cache, None, write_guard,
+                              valid, dict, cache, memory if review else None, write_guard,
                               service.root / "connection-preferences" / (ws.user_id + ".json"))
         public = PUBLIC | {"copilot_status", "copilot_connection"}
         route = next(r for r in self.routes if r.actor == actor)

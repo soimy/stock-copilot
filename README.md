@@ -131,6 +131,8 @@ stock-copilot review --symbol 600001.SH --limit 100
 
 仅在用户要求时启用。每个计划观察一个代码，可以观察未持仓标的，也可为同一代码建立多个计划。保存逻辑卡、决策或 `WATCHING` 标签不会开启监控。宿主负责调度和用户通知，工具只处理行情与结构化事件，不下单、不调用模型、不自动同步账本。
 
+[微信自动盯盘](docs/weixin-market.md#自动盯盘)需要在原私聊单独确认工作区委托。用 `watchlist list` 或 `copilot_list_watch_plans` 分别核实计划、宿主、实际扫描、行情时间、通知与复核能力。没有受信宿主时 `watchlist automation status` 返回 `unavailable`，不影响手动运行。
+
 **启用前预览。** 给 `watchlist preview --stdin` 或 `copilot_preview_watch_plan` 传入 `{"plan": ...}`，不带请求 ID。预览不写入计划、不请求行情。检查 `expired` 和规范化的 `plan`，逐项核对全局 `guards`、复核问题和出口、超时及终止阶段。
 
 - `scan_fields` 列出各非终止阶段常规扫描使用的字段，包含全局防守。复核确认时还会复查实际来源条件。
